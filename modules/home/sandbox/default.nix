@@ -90,7 +90,6 @@ let
         auto_route = true;
         strict_route = true;
         auto_redirect = true;
-        iproute2_table_index = 254;
         stack = "system";
         mtu = 1480;
       }
@@ -102,7 +101,6 @@ let
         server = "127.0.0.1";
         server_port = 1919;
         uuid = "a1c0d4be-6c12-485c-8515-4451ee91ddc3";
-        packet_encoding = "xudp";
       }
       {
         type = "vless";
@@ -110,7 +108,6 @@ let
         server = "127.0.0.1";
         server_port = 2121;
         uuid = "a1c0d4be-6c12-485c-8515-4451ee91ddc3";
-        packet_encoding = "xudp";
       }
       {
         tag = "real-direct";
@@ -1364,7 +1361,9 @@ let
       }
       ''
         python3 "$scriptPath" "${fhsPkg}" "$out" "${fhsPkg.fhsenv}" \
-          "${pkgs.glibc}${lib.optionalString (fhsPkg.fhsenv.isMultiBuild or false) ":${pkgs.pkgsi686Linux.glibc}"}"
+          "${pkgs.glibc}${
+            lib.optionalString (fhsPkg.fhsenv.isMultiBuild or false) ":${pkgs.pkgsi686Linux.glibc}"
+          }"
       '';
 
   sbRunConfigFile = (pkgs.formats.json { }).generate "sb-run-config.json" (evalSandboxConfig [ ]);

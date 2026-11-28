@@ -1,9 +1,13 @@
 local API_BASE = "http://127.0.0.1:9090"
 local MAX_CONCURRENT_PINGS = 4
 
+local IPV6_SYSCTL_PATH = "/proc/sys/net/ipv6/conf/tun0/disable_ipv6"
+
 local activeProxy = ""
 local finalMode = "direct"
-local ipv6Mode = "direct"
+local ipv6Enabled = nil
+local ipv6Pending = false
+local ipv6Rev = 0
 local nodes = {}
 local delays = {}
 local hoveredNode = nil
@@ -160,15 +164,21 @@ local function render()
           color = "on_surface",
         }),
         ui.label({
-          text = ipv6Mode == "direct" and "Режим: direct (включен)" or "Режим: proxy (выключен)",
+          text = ipv6Pending and "Выполнение..."
+            or (
+              ipv6Enabled == true and "tun0: включен"
+              or (ipv6Enabled == false and "tun0: выключен" or "tun0: недоступен")
+            ),
           fontSize = 13,
           color = "on_surface_variant",
         }),
       }),
       ui.toggle({
-        checked = (ipv6Mode == "direct"),
-        onChange = function(val)
-          setIpv6Mode(val == true or val == "true")
+        key = "ipv6:" .. tostring(ipv6Rev),
+        checked = (ipv6Enabled == true),
+        enabled = not ipv6Pending,
+        onChange = function(_val)
+          toggleIpv6()
         end,
       }),
     }),
@@ -266,6 +276,26 @@ local function setSelector(tag, target, onUpdated)
   end)
 end
 
+local function parseTun0DisableIpv6(raw)
+  if type(raw) ~= "string" then
+    return nil
+  end
+  local val = raw:match("^%s*(%d+)%s*$")
+  if val == "0" then
+    return true
+  elseif val == "1" then
+    return false
+  end
+  return nil
+end
+
+local function fetchIpv6State()
+  local data = noctalia.readFile(IPV6_SYSCTL_PATH)
+  ipv6Enabled = parseTun0DisableIpv6(data)
+  ipv6Rev = ipv6Rev + 1
+  render()
+end
+
 function fetchProxies()
   fetchGen = fetchGen + 1
   local gen = fetchGen
@@ -293,9 +323,9 @@ function fetchProxies()
   fetchSelectorNow("final-toggle", gen, function(now)
     finalMode = now
   end)
-  fetchSelectorNow("ipv6-toggle", gen, function(now)
-    ipv6Mode = now
-  end)
+  if not ipv6Pending then
+    fetchIpv6State()
+  end
 end
 
 function selectProxy(name)
@@ -310,10 +340,22 @@ function setFinalRoute(toProxy)
   end)
 end
 
-function setIpv6Mode(enabled)
-  setSelector("ipv6-toggle", enabled and "direct" or "proxy", function(val)
-    ipv6Mode = val
-  end)
+function toggleIpv6()
+  if ipv6Pending then
+    return
+  end
+  ipv6Pending = true
+  ipv6Rev = ipv6Rev + 1
+  render()
+
+  local ok = noctalia.runAsync({ "toggle-ipv6" }, function(_res)
+    ipv6Pending = false
+    fetchIpv6State()
+  end, 60000)
+  if not ok then
+    ipv6Pending = false
+    fetchIpv6State()
+  end
 end
 
 function testAllLatencies()

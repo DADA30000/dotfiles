@@ -269,11 +269,6 @@ let
       default_domain_resolver = "dns-v6-dot";
       rule_set = [
         {
-          outbound_selected.ipv6-toggle = "proxy";
-          ip_version = 6;
-          action = "reject";
-        }
-        {
           tag = "zen-rules";
           type = "inline";
           rules = [
@@ -483,14 +478,6 @@ let
     };
 
     outbounds = [
-      {
-        tag = "ipv6-toggle";
-        type = "selector";
-        outbounds = [
-          "direct"
-          "proxy"
-        ];
-      }
       {
         tag = "zen-toggle";
         type = "selector";
