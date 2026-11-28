@@ -483,6 +483,7 @@ enum SeccompNotify {
     None,
     Log,
     Notify,
+    NotifyLog,
 }
 
 impl SeccompNotify {
@@ -491,8 +492,9 @@ impl SeccompNotify {
             "none" => Self::None,
             "log" => Self::Log,
             "notify" => Self::Notify,
+            "notify_log" => Self::NotifyLog,
             other => fail_exit(&format!(
-                "invalid seccomp notify '{other}' (expected: none, log, notify)"
+                "invalid seccomp notify '{other}' (expected: none, log, notify, notify_log)"
             )),
         }
     }
@@ -502,7 +504,103 @@ impl SeccompNotify {
             Self::None => "none",
             Self::Log => "log",
             Self::Notify => "notify",
+            Self::NotifyLog => "notify_log",
         }
+    }
+
+    const fn logs(self) -> bool {
+        matches!(self, Self::Log | Self::NotifyLog)
+    }
+
+    const fn notifies(self) -> bool {
+        matches!(self, Self::Notify | Self::NotifyLog)
+    }
+}
+
+const SECCOMP_FIELD_TIMESTAMP: u32 = 1 << 0;
+const SECCOMP_FIELD_APP_ID: u32 = 1 << 1;
+const SECCOMP_FIELD_PID: u32 = 1 << 2;
+const SECCOMP_FIELD_COMM: u32 = 1 << 3;
+const SECCOMP_FIELD_EXE: u32 = 1 << 4;
+const SECCOMP_FIELD_ARCH: u32 = 1 << 5;
+const SECCOMP_FIELD_NR: u32 = 1 << 6;
+const SECCOMP_FIELD_ACTION: u32 = 1 << 7;
+const SECCOMP_FIELD_COUNT: u32 = 1 << 8;
+const SECCOMP_FIELD_IP: u32 = 1 << 9;
+const SECCOMP_FIELD_IP_LOCATION: u32 = 1 << 10;
+const SECCOMP_FIELD_ARGS: u32 = 1 << 11;
+const SECCOMP_FIELDS_ALL: u32 = (1 << 12) - 1;
+
+const SECCOMP_FIELD_SPECS: &[(&str, u32)] = &[
+    ("timestamp", SECCOMP_FIELD_TIMESTAMP),
+    ("app_id", SECCOMP_FIELD_APP_ID),
+    ("pid", SECCOMP_FIELD_PID),
+    ("comm", SECCOMP_FIELD_COMM),
+    ("exe", SECCOMP_FIELD_EXE),
+    ("arch", SECCOMP_FIELD_ARCH),
+    ("nr", SECCOMP_FIELD_NR),
+    ("action", SECCOMP_FIELD_ACTION),
+    ("count", SECCOMP_FIELD_COUNT),
+    ("ip", SECCOMP_FIELD_IP),
+    ("ip_location", SECCOMP_FIELD_IP_LOCATION),
+    ("args", SECCOMP_FIELD_ARGS),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeccompReportFields(u32);
+
+impl SeccompReportFields {
+    const fn all() -> Self {
+        Self(SECCOMP_FIELDS_ALL)
+    }
+
+    const fn has(self, bit: u32) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    const fn set_bit(&mut self, bit: u32, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    fn apply_cli_spec(&mut self, spec: &str) {
+        let mut saw_bare = false;
+        for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match raw {
+                "all" => self.0 = SECCOMP_FIELDS_ALL,
+                "none" => self.0 = 0,
+                _ if raw.starts_with('+') || raw.starts_with('-') => {
+                    let enabled = raw.starts_with('+');
+                    let name = &raw[1..];
+                    let Some(&(_, bit)) = SECCOMP_FIELD_SPECS.iter().find(|&&(k, _)| k == name)
+                    else {
+                        fail_exit(&format!("unknown seccomp field '{name}'"));
+                    };
+                    self.set_bit(bit, enabled);
+                }
+                _ => {
+                    let Some(&(_, bit)) = SECCOMP_FIELD_SPECS.iter().find(|&&(k, _)| k == raw)
+                    else {
+                        fail_exit(&format!("unknown seccomp field '{raw}'"));
+                    };
+                    if !saw_bare {
+                        self.0 = 0;
+                        saw_bare = true;
+                    }
+                    self.set_bit(bit, true);
+                }
+            }
+        }
+    }
+
+    fn format_enabled(self) -> Vec<&'static str> {
+        SECCOMP_FIELD_SPECS
+            .iter()
+            .filter_map(|&(name, bit)| self.has(bit).then_some(name))
+            .collect()
     }
 }
 
@@ -566,7 +664,7 @@ impl SeccompVerdict {
                 action,
             } => action.bpf_ret(),
             Self::Deny {
-                notify: SeccompNotify::Log | SeccompNotify::Notify,
+                notify: SeccompNotify::Log | SeccompNotify::Notify | SeccompNotify::NotifyLog,
                 ..
             } => SECCOMP_RET_USER_NOTIF,
         }
@@ -1018,6 +1116,7 @@ struct SandboxConfig {
     syscalls_file: PathBuf,
     seccomp_action: SeccompAction,
     seccomp_notify: SeccompNotify,
+    seccomp_fields: SeccompReportFields,
     seccomp_allow: Vec<String>,
     seccomp_deny: BTreeMap<(SeccompNotify, SeccompAction), Vec<String>>,
     seccomp_cli_ops: Vec<SeccompCliOp>,
@@ -1101,6 +1200,7 @@ impl SandboxConfig {
             syscalls_file: PathBuf::new(),
             seccomp_action: SeccompAction::Eperm,
             seccomp_notify: SeccompNotify::Notify,
+            seccomp_fields: SeccompReportFields::all(),
             seccomp_allow: Vec::new(),
             seccomp_deny: BTreeMap::new(),
             seccomp_cli_ops: Vec::new(),
@@ -1219,6 +1319,20 @@ impl SandboxConfig {
         }
         if let Some(not) = sec_v.opt_str("notify", "seccomp") {
             self.seccomp_notify = SeccompNotify::parse(&not);
+        }
+        if let Some(fields_v) = sec_v.as_obj("seccomp").get("fields") {
+            for (k, v) in fields_v.as_obj("seccomp.fields") {
+                let JsonValue::Bool(enabled) = v else {
+                    fail_exit(&format!("config field 'seccomp.fields.{k}' must be a bool"));
+                };
+                let Some(&(_, bit)) = SECCOMP_FIELD_SPECS
+                    .iter()
+                    .find(|&&(name, _)| name == k.as_str())
+                else {
+                    fail_exit(&format!("unknown config field 'seccomp.fields.{k}'"));
+                };
+                self.seccomp_fields.set_bit(bit, *enabled);
+            }
         }
         self.seccomp_allow
             .extend(sec_v.opt_str_list("allow", "seccomp"));
@@ -1418,6 +1532,7 @@ struct HelperProcesses {
     system_dbus_proxy: Option<Child>,
     singbox_bridge: Option<Child>,
     pasta: Option<Child>,
+    bridges: Vec<Child>,
 }
 
 fn parse_bridge_arg(arg: &str) -> Option<BridgeRule> {
@@ -1649,6 +1764,10 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
         }
         "--seccomp-notify" if has_next => {
             cfg.seccomp_notify = SeccompNotify::parse(&args[*i + 1]);
+            *i += 2;
+        }
+        "--seccomp-fields" if has_next => {
+            cfg.seccomp_fields.apply_cli_spec(&args[*i + 1]);
             *i += 2;
         }
         "--seccomp-clear" => {
@@ -2587,33 +2706,20 @@ impl SeccompPolicy {
 
         let mut any_log = matches!(
             default_verdict,
-            SeccompVerdict::Deny {
-                notify: SeccompNotify::Log,
-                ..
-            }
+            SeccompVerdict::Deny { notify, .. } if notify.logs()
         );
         let mut any_notify = matches!(
             default_verdict,
-            SeccompVerdict::Deny {
-                notify: SeccompNotify::Notify,
-                ..
-            }
+            SeccompVerdict::Deny { notify, .. } if notify.notifies()
         );
 
         let mut x86_64: HashMap<u32, Vec<CompiledRule>> = HashMap::new();
         let mut i386: HashMap<u32, Vec<CompiledRule>> = HashMap::new();
 
         for rule in rules {
-            match rule.verdict {
-                SeccompVerdict::Deny {
-                    notify: SeccompNotify::Log,
-                    ..
-                } => any_log = true,
-                SeccompVerdict::Deny {
-                    notify: SeccompNotify::Notify,
-                    ..
-                } => any_notify = true,
-                _ => {}
+            if let SeccompVerdict::Deny { notify, .. } = rule.verdict {
+                any_log |= notify.logs();
+                any_notify |= notify.notifies();
             }
             let compiled = CompiledRule {
                 priority: rule.priority,
@@ -2690,9 +2796,10 @@ fn print_seccomp_list(cfg: &SandboxConfig) {
         "allowlist"
     };
     println!(
-        "default: notify={} action={} mode={mode}",
+        "default: notify={} action={} mode={mode} fields={}",
         cfg.seccomp_notify.as_str(),
-        cfg.seccomp_action.as_str()
+        cfg.seccomp_action.as_str(),
+        cfg.seccomp_fields.format_enabled().join(",")
     );
     if cfg.seccomp_allow.is_empty() {
         println!("allow: (empty)");
@@ -2706,6 +2813,7 @@ fn print_seccomp_list(cfg: &SandboxConfig) {
         SeccompNotify::None,
         SeccompNotify::Log,
         SeccompNotify::Notify,
+        SeccompNotify::NotifyLog,
     ] {
         for action in [
             SeccompAction::Eperm,
@@ -2808,6 +2916,7 @@ fn seccomp_allows_userns(cfg: &SandboxConfig) -> bool {
             SeccompNotify::None,
             SeccompNotify::Log,
             SeccompNotify::Notify,
+            SeccompNotify::NotifyLog,
         ]
         .into_iter()
         .any(|n| {
@@ -3155,80 +3264,210 @@ fn format_utc_timestamp() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn append_seccomp_log(
-    ctx: &SeccompMonitorCtx<'_>,
-    req: &SeccompNotif,
-    arch_str: &str,
-    syscall_name: &str,
+struct SeccompProcInfo {
+    comm: String,
+    exe: String,
+    ip_loc: String,
+}
+
+fn resolve_ip_location(pid: u32, ip: u64) -> String {
+    if pid == 0 || ip == 0 {
+        return "?".to_string();
+    }
+    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return "?".to_string();
+    };
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some((start_s, end_s)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            u64::from_str_radix(start_s, 16),
+            u64::from_str_radix(end_s, 16),
+        ) else {
+            continue;
+        };
+        if ip < start || ip >= end {
+            continue;
+        }
+        let perms = parts.next().unwrap_or("?");
+        let offset = parts
+            .next()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .unwrap_or(0);
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let path_part = parts.collect::<Vec<_>>().join(" ");
+        if path_part.is_empty() {
+            return format!("anon:{perms}+{:#x}", ip - start);
+        }
+        let label = Path::new(&path_part)
+            .file_name()
+            .map_or_else(|| path_part.clone(), |n| n.to_string_lossy().into_owned());
+        return format!("{label}+{:#x}", (ip - start) + offset);
+    }
+    "?".to_string()
+}
+
+fn read_seccomp_proc_info(pid: u32, ip: u64, fields: SeccompReportFields) -> SeccompProcInfo {
+    if pid == 0 {
+        return SeccompProcInfo {
+            comm: "?".to_string(),
+            exe: "?".to_string(),
+            ip_loc: "?".to_string(),
+        };
+    }
+    let comm = if fields.has(SECCOMP_FIELD_COMM) {
+        fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "?".to_string())
+    } else {
+        String::new()
+    };
+    let exe = if fields.has(SECCOMP_FIELD_EXE) {
+        fs::read_link(format!("/proc/{pid}/exe"))
+            .map_or_else(|_| "?".to_string(), |p| p.to_string_lossy().into_owned())
+    } else {
+        String::new()
+    };
+    let ip_loc = if fields.has(SECCOMP_FIELD_IP_LOCATION) {
+        resolve_ip_location(pid, ip)
+    } else {
+        String::new()
+    };
+    SeccompProcInfo { comm, exe, ip_loc }
+}
+
+struct SeccompEvent<'a> {
+    ts: String,
+    app_id: &'a str,
+    pid: u32,
+    proc_info: &'a SeccompProcInfo,
+    arch_str: &'a str,
+    syscall_name: &'a str,
     nr: u32,
     action: SeccompAction,
-) {
-    if let Some(parent) = ctx.log_path.parent() {
+    count: u64,
+    ip: u64,
+    args: [u64; 6],
+    fields: SeccompReportFields,
+}
+
+fn format_seccomp_event_lines(ev: &SeccompEvent<'_>) -> (String, String, String) {
+    let f = ev.fields;
+    let mut header_parts = Vec::new();
+    if f.has(SECCOMP_FIELD_TIMESTAMP) {
+        header_parts.push(format!("[{}]", ev.ts));
+    }
+    if f.has(SECCOMP_FIELD_APP_ID) {
+        header_parts.push(format!("app={}", ev.app_id));
+    }
+    if f.has(SECCOMP_FIELD_PID) {
+        header_parts.push(format!("pid={}", ev.pid));
+    }
+    if f.has(SECCOMP_FIELD_COMM) {
+        header_parts.push(format!("comm={}", ev.proc_info.comm));
+    }
+    if f.has(SECCOMP_FIELD_EXE) {
+        header_parts.push(format!("exe={}", ev.proc_info.exe));
+    }
+
+    let mut sys_parts = Vec::new();
+    if f.has(SECCOMP_FIELD_NR) {
+        sys_parts.push(format!("syscall={}({})", ev.syscall_name, ev.nr));
+    } else {
+        sys_parts.push(format!("syscall={}", ev.syscall_name));
+    }
+    if f.has(SECCOMP_FIELD_ARCH) {
+        sys_parts.push(format!("arch={}", ev.arch_str));
+    }
+    if f.has(SECCOMP_FIELD_ACTION) {
+        sys_parts.push(format!("action={}", ev.action.as_str()));
+    }
+    if f.has(SECCOMP_FIELD_COUNT) {
+        sys_parts.push(format!("count={}", ev.count));
+    }
+
+    let mut extra_parts = Vec::new();
+    match (f.has(SECCOMP_FIELD_IP), f.has(SECCOMP_FIELD_IP_LOCATION)) {
+        (true, true) => extra_parts.push(format!("ip={:#x}({})", ev.ip, ev.proc_info.ip_loc)),
+        (true, false) => extra_parts.push(format!("ip={:#x}", ev.ip)),
+        (false, true) => extra_parts.push(format!("loc={}", ev.proc_info.ip_loc)),
+        (false, false) => {}
+    }
+    if f.has(SECCOMP_FIELD_ARGS) {
+        let args = ev.args;
+        extra_parts.push(format!(
+            "args=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
+            args[0], args[1], args[2], args[3], args[4], args[5]
+        ));
+    }
+
+    let mut log_parts = Vec::new();
+    log_parts.extend(header_parts.iter().cloned());
+    log_parts.extend(sys_parts.iter().cloned());
+    log_parts.extend(extra_parts.iter().cloned());
+    let log_line = log_parts.join(" ");
+
+    let summary = if f.has(SECCOMP_FIELD_APP_ID) {
+        format!("Seccomp blocked ({})", ev.app_id)
+    } else {
+        "Seccomp blocked".to_string()
+    };
+
+    let notify_header: Vec<String> = header_parts
+        .into_iter()
+        .filter(|p| !p.starts_with("app="))
+        .collect();
+    let mut body_lines = Vec::new();
+    if !notify_header.is_empty() {
+        body_lines.push(notify_header.join(" "));
+    }
+    body_lines.push(sys_parts.join(" "));
+    if !extra_parts.is_empty() {
+        body_lines.extend(extra_parts);
+    }
+
+    (log_line, summary, body_lines.join("\n"))
+}
+
+fn append_seccomp_log(log_path: &Path, log_line: &str) {
+    if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(ctx.log_path)
+        .open(log_path)
     {
-        let ts = format_utc_timestamp();
-        let args = req.data.args;
-        let _ = writeln!(
-            file,
-            "[{ts}] app={} pid={} arch={arch_str} syscall={syscall_name}({nr}) action={} args=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
-            ctx.app_id,
-            req.pid,
-            action.as_str(),
-            args[0],
-            args[1],
-            args[2],
-            args[3],
-            args[4],
-            args[5],
-        );
+        let _ = writeln!(file, "{log_line}");
     }
-}
-
-#[derive(Clone, Copy)]
-struct NotifStats {
-    replace_id: Option<u32>,
-    count: u64,
 }
 
 fn send_seccomp_notification(
-    ctx: &SeccompMonitorCtx<'_>,
-    req: &SeccompNotif,
-    arch_str: &str,
-    syscall_name: &str,
-    nr: u32,
-    action: SeccompAction,
-    stats: NotifStats,
+    notify_bin: &Path,
+    summary: &str,
+    body: &str,
+    replace_id: Option<u32>,
 ) -> Option<u32> {
-    let mut cmd = Command::new(ctx.notify_bin);
+    let mut cmd = Command::new(notify_bin);
     cmd.args(["-u", "critical", "-p"]);
-    if let Some(id) = stats.replace_id {
+    if let Some(id) = replace_id {
         cmd.args(["-r", &id.to_string()]);
     }
-    let summary = format!("Seccomp blocked ({})", ctx.app_id);
-    let args = req.data.args;
-    let body = format!(
-        "Syscall: {syscall_name} ({arch_str}:{nr}) action={} [x{}]\nargs=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
-        action.as_str(),
-        stats.count,
-        args[0],
-        args[1],
-        args[2],
-        args[3],
-        args[4],
-        args[5],
-    );
-    cmd.arg(&summary).arg(&body);
+    cmd.arg(summary).arg(body);
     let out = cmd.output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
         .ok()
-        .or(stats.replace_id)
+        .or(replace_id)
 }
 
 struct SeccompMonitorCtx<'a> {
@@ -3237,6 +3476,7 @@ struct SeccompMonitorCtx<'a> {
     notify_bin: &'a Path,
     log_path: &'a Path,
     app_id: &'a str,
+    fields: SeccompReportFields,
 }
 
 fn handle_seccomp_notif_fd(
@@ -3261,6 +3501,13 @@ fn handle_seccomp_notif_fd(
     let verdict = ctx
         .policy
         .match_verdict(req.data.arch, nr_u32, req.data.args);
+
+    let proc_info = match verdict {
+        SeccompVerdict::Deny { notify, .. } if notify.logs() || notify.notifies() => Some(
+            read_seccomp_proc_info(req.pid, req.data.instruction_pointer, ctx.fields),
+        ),
+        _ => None,
+    };
 
     let (error_code, kill_sig) = match verdict {
         SeccompVerdict::Allow => (0, None),
@@ -3289,29 +3536,37 @@ fn handle_seccomp_notif_fd(
         unsafe { kill(pid_i32, sig) };
     }
 
-    if let SeccompVerdict::Deny { notify, action } = verdict {
+    if let SeccompVerdict::Deny { notify, action } = verdict
+        && let Some(ref info) = proc_info
+    {
         let (arch_str, name) = ctx.table.resolve_name(req.data.arch, nr_u32);
-        match notify {
-            SeccompNotify::Notify => {
-                let entry = counts.entry((req.data.arch, nr_u32)).or_insert((None, 0));
-                entry.1 += 1;
-                entry.0 = send_seccomp_notification(
-                    ctx,
-                    &req,
-                    arch_str,
-                    &name,
-                    nr_u32,
-                    action,
-                    NotifStats {
-                        replace_id: entry.0,
-                        count: entry.1,
-                    },
-                );
-            }
-            SeccompNotify::Log => {
-                append_seccomp_log(ctx, &req, arch_str, &name, nr_u32, action);
-            }
-            SeccompNotify::None => {}
+        let entry = counts.entry((req.data.arch, nr_u32)).or_insert((None, 0));
+        entry.1 += 1;
+        let ts = if ctx.fields.has(SECCOMP_FIELD_TIMESTAMP) {
+            format_utc_timestamp()
+        } else {
+            String::new()
+        };
+        let ev = SeccompEvent {
+            ts,
+            app_id: ctx.app_id,
+            pid: req.pid,
+            proc_info: info,
+            arch_str,
+            syscall_name: &name,
+            nr: nr_u32,
+            action,
+            count: entry.1,
+            ip: req.data.instruction_pointer,
+            args: req.data.args,
+            fields: ctx.fields,
+        };
+        let (log_line, summary, body) = format_seccomp_event_lines(&ev);
+        if notify.logs() {
+            append_seccomp_log(ctx.log_path, &log_line);
+        }
+        if notify.notifies() {
+            entry.0 = send_seccomp_notification(ctx.notify_bin, &summary, &body, entry.0);
         }
     }
     false
@@ -3345,6 +3600,7 @@ fn start_seccomp_monitor(
     notify_bin: PathBuf,
     log_path: PathBuf,
     app_id: String,
+    fields: SeccompReportFields,
 ) -> SeccompMonitorHandle {
     let sock_path = runtime.join("seccomp.sock");
     let _ = fs::remove_file(&sock_path);
@@ -3378,6 +3634,7 @@ fn start_seccomp_monitor(
             notify_bin: &notify_bin,
             log_path: &log_path,
             app_id: &app_id,
+            fields,
         };
 
         let mut stopping = false;
@@ -3684,46 +3941,68 @@ fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool) -> i32 {
 }
 
 fn print_help_and_exit() -> ! {
-    println!(
-        "Usage: sb-run [OPTIONS] [-- COMMAND [ARGS...]]\n\n\
-        Options:\n\
-          -h, --help                 Show this help message and exit\n\
-          --config <PATH|none>       Use specific config JSON or 'none'\n\
-          --id <APP_ID>              Sandbox application identifier\n\
-          --dir <PATH>               Custom home directory persistence path\n\
-          --net <MODE>               Network: sandboxed | singbox | passthrough | off\n\
-          --singbox-config <PATH>    Custom sing-box config JSON file\n\
-          --singbox-json <JSON>      Inline sing-box config JSON string\n\
-          --edit-singbox             Edit sing-box config in $EDITOR before launch\n\
-          --seccomp / --no-seccomp   Enable/disable seccomp syscall filter\n\
-          --seccomp-action <ACT>     Default action: eperm | enosys | eacces | einval | enotsup | kill | trap\n\
-          --seccomp-notify <MODE>    Default notify: notify | log | none\n\
-          --seccomp-allow <RULES>    Allow comma-separated rules ([@prio:]syscall[:cond])\n\
-          --seccomp-block <RULES>    Block syscalls or add default deny rules\n\
-          --seccomp-deny <N:A:RULES> Add deny rules for notify:action:rules\n\
-          --seccomp-clear            Clear seccomp allow list before subsequent allow/file\n\
-          --seccomp-file <PATH>      Custom allowed syscalls file (JSON array or lines)\n\
-          --seccomp-list             Print effective seccomp rules and policy\n\
-          --edit-seccomp             Edit allowed syscalls in $EDITOR\n\
-          --gpu / --no-gpu           Toggle GPU acceleration\n\
-          --gamepad / --no-gamepad   Toggle gamepad/controller access\n\
-          --pulse <MODE>             PulseAudio: sandboxed | passthrough | off\n\
-          --pipewire <MODE>          PipeWire: sandboxed | passthrough | off\n\
-          --microphone <MODE>        Microphone: off | portal | allow\n\
-          --wayland <MODE>           Wayland: sandboxed | passthrough | off\n\
-          --x11 <MODE>               X11: sandboxed | passthrough | off\n\
-          --webcam <MODE>            Webcam: auto | portal | off\n\
-          --dbus <MODE>              D-Bus: sandboxed | passthrough | off\n\
-          --dbus-talk/own/see <NAME> D-Bus session policy rules\n\
-          --landlock / --no-landlock Toggle Landlock signal scoping\n\
-          --tmpfs / --share-pid      Ephemeral home / shared host PID namespace\n\
-          --portals / --no-portals   Toggle XDG portals\n\
-          --flatpak-portal           Enable org.freedesktop.portal.Flatpak sub-sandbox portal\n\
-          --shm <MODE> / --tmp <M>   sandboxed | passthrough\n\
-          --ro / --rw / --dev <P>    Bind mounts\n\
-          --env <KEY=VAL>            Set environment variable\n\
-          --bwrap-arg <ARG>          Raw argument for Bubblewrap"
-    );
+    println!(concat!(
+        "Usage: sb-run [OPTIONS] [-- COMMAND [ARGS...]]\n\n",
+        "Options:\n",
+        "  -h, --help                        Show this help message and exit\n",
+        "  -v, --verbose                     Enable verbose sandbox startup diagnostics\n",
+        "  --config <PATH|none>              Use specific config JSON or 'none'\n",
+        "  --id <APP_ID>                     Sandbox application identifier\n",
+        "  --dir <PATH>                      Custom home directory persistence path\n",
+        "  --cli / --gui                     CLI foreground stdio/TTY mode vs GUI scope mode\n",
+        "  --uid <UID> / --gid <GID>         Override sandbox user/group ID mapping\n",
+        "  --net <MODE> / --no-net           Network: sandboxed | singbox | passthrough | off\n",
+        "  --singbox-config <PATH>           Custom sing-box config JSON file\n",
+        "  --singbox-json <JSON>             Inline sing-box config JSON string\n",
+        "  --edit-singbox                    Edit sing-box config in $EDITOR before launch\n",
+        "  --pasta-arg <ARG>                 Extra argument passed to pasta\n",
+        "  --bridge <SPEC>                   TCP bridge rule (from|to:[addr:]ports)\n",
+        "  --vpnify                          Wrap sandbox execution inside vpnify\n",
+        "  --seccomp / --no-seccomp          Enable/disable seccomp syscall filter\n",
+        "  --seccomp-action <ACT>            Default action: eperm | enosys | eacces | einval | enotsup | kill | trap\n",
+        "  --seccomp-notify <MODE>           Default notify: notify | log | notify_log | none\n",
+        "  --seccomp-fields <SPEC>           Log/notify fields: all | none | CSV | +/-field\n",
+        "                                    (timestamp,app_id,pid,comm,exe,arch,nr,action,count,ip,ip_location,args)\n",
+        "  --seccomp-allow <RULES>           Allow comma-separated rules ([@prio:]syscall[:cond])\n",
+        "  --seccomp-block <RULES>           Block syscalls or add default deny rules\n",
+        "  --seccomp-deny <N:A:RULES>        Add deny rules for notify:action:rules\n",
+        "  --seccomp-clear                   Clear seccomp allow list before subsequent allow/file\n",
+        "  --seccomp-file <PATH>             Custom allowed syscalls file (JSON array or lines)\n",
+        "  --syscalls-file <PATH>            Custom syscall number table JSON\n",
+        "  --seccomp-list                    Print effective seccomp rules and policy\n",
+        "  --edit-seccomp                    Edit allowed syscalls in $EDITOR\n",
+        "  --gpu / --no-gpu                  Toggle GPU acceleration\n",
+        "  --gamepad / --no-gamepad          Toggle gamepad/controller access\n",
+        "  --audio / --no-audio              Enable/disable both PulseAudio and PipeWire\n",
+        "  --pulse <MODE> / --no-pulse       PulseAudio: sandboxed | passthrough | off\n",
+        "  --pipewire <M> / --no-pipewire    PipeWire: sandboxed | passthrough | off\n",
+        "  --microphone <MODE>               Microphone: off | portal | allow\n",
+        "  --wayland <M> / --no-wayland      Wayland: sandboxed | passthrough | off\n",
+        "  --x11 <MODE> / --no-x11           X11: sandboxed | passthrough | off\n",
+        "  --webcam <MODE>                   Webcam: auto | portal | off | <nodes>\n",
+        "  --dbus <MODE> / --no-dbus         Session D-Bus: sandboxed | passthrough | off\n",
+        "  --dbus-talk/own/see/call <V>      Session D-Bus filter rules (--dbus-arg <ARG>)\n",
+        "  --system-dbus / --no-system-dbus  Filtered system D-Bus proxy\n",
+        "  --system-dbus-talk/own/see/call <V> System D-Bus filter rules (--system-dbus-arg <ARG>)\n",
+        "  --landlock / --no-landlock        Toggle Landlock signal scoping\n",
+        "  --share-ipc / --unshare-ipc       Share or isolate host IPC namespace\n",
+        "  --share-pid / --unshare-pid       Share or isolate host PID namespace\n",
+        "  --tmpfs / --no-tmpfs              Toggle ephemeral runtime home cleaned up on exit\n",
+        "  --scope / --no-scope              Toggle app2unit systemd scope migration\n",
+        "  --portals / --no-portals          Toggle XDG portals\n",
+        "  --flatpak-info                    Mount /.flatpak-info metadata\n",
+        "  --flatpak-portal / --no-flatpak-portal Toggle Flatpak sub-sandbox portal\n",
+        "  --shm <MODE> / --tmp <MODE>       sandboxed | passthrough\n",
+        "  --ro / --rw / --dev <PATH>        Bind mounts (accepts SRC:DST); --mkdir <PATH>\n",
+        "  --fhs-env <SPEC.json>             Host-side buildFHSEnv spec JSON path\n",
+        "  --inside-init <CMD>               Shell command run inside sandbox before exec\n",
+        "  --env <KEY=VAL>                   Set environment variable\n",
+        "  --bwrap-arg <ARG>                 Raw argument for Bubblewrap\n",
+        "  --<helper>-bin <PATH>             Override helper path (bwrap, executor, dbus-proxy,\n",
+        "                                    way-secure, pasta, xwayland-satellite, singbox,\n",
+        "                                    rust-bridge, app2unit, systemctl, vpnify,\n",
+        "                                    notify-send, pw-v4l2)"
+    ));
     exit(0);
 }
 
@@ -4674,11 +4953,23 @@ fn wait_for_file_created(dir: &Path, file_name: &str, timeout_ms: i32) -> bool {
     full_path.exists()
 }
 
-fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -> Vec<i32> {
+fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path) -> Option<Child> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).arg("-s").arg(host_sock);
+    unsafe {
+        cmd.pre_exec(|| {
+            prctl(1, 15, 0, 0, 0);
+            Ok(())
+        });
+    }
+    cmd.spawn().ok()
+}
+
+fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -> Vec<Child> {
     if cfg.network == "passthrough" {
         return Vec::new();
     }
-    let mut pids = Vec::new();
+    let mut children = Vec::new();
     let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
 
     for (idx, bridge) in cfg.bridges.iter().enumerate() {
@@ -4690,13 +4981,12 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
 
         match bridge.direction {
             BridgeDirection::FromSandbox => {
-                if let Ok(c) = Command::new(&cfg.rust_bridge_bin)
-                    .args(["-r", "pass", "--address", &addr_spec, "-s"])
-                    .arg(&host_sock)
-                    .spawn()
-                    && let Ok(p) = i32::try_from(c.id())
-                {
-                    pids.push(p);
+                if let Some(c) = spawn_host_bridge(
+                    &cfg.rust_bridge_bin,
+                    &["-r", "pass", "--address", &addr_spec],
+                    &host_sock,
+                ) {
+                    children.push(c);
                 }
                 wait_for_file_created(sandbox_runtime, &sock_name, 500);
                 let mut bridge_cfg = SandboxConfig::for_helper_stub(cfg);
@@ -4708,7 +4998,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     addr_spec,
                     "-s".into(),
                     in_sandbox_sock,
-                    "-d".into(),
                 ];
                 let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None);
             }
@@ -4725,19 +5014,17 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                 ];
                 let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None);
                 wait_for_file_created(sandbox_runtime, &sock_name, 500);
-                if let Ok(c) = Command::new(&cfg.rust_bridge_bin)
-                    .args(["-r", "listen", "--address", &addr_spec, "-s"])
-                    .arg(&host_sock)
-                    .arg("-d")
-                    .spawn()
-                    && let Ok(p) = i32::try_from(c.id())
-                {
-                    pids.push(p);
+                if let Some(c) = spawn_host_bridge(
+                    &cfg.rust_bridge_bin,
+                    &["-r", "listen", "--address", &addr_spec],
+                    &host_sock,
+                ) {
+                    children.push(c);
                 }
             }
         }
     }
-    pids
+    children
 }
 
 impl SandboxConfig {
@@ -4792,6 +5079,7 @@ impl SandboxConfig {
             syscalls_file: parent.syscalls_file.clone(),
             seccomp_action: parent.seccomp_action,
             seccomp_notify: parent.seccomp_notify,
+            seccomp_fields: parent.seccomp_fields,
             seccomp_allow: Vec::new(),
             seccomp_deny: BTreeMap::new(),
             seccomp_cli_ops: Vec::new(),
@@ -5068,7 +5356,6 @@ fn resolve_sandbox_home(cfg: &SandboxConfig, runtime_base: &str) -> PathBuf {
 fn cleanup_session(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
-    bridge_pids: &[i32],
     mut helpers: HelperProcesses,
     seccomp_mon: Option<&mut SeccompMonitorHandle>,
     portal: Option<&mut FlatpakPortalHandle>,
@@ -5098,12 +5385,10 @@ fn cleanup_session(
     for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
         .into_iter()
         .flatten()
+        .chain(&mut helpers.bridges)
     {
         let _ = c.kill();
         let _ = c.wait();
-    }
-    for pid in bridge_pids {
-        unsafe { kill(*pid, 15) };
     }
     for idx in 0..cfg.bridges.len() {
         let _ = fs::remove_file(paths.runtime.join(format!("bridge_{idx}.sock")));
@@ -5134,7 +5419,10 @@ fn cleanup_session(
     {
         let _ = Command::new(&cfg.systemctl_bin)
             .args(["--user", "--no-block", "stop", &scope])
-            .spawn();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -5266,21 +5554,117 @@ struct MonitorContext<'a> {
     cgroup_events_fd: i32,
     child_fd: i32,
     migrator_fd: i32,
+    sig_fd: i32,
     migrator_listener: Option<&'a UnixListener>,
     procs_path: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+enum MonitorExit {
+    Normal,
+    Signal(i32),
+}
+
+fn create_termination_signalfd() -> Option<(SigMaskGuard, OwnedFd)> {
+    let mut mask = SigSet([0u64; 16]);
+    let mut old_mask = SigSet([0u64; 16]);
+    unsafe {
+        sigemptyset(&raw mut mask);
+        sigaddset(&raw mut mask, SIGINT);
+        sigaddset(&raw mut mask, SIGTERM);
+        if sigprocmask(SIG_BLOCK, &raw const mask, &raw mut old_mask) != 0 {
+            return None;
+        }
+    }
+    let guard = SigMaskGuard { old_mask };
+    let fd = unsafe { signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK) };
+    if fd < 0 {
+        return None;
+    }
+    Some((guard, unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn read_signal_from_fd(sig_fd: RawFd) -> Option<i32> {
+    let mut buf = [0u8; 128];
+    let n = unsafe { read(sig_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 4 {
+        return None;
+    }
+    i32::try_from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])).ok()
+}
+
+fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32) -> i32 {
+    if sig_fd < 0 {
+        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+    }
+    let Ok(pid_i32) = i32::try_from(child.id()) else {
+        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+    };
+    let Some(child_pfd) = pidfd_open(pid_i32) else {
+        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+    };
+    let mut pfds = [
+        PollFd {
+            fd: child_pfd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: sig_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    let exit_code = loop {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        let res = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+        if res < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break 1;
+        }
+        if (pfds[1].revents & POLLIN) != 0 {
+            let sig = read_signal_from_fd(sig_fd).unwrap_or(SIGTERM);
+            let _ = child.kill();
+            let _ = child.wait();
+            break 128 + sig;
+        }
+        if pfds[0].revents != 0 {
+            break child.wait().map_or(1, |s| s.code().unwrap_or(1));
+        }
+    };
+    unsafe { close(child_pfd) };
+    exit_code
+}
+
+fn terminate_cgroup_procs(cgroup_path: &str) {
+    let self_pid = unsafe { getpid() };
+    for sub in ["inside/cgroup.procs", "helpers/cgroup.procs"] {
+        for pid in read_pids_from_file(&PathBuf::from(cgroup_path).join(sub)) {
+            if pid > 0 && pid != self_pid {
+                unsafe { kill(pid, SIGTERM) };
+            }
+        }
+    }
 }
 
 fn process_epoll_events(
     ctx: &MonitorContext<'_>,
     events: &[EpollEvent],
     monitored: &mut BTreeSet<i32>,
-) -> bool {
+) -> Option<MonitorExit> {
     for event in events {
         let Ok(fd) = i32::try_from(event.data) else {
             continue;
         };
+        if ctx.sig_fd >= 0 && fd == ctx.sig_fd {
+            let sig = read_signal_from_fd(ctx.sig_fd).unwrap_or(SIGTERM);
+            return Some(MonitorExit::Signal(sig));
+        }
         if fd == ctx.child_fd {
-            return true;
+            return Some(MonitorExit::Normal);
         }
         if ctx.migrator_fd >= 0 && fd == ctx.migrator_fd {
             if let Some(l) = ctx.migrator_listener
@@ -5309,11 +5693,10 @@ fn process_epoll_events(
         }
         ctx.epoll.del_and_close(fd);
     }
-    false
+    None
 }
 
 struct ScopeMonitorArgs<'a> {
-    bridge_pids: &'a [i32],
     helpers: HelperProcesses,
     seccomp_mon: Option<SeccompMonitorHandle>,
     portal: Option<FlatpakPortalHandle>,
@@ -5322,98 +5705,134 @@ struct ScopeMonitorArgs<'a> {
     initial_seen: bool,
 }
 
+fn monitor_cgroup_until_exit(
+    cgroup_path: &str,
+    child: &Child,
+    migrator_listener: Option<&UnixListener>,
+    mut has_seen_apps: bool,
+    sig_fd: i32,
+) -> Option<MonitorExit> {
+    let epoll = Epoll::new()?;
+    let procs_path = PathBuf::from(cgroup_path).join("inside/cgroup.procs");
+    let events_path = PathBuf::from(cgroup_path).join("inside/cgroup.events");
+    let c_events = CString::new(events_path.into_os_string().as_bytes()).ok();
+    let cgroup_events_fd = c_events.map_or(-1, |p| unsafe { open(p.as_ptr(), 0) });
+    if cgroup_events_fd >= 0 {
+        let mut drain_buf = [0u8; 256];
+        unsafe {
+            lseek(cgroup_events_fd, 0, 0);
+            read(
+                cgroup_events_fd,
+                drain_buf.as_mut_ptr().cast(),
+                drain_buf.len(),
+            );
+        };
+        epoll.add_pri(cgroup_events_fd);
+    }
+
+    let child_i32 = i32::try_from(child.id()).unwrap_or(0);
+    let child_fd = pidfd_open(child_i32).unwrap_or(-1);
+    if child_fd >= 0 {
+        epoll.add(child_fd);
+    }
+    let migrator_fd = migrator_listener.map_or(-1, AsRawFd::as_raw_fd);
+    if migrator_fd >= 0 {
+        epoll.add(migrator_fd);
+    }
+    if sig_fd >= 0 {
+        epoll.add(sig_fd);
+    }
+
+    let ctx = MonitorContext {
+        epoll: &epoll,
+        cgroup_events_fd,
+        child_fd,
+        migrator_fd,
+        sig_fd,
+        migrator_listener,
+        procs_path: &procs_path,
+    };
+    let mut monitored = BTreeSet::new();
+    let mut exit_reason = MonitorExit::Normal;
+
+    loop {
+        let inside_pids = read_pids_from_file(&procs_path);
+        if (has_seen_apps || migrator_listener.is_some()) && inside_pids.is_empty() {
+            break;
+        }
+        for &pid in &inside_pids {
+            has_seen_apps = true;
+            if monitored.contains(&pid) {
+                continue;
+            }
+            if let Some(pfd) = pidfd_open(pid) {
+                if epoll.add(pfd) {
+                    monitored.insert(pid);
+                } else {
+                    unsafe { close(pfd) };
+                }
+            }
+        }
+        let mut events = [EpollEvent { events: 0, data: 0 }; 16];
+        let n = match epoll.wait(&mut events, -1) {
+            Ok(n) => n,
+            Err(4) => continue,
+            Err(_) => break,
+        };
+        if let Some(reason) = process_epoll_events(&ctx, &events[..n], &mut monitored) {
+            exit_reason = reason;
+            break;
+        }
+    }
+
+    if cgroup_events_fd >= 0 {
+        unsafe { close(cgroup_events_fd) };
+    }
+    Some(exit_reason)
+}
+
 fn monitor_scope_and_cleanup(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     mut args: ScopeMonitorArgs<'_>,
-) {
-    if let Ok(cgroup_path) = env::var("MY_CGROUP") {
-        let procs_path = PathBuf::from(&cgroup_path).join("inside/cgroup.procs");
-        let events_path = PathBuf::from(&cgroup_path).join("inside/cgroup.events");
-        let mut has_seen_apps = args.initial_seen;
+) -> ! {
+    let sig_state = create_termination_signalfd();
+    let sig_fd = sig_state.as_ref().map_or(-1, |(_, f)| f.as_raw_fd());
+    let mut exit_code = 0;
 
-        if let Some(epoll) = Epoll::new() {
-            let c_events = CString::new(events_path.into_os_string().as_bytes()).ok();
-            let cgroup_events_fd = c_events.map_or(-1, |p| unsafe { open(p.as_ptr(), 0) });
-            if cgroup_events_fd >= 0 {
-                let mut drain_buf = [0u8; 256];
-                unsafe {
-                    lseek(cgroup_events_fd, 0, 0);
-                    read(
-                        cgroup_events_fd,
-                        drain_buf.as_mut_ptr().cast(),
-                        drain_buf.len(),
-                    );
-                };
-                epoll.add_pri(cgroup_events_fd);
-            }
-
-            let child_i32 = i32::try_from(args.child.id()).unwrap_or(0);
-            let child_fd = pidfd_open(child_i32).unwrap_or(-1);
-            if child_fd >= 0 {
-                epoll.add(child_fd);
-            }
-            let migrator_fd = args.migrator_listener.map_or(-1, AsRawFd::as_raw_fd);
-            if migrator_fd >= 0 {
-                epoll.add(migrator_fd);
-            }
-
-            let ctx = MonitorContext {
-                epoll: &epoll,
-                cgroup_events_fd,
-                child_fd,
-                migrator_fd,
-                migrator_listener: args.migrator_listener,
-                procs_path: &procs_path,
-            };
-            let mut monitored = BTreeSet::new();
-
-            loop {
-                let inside_pids = read_pids_from_file(&procs_path);
-                if (has_seen_apps || args.migrator_listener.is_some()) && inside_pids.is_empty() {
-                    break;
-                }
-                for &pid in &inside_pids {
-                    has_seen_apps = true;
-                    if monitored.contains(&pid) {
-                        continue;
-                    }
-                    if let Some(pfd) = pidfd_open(pid) {
-                        if epoll.add(pfd) {
-                            monitored.insert(pid);
-                        } else {
-                            unsafe { close(pfd) };
-                        }
-                    }
-                }
-                let mut events = [EpollEvent { events: 0, data: 0 }; 16];
-                let n = match epoll.wait(&mut events, -1) {
-                    Ok(n) => n,
-                    Err(4) => continue,
-                    Err(_) => break,
-                };
-                if process_epoll_events(&ctx, &events[..n], &mut monitored) {
-                    break;
-                }
-            }
-            if cgroup_events_fd >= 0 {
-                unsafe { close(cgroup_events_fd) };
-            }
-        } else {
+    if let Ok(cgroup_path) = env::var("MY_CGROUP")
+        && let Some(reason) = monitor_cgroup_until_exit(
+            &cgroup_path,
+            args.child,
+            args.migrator_listener,
+            args.initial_seen,
+            sig_fd,
+        )
+    {
+        if let MonitorExit::Signal(sig) = reason {
+            let _ = args.child.kill();
             let _ = args.child.wait();
+            terminate_cgroup_procs(&cgroup_path);
+            exit_code = 128 + sig;
         }
     } else {
-        let _ = args.child.wait();
+        let status = wait_for_child_or_signal(args.child, sig_fd);
+        if status >= 128 {
+            if let Ok(cgroup_path) = env::var("MY_CGROUP") {
+                terminate_cgroup_procs(&cgroup_path);
+            }
+            exit_code = status;
+        }
     }
 
     cleanup_session(
         cfg,
         paths,
-        args.bridge_pids,
         args.helpers,
         args.seccomp_mon.as_mut(),
         args.portal.as_mut(),
     );
+    exit(exit_code);
 }
 
 // ---------------------------------------------------------------------------
@@ -7578,6 +7997,7 @@ fn start_seccomp_monitor_if_needed(
                 cfg.notify_send_bin.clone(),
                 log_path,
                 cfg.app_id.clone(),
+                cfg.seccomp_fields,
             ))
         }
         _ => None,
@@ -7628,18 +8048,17 @@ fn main() {
         seccomp_mon.is_some(),
     );
 
-    let bridge_pids = if cfg.bridges.is_empty() {
-        Vec::new()
-    } else {
-        setup_bridges(&cfg, &paths.runtime, &paths.ipc_sock)
-    };
+    if !cfg.bridges.is_empty() {
+        helpers.bridges = setup_bridges(&cfg, &paths.runtime, &paths.ipc_sock);
+    }
 
     if cfg.command.is_empty() {
-        let status = child.wait().map_or(1, |s| s.code().unwrap_or(1));
+        let sig_state = create_termination_signalfd();
+        let sig_fd = sig_state.as_ref().map_or(-1, |(_, f)| f.as_raw_fd());
+        let status = wait_for_child_or_signal(&mut child, sig_fd);
         cleanup_session(
             &cfg,
             &paths,
-            &bridge_pids,
             helpers,
             seccomp_mon.as_mut(),
             flatpak_portal.as_mut(),
@@ -7660,7 +8079,6 @@ fn main() {
         cleanup_session(
             &cfg,
             &paths,
-            &bridge_pids,
             helpers,
             seccomp_mon.as_mut(),
             flatpak_portal.as_mut(),
@@ -7675,7 +8093,6 @@ fn main() {
         &cfg,
         &paths,
         ScopeMonitorArgs {
-            bridge_pids: &bridge_pids,
             helpers,
             seccomp_mon,
             portal: flatpak_portal,
@@ -7684,7 +8101,6 @@ fn main() {
             initial_seen,
         },
     );
-    exit(0);
 }
 
 unsafe extern "C" {

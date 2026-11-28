@@ -62,7 +62,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     }
 
-    return {"hypr-session-lock-blur", "Enables alpha-masked blur for session lock", "l0lk3k", "0.1"};
+    return {"hypr-session-lock-blur", "Enables alpha-masked blur for session lock", "DADA30000", "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

@@ -61,6 +61,9 @@ let
     for f in /sys/block/$1/slaves/*/queue/scheduler /sys/block/$1/slaves/*/../queue/scheduler; do
       [ -w "$f" ] && echo none > "$f"
     done
+    [ -w "/sys/block/$1/queue/scheduler" ] &&
+      ${pkgs.util-linux}/bin/lsblk -no FSTYPE "/dev/$1" | ${pkgs.gnugrep}/bin/grep -qx zfs_member &&
+      echo none > "/sys/block/$1/queue/scheduler"
     exit 0
   '';
   commonUserPersistence = {
@@ -147,15 +150,13 @@ in
         "/etc/ssh"
         "/etc/lact"
         "/var/log"
-        "/var/db/sudo/lectured"
         "/var/lib/bluetooth"
         "/var/lib/nixos"
         "/var/lib/systemd"
         "/var/lib/libvirt"
-        "/var/lib/flatpak"
         "/var/lib/sbctl"
         "/var/lib/zerotier-one"
-        "/var/lib/llama-cpp"
+        #"/var/lib/llama-cpp"
         {
           directory = "/var/lib/iwd";
           mode = "u=rwx,g=,o=";
@@ -174,24 +175,24 @@ in
           group = "acme";
           mode = "u=rwx,g=rx,o=rx";
         }
-        {
-          directory = "/var/lib/suricata";
-          user = "suricata";
-          group = "suricata";
-          mode = "u=rwx,g=rx,o=rx";
-        }
-        {
-          directory = "/var/lib/cape";
-          user = "cape";
-          group = "cape";
-          mode = "u=rwx,g=,o=";
-        }
-        {
-          directory = "/var/lib/postgresql";
-          user = "postgres";
-          group = "postgres";
-          mode = "u=rwx,g=rx,o=";
-        }
+        #{
+        #  directory = "/var/lib/suricata";
+        #  user = "suricata";
+        #  group = "suricata";
+        #  mode = "u=rwx,g=rx,o=rx";
+        #}
+        #{
+        #  directory = "/var/lib/cape";
+        #  user = "cape";
+        #  group = "cape";
+        #  mode = "u=rwx,g=,o=";
+        #}
+        #{
+        #  directory = "/var/lib/postgresql";
+        #  user = "postgres";
+        #  group = "postgres";
+        #  mode = "u=rwx,g=rx,o=";
+        #}
       ];
       files = [
         "/etc/machine-id"
@@ -205,8 +206,8 @@ in
         ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${pkgs.systemd}/bin/systemctl --no-block restart zfs-automount.service"
       ''
       + ''
-        ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_FS_TYPE}=="zfs_member", ATTR{queue/scheduler}="none"
         ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${zfsSched} %k"
+        ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", TEST=="queue/scheduler", RUN+="${zfsSched} %k"
       '';
 
     systemd.services.zfs-automount = lib.mkIf cfg.autoScanZfs {

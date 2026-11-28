@@ -42,9 +42,11 @@ let
     network = "sandboxed";
     gpu = true;
     wayland = "sandboxed";
+    bridges = [
+      "to:127.0.0.1:2048"
+      "from:127.0.0.1:2080"
+    ];
     additional_outside_commands = ''
-      rust-bridge -r listen --address 127.0.0.1:2048 -s "$SANDBOXED_RUNTIME_DIR/aistudio" &
-      rust-bridge -r pass --address 127.0.0.1:2080 -s "$SANDBOXED_RUNTIME_DIR/aistudio_proxy" &
       SANDBOX_HOME="$HOME/.nixpak/${appId}/home"
       SANDBOX_CFG_REL="''${XDG_CONFIG_HOME#"$HOME/"}"
       SANDBOX_CACHE_REL="''${XDG_CACHE_HOME#"$HOME/"}"
@@ -68,10 +70,6 @@ let
       ln -sfn "$SANDBOX_CFG" "$XDG_CONFIG_HOME/AIStudio2API"
       ln -sfn "$SANDBOX_CACHE" "$XDG_CACHE_HOME/AIStudio2API"
     '';
-    additional_inside_commands = ''
-      rust-bridge -r pass --address 127.0.0.1:2048 -s "$XDG_RUNTIME_DIR/aistudio" -d
-      rust-bridge -r listen --address 127.0.0.1:2080 -s "$XDG_RUNTIME_DIR/aistudio_proxy" -d
-    '';
   };
 
   geminiWeb2ApiSandbox = mkSandbox rec {
@@ -82,9 +80,11 @@ let
     wayland = "sandboxed";
     x11 = "sandboxed";
     dbus.owns = [ "com.mag1cfall.gemini-web2api.*" ];
+    bridges = [
+      "to:127.0.0.1:8007"
+      "from:127.0.0.1:2080"
+    ];
     additional_outside_commands = ''
-      rust-bridge -r listen --address 127.0.0.1:8007 -s "$SANDBOXED_RUNTIME_DIR/gemini-web2api" &
-      rust-bridge -r pass --address 127.0.0.1:2080 -s "$SANDBOXED_RUNTIME_DIR/aistudio_proxy" &
       SANDBOX_HOME="$HOME/.nixpak/${appId}/home"
       SANDBOX_CFG_REL="''${XDG_CONFIG_HOME#"$HOME/"}"
       SANDBOX_CFG="$SANDBOX_HOME/$SANDBOX_CFG_REL/Gemini-Web2API"
@@ -100,10 +100,6 @@ let
       mkdir -p "$SANDBOX_CFG"
       ln -sfn "$SANDBOX_CFG" "$XDG_CONFIG_HOME/Gemini-Web2API"
     '';
-    additional_inside_commands = ''
-      rust-bridge -r pass --address 127.0.0.1:8007 -s "$XDG_RUNTIME_DIR/gemini-web2api" -d
-      rust-bridge -r listen --address 127.0.0.1:2080 -s "$XDG_RUNTIME_DIR/aistudio_proxy" -d
-    '';
   };
 
   antigravity2apiSandbox = mkSandbox rec {
@@ -113,9 +109,11 @@ let
     gpu = true;
     wayland = "sandboxed";
     x11 = "sandboxed";
+    bridges = [
+      "to:127.0.0.1:8017"
+      "from:127.0.0.1:2080"
+    ];
     additional_outside_commands = ''
-      rust-bridge -r listen --address 127.0.0.1:8017 -s "$SANDBOXED_RUNTIME_DIR/antigravity2api" &
-      rust-bridge -r pass --address 127.0.0.1:2080 -s "$SANDBOXED_RUNTIME_DIR/aistudio_proxy" &
       SANDBOX_HOME="$HOME/.nixpak/${appId}/home"
       SANDBOX_CFG_REL="''${XDG_CONFIG_HOME#"$HOME/"}"
       SANDBOX_CFG="$SANDBOX_HOME/$SANDBOX_CFG_REL/Antigravity2API"
@@ -130,10 +128,6 @@ let
       fi
       mkdir -p "$SANDBOX_CFG"
       ln -sfn "$SANDBOX_CFG" "$XDG_CONFIG_HOME/Antigravity2API"
-    '';
-    additional_inside_commands = ''
-      rust-bridge -r pass --address 127.0.0.1:8017 -s "$XDG_RUNTIME_DIR/antigravity2api" -d
-      rust-bridge -r listen --address 127.0.0.1:2080 -s "$XDG_RUNTIME_DIR/aistudio_proxy" -d
     '';
   };
 
@@ -304,6 +298,7 @@ let
         share_pid = true;
         flatpak_portal = true;
         seccomp.allow = [
+          "ipc"
           "capset"
           "@10:ptrace"
           "process_vm_readv"
@@ -338,17 +333,14 @@ let
             "/run/udev"
           ];
         };
+        bridges = [ "to:127.0.0.1:[57343,27060]" ];
         additional_outside_commands = ''
-          rust-bridge -r listen --address 127.0.0.1:[57343,27060] -s "$SANDBOXED_RUNTIME_DIR/steam" &
           mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_DATA_HOME/vulkan"
-          SANDBOXED_XDG_DATA_HOME="$HOME/.nixpak/${appId}/home''${XDG_DATA_HOME#"/home/$USER"}"
+          SANDBOXED_XDG_DATA_HOME="$HOME/.nixpak/${appId}/home''${XDG_DATA_HOME#"$HOME"}"
           ln -sf "$HOME/.nixpak/${appId}/home/.steam" "$HOME/.steam"
           ln -sf "$SANDBOXED_XDG_DATA_HOME/Steam" "$XDG_DATA_HOME/Steam"
           ln -sf "$SANDBOXED_XDG_DATA_HOME/vulkan/implicit_layer.d" "$XDG_DATA_HOME/vulkan/implicit_layer.d"
           ${pkgs.python3}/bin/python3 ${../../../stuff/home/steam/sync-steam-libraries.py} ${lib.escapeShellArgs steamExtraLibraries}
-        '';
-        additional_inside_commands = ''
-          rust-bridge -r pass --address 127.0.0.1:[57343,27060] -s "$XDG_RUNTIME_DIR/steam" -d
         '';
         package = overriddenSteam;
       };

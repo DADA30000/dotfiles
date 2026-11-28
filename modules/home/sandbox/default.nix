@@ -271,6 +271,41 @@ let
     "trap"
   ];
 
+  seccompNotifyType = lib.types.enum [
+    "none"
+    "log"
+    "notify"
+    "notify_log"
+  ];
+
+  seccompFieldDescriptions = {
+    timestamp = "Include UTC timestamp.";
+    app_id = "Include application ID.";
+    pid = "Include caller process ID.";
+    comm = "Include caller thread/process name (/proc/<pid>/comm).";
+    exe = "Include caller executable path (/proc/<pid>/exe).";
+    arch = "Include syscall architecture (x86_64/i386).";
+    nr = "Include numeric syscall ID alongside name.";
+    action = "Include enforcement action (eperm, enosys, etc.).";
+    count = "Include repeat occurrence counter.";
+    ip = "Include instruction pointer address.";
+    ip_location = "Include mapped binary/library+offset for instruction pointer (/proc/<pid>/maps).";
+    args = "Include raw syscall register arguments.";
+  };
+
+  mkSeccompFieldsType =
+    defaults:
+    lib.types.submodule {
+      options = lib.mapAttrs (
+        name: description:
+        lib.mkOption {
+          type = lib.types.bool;
+          default = defaults.${name};
+          inherit description;
+        }
+      ) seccompFieldDescriptions;
+    };
+
   mkDenyBucketType =
     notifyName:
     lib.types.submodule {
@@ -530,17 +565,18 @@ let
               };
               action = lib.mkOption {
                 type = seccompActionType;
-                default = "eperm";
-                description = "Default action for blocked syscalls.";
+                default = cfg.seccomp.action;
+                description = "Default action for blocked syscalls (eperm, enosys, eacces, einval, enotsup, kill, trap; defaults to sandboxing.seccomp.action).";
               };
               notify = lib.mkOption {
-                type = lib.types.enum [
-                  "none"
-                  "log"
-                  "notify"
-                ];
-                default = "notify";
-                description = "Default reporting mode for blocked syscalls.";
+                type = seccompNotifyType;
+                default = cfg.seccomp.notify;
+                description = "Default reporting mode for blocked syscalls (none, log, notify, notify_log; defaults to sandboxing.seccomp.notify).";
+              };
+              fields = lib.mkOption {
+                type = mkSeccompFieldsType cfg.seccomp.fields;
+                default = { };
+                description = "Fields included in seccomp logs and desktop notifications.";
               };
               allow = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
@@ -564,6 +600,11 @@ let
                       type = mkDenyBucketType "notify";
                       default = { };
                       description = "Desktop-notification deny rules.";
+                    };
+                    notify_log = lib.mkOption {
+                      type = mkDenyBucketType "notify_log";
+                      default = { };
+                      description = "Desktop-notification and log deny rules.";
                     };
                   };
                 };
@@ -613,7 +654,7 @@ let
         bridges = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [ ];
-          description = "TCP socket bridge rules for rust-bridge.";
+          description = "TCP socket bridge rules for rust-bridge (from|to:[addr:]ports, e.g. to:127.0.0.1:[57343,27060]).";
         };
         bwrap_args = lib.mkOption {
           type = lib.types.listOf lib.types.str;
@@ -1536,7 +1577,26 @@ let
   cfg = config.sandboxing;
 in
 {
-  options.sandboxing.enable = lib.mkEnableOption "app sandboxing";
+  options.sandboxing = {
+    enable = lib.mkEnableOption "app sandboxing";
+    seccomp = {
+      action = lib.mkOption {
+        type = seccompActionType;
+        default = "eperm";
+        description = "Global default seccomp action for blocked syscalls (eperm, enosys, eacces, einval, enotsup, kill, trap).";
+      };
+      notify = lib.mkOption {
+        type = seccompNotifyType;
+        default = "notify";
+        description = "Global default seccomp reporting mode for blocked syscalls (none, log, notify, notify_log).";
+      };
+      fields = lib.mkOption {
+        type = mkSeccompFieldsType (lib.mapAttrs (_: _: true) seccompFieldDescriptions);
+        default = { };
+        description = "Global default fields included in seccomp logs and desktop notifications.";
+      };
+    };
+  };
 
   config = lib.mkMerge [
     {

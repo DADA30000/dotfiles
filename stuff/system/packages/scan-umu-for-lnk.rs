@@ -268,8 +268,42 @@ fn scan_dir_for_lnks(dir: &Path, results: &mut Vec<PathBuf>) {
     }
 }
 
+fn resolve_home() -> Option<String> {
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(home);
+    }
+    let uid = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(str::to_string)
+        })?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let _name = fields.next()?;
+        let _pw = fields.next()?;
+        let f_uid = fields.next()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        if f_uid == uid && !home.is_empty() {
+            return Some(home.to_string());
+        }
+    }
+    None
+}
+
 fn main() {
-    let home = env::var("HOME").unwrap_or_else(|_| "/home/l0lk3k".to_string());
+    let Some(home) = resolve_home() else {
+        eprintln!("[scan-umu-for-lnk] HOME is not set and user could not be resolved");
+        std::process::exit(1);
+    };
     let prefix_name = env::var("UMU_PREFIX_NAME").unwrap_or_else(|_| "default".to_string());
     let prefix_path = match env::var("WINEPREFIX") {
         Ok(val) if !val.is_empty() => PathBuf::from(val),

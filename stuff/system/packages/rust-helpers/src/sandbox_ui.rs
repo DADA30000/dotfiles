@@ -990,7 +990,12 @@ fn build_seccomp_deny_tab(
 
     let add_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let cmb_notify = gtk4::ComboBoxText::new();
-    for (id, name) in [("none", "none"), ("log", "log"), ("notify", "notify")] {
+    for (id, name) in [
+        ("none", "none"),
+        ("log", "log"),
+        ("notify", "notify"),
+        ("notify_log", "notify_log"),
+    ] {
         cmb_notify.append(Some(id), name);
     }
     cmb_notify.set_active_id(Some("none"));
@@ -1115,6 +1120,7 @@ fn build_seccomp_policy_row(
         &[
             ("notify", "Уведомление (notify-send)"),
             ("log", "Журнал (logs/seccomp.log)"),
+            ("notify_log", "Уведомление + Журнал"),
             ("none", "Тихо (none)"),
         ],
         &state.notify.borrow(),
@@ -1307,7 +1313,7 @@ fn parse_deny_json_map(
         serde_json::from_str(raw).map_err(|e| ("Некорректный JSON", e.to_string()))?;
     let mut flat = BTreeMap::new();
     for (notify, actions) in parsed {
-        if !matches!(notify.as_str(), "none" | "log" | "notify") {
+        if !matches!(notify.as_str(), "none" | "log" | "notify" | "notify_log") {
             return Err((
                 "Некорректный notify",
                 format!("Неизвестный режим notify '{notify}'"),
