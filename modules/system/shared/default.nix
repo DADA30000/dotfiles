@@ -352,9 +352,14 @@ in
 
   systemd = {
 
-    slices.user.sliceConfig = {
-      CPUWeight = 500;
-      IOWeight = 500;
+    slices = {
+      "-".sliceConfig.ManagedOOMMemoryPressure = "kill";
+      system.sliceConfig.ManagedOOMMemoryPressure = "kill";
+      user.sliceConfig = {
+        IOWeight = 500;
+        CPUWeight = 500;
+        ManagedOOMMemoryPressure = "kill";
+      };
     };
 
     tmpfiles.rules = [
@@ -367,13 +372,9 @@ in
 
     oomd = {
       enable = true;
-      enableUserSlices = true;
-      enableSystemSlice = true;
-      enableRootSlice = true;
       settings.OOM = {
-        SwapUsedLimit = "90%";
-        DefaultMemoryPressureLimit = "40%";
-        DefaultMemoryPressureDurationSec = "2";
+        DefaultMemoryPressureLimit = "20%";
+        DefaultMemoryPressureDurationSec = "5";
       };
     };
 
