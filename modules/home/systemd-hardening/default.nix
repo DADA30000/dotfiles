@@ -302,13 +302,12 @@ in
         );
       };
 
+      # Stays in host userns so gvfsd-sftp's ssh sees root uid 0 on /nix/store & /etc/ssh configs
       gvfs-daemon.Service = mkDefaults (
-        base
+        hostUserns
         // {
-          ProtectSystem = "full";
           MemoryDenyWriteExecute = true;
           RestrictAddressFamilies = netAF;
-          InaccessiblePaths = [ "-%t/systemd/private" ];
           SystemCallFilter = [
             "@system-service"
             "~@module"

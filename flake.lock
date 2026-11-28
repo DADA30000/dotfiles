@@ -1343,22 +1343,6 @@
         "type": "github"
       }
     },
-    "oo7": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1795702413,
-        "narHash": "sha256-w252yDXhFCu1kNkFan3QRkImIbGaJRgLi3GRpRtbC28=",
-        "owner": "linux-credentials",
-        "repo": "oo7",
-        "rev": "68efc01554a90318c1efed145ba850117516e357",
-        "type": "github"
-      },
-      "original": {
-        "owner": "linux-credentials",
-        "repo": "oo7",
-        "type": "github"
-      }
-    },
     "open-wallpaper-engine": {
       "flake": false,
       "locked": {
@@ -1577,7 +1561,6 @@
         "nixpkgs": "nixpkgs",
         "nixpkgs-xr": "nixpkgs-xr",
         "noctalia": "noctalia",
-        "oo7": "oo7",
         "open-wallpaper-engine": "open-wallpaper-engine",
         "photogimp": "photogimp",
         "pipewire-screenaudio": "pipewire-screenaudio",

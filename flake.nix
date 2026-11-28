@@ -117,10 +117,6 @@
       url = "github:DADA30000/AeroControlCenter";
       flake = false;
     };
-    oo7 = {
-      url = "github:linux-credentials/oo7";
-      flake = false;
-    };
     waywallen-display = {
       url = "github:waywallen/waywallen-display";
       flake = false;
@@ -165,7 +161,6 @@
       url = "github:schembriaiden/helium-browser-nix-flake";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-
     lanzaboote = {
       url = "github:nix-community/lanzaboote/v1.2.0";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -328,12 +323,10 @@
       system-modules = listFiles [ ./modules/system ];
 
       # Modules for home-manager
-      home-modules =
-        listFiles [ ./modules/home ]
-        ++ [
-          inputs.nix-index-database.homeModules.nix-index
-          inputs.zen-browser.homeModules.twilight
-        ];
+      home-modules = listFiles [ ./modules/home ] ++ [
+        inputs.nix-index-database.homeModules.nix-index
+        inputs.zen-browser.homeModules.twilight
+      ];
 
       modules-list = [
         inputs.disko.nixosModules.default
