@@ -15,7 +15,7 @@ for dev in /dev/disk/by-label/*-encrypted; do
   if [ -f "$key" ] && [ ! -e "/dev/mapper/$name" ]; then
     crypt_args=("--key-file" "$key")
 
-    if [ "$(lsblk -n -d -o ROTATIONAL "$dev" 2>/dev/null)" = "0" ]; then
+    if [ "$(lsblk -nrdo ROTA "$dev" 2>/dev/null)" = "0" ]; then
       crypt_args+=(
         "--allow-discards"
         "--perf-no_read_workqueue"
