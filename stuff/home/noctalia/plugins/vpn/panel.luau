@@ -3,6 +3,7 @@ local MAX_CONCURRENT_PINGS = 4
 
 local activeProxy = ""
 local finalMode = "direct"
+local ipv6Mode = "direct"
 local nodes = {}
 local delays = {}
 local hoveredNode = nil
@@ -150,6 +151,27 @@ local function render()
         end,
       }),
     }),
+    ui.row({ align = "center", gap = 8, minHeight = 32 }, {
+      ui.column({ align = "stretch", flexGrow = 1 }, {
+        ui.label({
+          text = "IPv6",
+          fontSize = 14,
+          fontWeight = "bold",
+          color = "on_surface",
+        }),
+        ui.label({
+          text = ipv6Mode == "direct" and "Режим: direct (включен)" or "Режим: proxy (выключен)",
+          fontSize = 13,
+          color = "on_surface_variant",
+        }),
+      }),
+      ui.toggle({
+        checked = (ipv6Mode == "direct"),
+        onChange = function(val)
+          setIpv6Mode(val == true or val == "true")
+        end,
+      }),
+    }),
   })
 
   local nodesCard = ui.column({
@@ -209,12 +231,47 @@ local function render()
   }))
 end
 
+local function isHttpSuccess(res)
+  return res and res.ok and type(res.status) == "number" and res.status >= 200 and res.status < 300
+end
+
+local function fetchSelectorNow(tag, gen, onLoaded)
+  noctalia.http({ url = API_BASE .. "/proxies/" .. tag, method = "GET" }, function(res)
+    if gen ~= fetchGen or not isHttpSuccess(res) or not res.body then
+      return
+    end
+    local data = noctalia.json.decode(res.body)
+    if type(data) == "table" and type(data.now) == "string" then
+      onLoaded(data.now)
+      render()
+    end
+  end)
+end
+
+local function setSelector(tag, target, onUpdated)
+  local body = noctalia.json.encode({ name = target })
+  if not body then
+    return
+  end
+  noctalia.http({
+    url = API_BASE .. "/proxies/" .. tag,
+    method = "PUT",
+    headers = { "Content-Type: application/json" },
+    body = body,
+  }, function(res)
+    if isHttpSuccess(res) then
+      onUpdated(target)
+      render()
+    end
+  end)
+end
+
 function fetchProxies()
   fetchGen = fetchGen + 1
   local gen = fetchGen
 
   noctalia.http({ url = API_BASE .. "/proxies/proxy", method = "GET" }, function(res)
-    if gen ~= fetchGen or not res or not res.ok or not res.body then
+    if gen ~= fetchGen or not isHttpSuccess(res) or not res.body then
       return
     end
     local data = noctalia.json.decode(res.body)
@@ -233,52 +290,29 @@ function fetchProxies()
     end
   end)
 
-  noctalia.http({ url = API_BASE .. "/proxies/final-toggle", method = "GET" }, function(res)
-    if gen ~= fetchGen or not res or not res.ok or not res.body then
-      return
-    end
-    local data = noctalia.json.decode(res.body)
-    if type(data) == "table" and type(data.now) == "string" then
-      finalMode = data.now
-      render()
-    end
+  fetchSelectorNow("final-toggle", gen, function(now)
+    finalMode = now
+  end)
+  fetchSelectorNow("ipv6-toggle", gen, function(now)
+    ipv6Mode = now
   end)
 end
 
 function selectProxy(name)
-  local body = noctalia.json.encode({ name = name })
-  if not body then
-    return
-  end
-  noctalia.http({
-    url = API_BASE .. "/proxies/proxy",
-    method = "PUT",
-    headers = { "Content-Type: application/json" },
-    body = body,
-  }, function(res)
-    if res and res.ok then
-      activeProxy = name
-      render()
-    end
+  setSelector("proxy", name, function(val)
+    activeProxy = val
   end)
 end
 
 function setFinalRoute(toProxy)
-  local target = toProxy and "proxy" or "direct"
-  local body = noctalia.json.encode({ name = target })
-  if not body then
-    return
-  end
-  noctalia.http({
-    url = API_BASE .. "/proxies/final-toggle",
-    method = "PUT",
-    headers = { "Content-Type: application/json" },
-    body = body,
-  }, function(res)
-    if res and res.ok then
-      finalMode = target
-      render()
-    end
+  setSelector("final-toggle", toProxy and "proxy" or "direct", function(val)
+    finalMode = val
+  end)
+end
+
+function setIpv6Mode(enabled)
+  setSelector("ipv6-toggle", enabled and "direct" or "proxy", function(val)
+    ipv6Mode = val
   end)
 end
 
