@@ -356,8 +356,8 @@ in
       "-".sliceConfig.ManagedOOMMemoryPressure = "kill";
       system.sliceConfig.ManagedOOMMemoryPressure = "kill";
       user.sliceConfig = {
-        IOWeight = 500;
-        CPUWeight = 500;
+        IOWeight = 10000;
+        CPUWeight = 10000;
         ManagedOOMMemoryPressure = "kill";
       };
     };
@@ -680,6 +680,8 @@ in
 
     speechd.enable = false;
 
+    ipp-usb.enable = true;
+
     logind.settings.Login = {
       HandlePowerKey = "suspend";
       HoldoffTimeoutSec = "0.25s";
@@ -716,19 +718,6 @@ in
         PasswordAuthentication = false;
         KbdInteractiveAuthentication = false;
         PermitRootLogin = "no";
-      };
-    };
-
-    scx-loader = {
-      enable = true;
-      config = {
-        default_sched = "scx_lavd";
-        default_mode = "Auto";
-        scheds.scx_lavd.auto_mode = [
-          "--autopower"
-          "--pinned-slice-us"
-          "500"
-        ];
       };
     };
 
@@ -791,6 +780,7 @@ in
     printing = {
       enable = true;
       drivers = [
+        pkgs.canon-cups-ufr2
         pkgs.cups-filters
         pkgs.cups-browsed
         pkgs.hplipWithPlugin

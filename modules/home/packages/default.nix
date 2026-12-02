@@ -416,7 +416,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-FpPsVi1YiYcHmFUavA42SRF9ODdogltdYvX5FX8qLl8=";
+        vendorHash = "sha256-Z4V7Bi9LGsHnY3H7dQR9X+UdSRZ1TYt49y+4M+01dco=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -1152,6 +1152,7 @@ let
   };
 
   myHomePackages = [
+    pkgs.sushi
     pkgs.mokutil
     pkgs.clang
     pkgs.gnutar
@@ -1302,7 +1303,7 @@ let
     pkgs.lndir
     pkgs.texinfoInteractive
     pkgs.xkbcomp
-    pkgs.nvtopPackages.full
+    pkgs.nvtop
     pkgs.xkeyboard-config
     pkgs.scanmem
     pkgs.comma

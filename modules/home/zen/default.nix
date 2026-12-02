@@ -221,7 +221,6 @@ in
   config = mkIf cfg.enable {
     xdg.configFile = {
       "bookmarks.html".source = ../../../stuff/home/zen/bookmarks.html;
-      ".zen".source = config.lib.file.mkOutOfStoreSymlink "${config.xdg.configHome}/zen";
       "zen/default/zen-keyboard-shortcuts.json".source = shortcuts;
       "zen/default/xulstore.json".source = xulstore_json;
       "zen/default/chrome" = {

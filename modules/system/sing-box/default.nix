@@ -45,13 +45,17 @@ let
   patched-sing-box =
     let
       src = inputs.sing-box-extended;
-      version = "1.14.3-extended-${src.shortRev or "dirty"}";
+      version = builtins.head (
+        builtins.match "^([0-9]+\\.[0-9]+\\.[0-9]+).*" (
+          builtins.elemAt (builtins.split "\n#### " (builtins.readFile "${src}/docs/changelog.md")) 2
+        )
+      );
     in
     pkgs.buildGoModule {
       pname = "sing-box-extended";
       inherit version src;
       patches = [ ../../../stuff/patches/sing-box.patch ];
-      vendorHash = "sha256-r51H+rVlK6wR+bdtQSPUNJAOCr1/Oy3wUeYPOyw2bEU=";
+      vendorHash = "sha256-MPPPgYDVIRayKkaBJ/ezFGDzCax4LdusTwXAhck4gCQ=";
       overrideModAttrs = _: {
         name = "sing-box-extended-go-modules-${
           builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")

@@ -48,7 +48,6 @@ let
             mkdir -p "$state_dir/$mon"
             gpu-screen-recorder \
               -w "$mon" \
-              -s 1920x1080 \
               -k hevc \
               -q ultra \
               -a default_output \
@@ -74,177 +73,180 @@ let
     '';
   };
 
-  replaysSaveScript = pkgs.writers.writePython3 "replays-save-runner" {
-    flakeIgnore = [ "E501" ];
-  } ''
-    import ctypes
-    import os
-    import pwd
-    import re
-    import select
-    import shutil
-    import signal
-    import struct
-    import subprocess
-    import sys
+  replaysSaveScript =
+    pkgs.writers.writePython3 "replays-save-runner"
+      {
+        flakeIgnore = [ "E501" ];
+      }
+      ''
+        import ctypes
+        import os
+        import pwd
+        import re
+        import select
+        import shutil
+        import signal
+        import struct
+        import subprocess
+        import sys
 
-    IN_CLOEXEC = 0o2000000
-    IN_CLOSE_WRITE = 0x00000008
-    IN_MOVED_TO = 0x00000080
+        IN_CLOEXEC = 0o2000000
+        IN_CLOSE_WRITE = 0x00000008
+        IN_MOVED_TO = 0x00000080
 
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.inotify_init1.argtypes = [ctypes.c_int]
-    libc.inotify_init1.restype = ctypes.c_int
-    libc.inotify_add_watch.argtypes = [
-        ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32
-    ]
-    libc.inotify_add_watch.restype = ctypes.c_int
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32
+        ]
+        libc.inotify_add_watch.restype = ctypes.c_int
 
-    NOTIFY_BIN = "${pkgs.libnotify}/bin/notify-send"
-
-
-    def notify_user(uid: int, gid: int, title: str, body: str,
-                    urgency: str = "normal") -> None:
-        env = {
-            "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
-            "XDG_RUNTIME_DIR": f"/run/user/{uid}",
-        }
-        subprocess.run(
-            [NOTIFY_BIN, "-u", urgency, title, body],
-            user=uid,
-            group=gid,
-            extra_groups=[],
-            env=env,
-            check=False,
-        )
+        NOTIFY_BIN = "${pkgs.libnotify}/bin/notify-send"
 
 
-    def find_gsr_pids_in_cgroup(uid: int, mon: str) -> list[int]:
-        procs_file = (
-            f"/sys/fs/cgroup/system.slice/system-replays.slice/"
-            f"replays@{uid}.service/cgroup.procs"
-        )
-        if not os.path.isfile(procs_file):
-            return []
-        pids = []
-        with open(procs_file, "r", encoding="utf-8") as f:
-            candidates = [line.strip() for line in f if line.strip().isdigit()]
-        for entry in candidates:
-            pid = int(entry)
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as cf:
-                    argv = [
-                        p.decode("utf-8", "replace")
-                        for p in cf.read().split(b"\0") if p
-                    ]
-            except OSError:
-                continue
-            if not argv:
-                continue
-            prog = os.path.basename(argv[0])
-            if "gpu-screen-recorder" not in prog:
-                continue
-            for idx, arg in enumerate(argv):
-                if arg == "-w" and idx + 1 < len(argv) and argv[idx + 1] == mon:
-                    pids.append(pid)
-                    break
-        return pids
-
-
-    def main() -> int:
-        if len(sys.argv) != 2 or not sys.argv[1].isdigit():
-            print("usage: replays-save-runner <uid>", file=sys.stderr)
-            return 2
-
-        uid = int(sys.argv[1])
-        pw = pwd.getpwuid(uid)
-
-        mon_file = f"/run/user/{uid}/replays-save.mon"
-        if not os.path.isfile(mon_file):
-            notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
-                        "Запрос сохранения повтора без указанного монитора",
-                        "critical")
-            return 1
-
-        with open(mon_file, "r", encoding="utf-8") as f:
-            mon = f.read().strip()
-
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", mon):
-            notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
-                        "Отклонён некорректный идентификатор монитора",
-                        "critical")
-            return 1
-
-        src_dir = f"/var/lib/replays/{uid}/{mon}"
-        dst_dir = os.path.join(pw.pw_dir, "Documents", "Replays", mon)
-        os.makedirs(dst_dir, exist_ok=True)
-        os.chown(dst_dir, uid, pw.pw_gid)
-
-        pids = find_gsr_pids_in_cgroup(uid, mon)
-        if not pids:
-            notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
-                        f"Не найден активный рекордер для {mon}",
-                        "critical")
-            return 1
-
-        ifd = libc.inotify_init1(IN_CLOEXEC)
-        if ifd < 0:
-            raise OSError(ctypes.get_errno(), "inotify_init1 failed")
-
-        saved_name = None
-        try:
-            wd = libc.inotify_add_watch(
-                ifd, src_dir.encode("utf-8"), IN_CLOSE_WRITE | IN_MOVED_TO
+        def notify_user(uid: int, gid: int, title: str, body: str,
+                        urgency: str = "normal") -> None:
+            env = {
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+                "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+            }
+            subprocess.run(
+                [NOTIFY_BIN, "-u", urgency, title, body],
+                user=uid,
+                group=gid,
+                extra_groups=[],
+                env=env,
+                check=False,
             )
-            if wd < 0:
-                raise OSError(ctypes.get_errno(), f"inotify_add_watch {src_dir}")
 
-            # Trigger save only after the inotify watch is armed
-            for pid in pids:
-                os.kill(pid, signal.SIGUSR1)
 
-            deadline_sec = 15.0
-            while deadline_sec > 0 and saved_name is None:
-                rlist, _, _ = select.select([ifd], [], [], deadline_sec)
-                if not rlist:
-                    break
-                data = os.read(ifd, 4096)
-                offset = 0
-                while offset + 16 <= len(data):
-                    _, _, _, name_len = struct.unpack_from("iIII", data, offset)
-                    offset += 16
-                    raw_name = data[offset:offset + name_len]
-                    offset += name_len
-                    name = raw_name.split(b"\0", 1)[0].decode("utf-8", "replace")
-                    if name and not name.startswith("."):
-                        saved_name = name
+        def find_gsr_pids_in_cgroup(uid: int, mon: str) -> list[int]:
+            procs_file = (
+                f"/sys/fs/cgroup/system.slice/system-replays.slice/"
+                f"replays@{uid}.service/cgroup.procs"
+            )
+            if not os.path.isfile(procs_file):
+                return []
+            pids = []
+            with open(procs_file, "r", encoding="utf-8") as f:
+                candidates = [line.strip() for line in f if line.strip().isdigit()]
+            for entry in candidates:
+                pid = int(entry)
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                        argv = [
+                            p.decode("utf-8", "replace")
+                            for p in cf.read().split(b"\0") if p
+                        ]
+                except OSError:
+                    continue
+                if not argv:
+                    continue
+                prog = os.path.basename(argv[0])
+                if "gpu-screen-recorder" not in prog:
+                    continue
+                for idx, arg in enumerate(argv):
+                    if arg == "-w" and idx + 1 < len(argv) and argv[idx + 1] == mon:
+                        pids.append(pid)
                         break
-                deadline_sec = 0.5
-        finally:
-            os.close(ifd)
+            return pids
 
-        if saved_name:
-            src_path = os.path.join(src_dir, saved_name)
-            dst_path = os.path.join(dst_dir, saved_name)
-            shutil.move(src_path, dst_path)
-            os.chown(dst_path, uid, pw.pw_gid)
-            os.chmod(dst_path, 0o640)
-            print(f"replays-save: saved {dst_path} for uid={uid}")
+
+        def main() -> int:
+            if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+                print("usage: replays-save-runner <uid>", file=sys.stderr)
+                return 2
+
+            uid = int(sys.argv[1])
+            pw = pwd.getpwuid(uid)
+
+            mon_file = f"/run/user/{uid}/replays-save.mon"
+            if not os.path.isfile(mon_file):
+                notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
+                            "Запрос сохранения повтора без указанного монитора",
+                            "critical")
+                return 1
+
+            with open(mon_file, "r", encoding="utf-8") as f:
+                mon = f.read().strip()
+
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", mon):
+                notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
+                            "Отклонён некорректный идентификатор монитора",
+                            "critical")
+                return 1
+
+            src_dir = f"/var/lib/replays/{uid}/{mon}"
+            dst_dir = os.path.join(pw.pw_dir, "Documents", "Replays", mon)
+            os.makedirs(dst_dir, exist_ok=True)
+            os.chown(dst_dir, uid, pw.pw_gid)
+
+            pids = find_gsr_pids_in_cgroup(uid, mon)
+            if not pids:
+                notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
+                            f"Не найден активный рекордер для {mon}",
+                            "critical")
+                return 1
+
+            ifd = libc.inotify_init1(IN_CLOEXEC)
+            if ifd < 0:
+                raise OSError(ctypes.get_errno(), "inotify_init1 failed")
+
+            saved_name = None
+            try:
+                wd = libc.inotify_add_watch(
+                    ifd, src_dir.encode("utf-8"), IN_CLOSE_WRITE | IN_MOVED_TO
+                )
+                if wd < 0:
+                    raise OSError(ctypes.get_errno(), f"inotify_add_watch {src_dir}")
+
+                # Trigger save only after the inotify watch is armed
+                for pid in pids:
+                    os.kill(pid, signal.SIGUSR1)
+
+                deadline_sec = 15.0
+                while deadline_sec > 0 and saved_name is None:
+                    rlist, _, _ = select.select([ifd], [], [], deadline_sec)
+                    if not rlist:
+                        break
+                    data = os.read(ifd, 4096)
+                    offset = 0
+                    while offset + 16 <= len(data):
+                        _, _, _, name_len = struct.unpack_from("iIII", data, offset)
+                        offset += 16
+                        raw_name = data[offset:offset + name_len]
+                        offset += name_len
+                        name = raw_name.split(b"\0", 1)[0].decode("utf-8", "replace")
+                        if name and not name.startswith("."):
+                            saved_name = name
+                            break
+                    deadline_sec = 0.5
+            finally:
+                os.close(ifd)
+
+            if saved_name:
+                src_path = os.path.join(src_dir, saved_name)
+                dst_path = os.path.join(dst_dir, saved_name)
+                shutil.move(src_path, dst_path)
+                os.chown(dst_path, uid, pw.pw_gid)
+                os.chmod(dst_path, 0o640)
+                print(f"replays-save: saved {dst_path} for uid={uid}")
+                notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
+                            f"Повтор с {mon} успешно сохранён ({saved_name})")
+                return 0
+
+            print(f"replays-save: timed out waiting for clip on {mon}",
+                  file=sys.stderr)
             notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
-                        f"Повтор с {mon} успешно сохранён ({saved_name})")
-            return 0
-
-        print(f"replays-save: timed out waiting for clip on {mon}",
-              file=sys.stderr)
-        notify_user(uid, pw.pw_gid, "GPU-Screen-Recorder",
-                    f"Запрос сохранения повтора с {mon} (таймаут ожидания файла)",
-                    "critical")
-        return 1
+                        f"Запрос сохранения повтора с {mon} (таймаут ожидания файла)",
+                        "critical")
+            return 1
 
 
-    if __name__ == "__main__":
-        sys.exit(main())
-  '';
+        if __name__ == "__main__":
+            sys.exit(main())
+      '';
 in
 {
   options.replays.enable = lib.mkEnableOption "isolated multi-user GPU Screen Recorder replay shim + split KMS daemon + mandatory-notification saver";

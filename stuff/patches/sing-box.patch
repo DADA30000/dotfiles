@@ -179,7 +179,7 @@ diff -Naur a/route/rule/rule_headless.go b/route/rule/rule_headless.go
 diff -Naur a/route/rule/rule_item_outbound_selected.go b/route/rule/rule_item_outbound_selected.go
 --- a/route/rule/rule_item_outbound_selected.go	1970-01-01 03:00:00.000000000 +0300
 +++ b/route/rule/rule_item_outbound_selected.go	2026-11-14 18:53:51.303558442 +0300
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,124 @@
 +package rule
 +
 +import (
@@ -190,6 +190,7 @@ diff -Naur a/route/rule/rule_item_outbound_selected.go b/route/rule/rule_item_ou
 +	"github.com/sagernet/sing-box/adapter"
 +	"github.com/sagernet/sing/common/json/badjson"
 +	"github.com/sagernet/sing/common/json/badoption"
++	N "github.com/sagernet/sing/common/network"
 +	"github.com/sagernet/sing/service"
 +)
 +
@@ -240,6 +241,10 @@ diff -Naur a/route/rule/rule_item_outbound_selected.go b/route/rule/rule_item_ou
 +			return false
 +		}
 +	}
++	network := N.NetworkTCP
++	if metadata != nil && (metadata.Network == N.NetworkTCP || metadata.Network == N.NetworkUDP) {
++		network = metadata.Network
++	}
 +	for groupTag, expectedTags := range r.selections {
 +		outbound, loaded := r.outboundManager.Outbound(groupTag)
 +		if !loaded {
@@ -249,24 +254,30 @@ diff -Naur a/route/rule/rule_item_outbound_selected.go b/route/rule/rule_item_ou
 +		if !isGroup {
 +			return false
 +		}
-+		currentTag := group.Now()
++		selected := group.Selected(network)
++		if selected == nil {
++			return false
++		}
++		currentTag := selected.Tag()
 +		if currentTag == "" {
 +			return false
 +		}
 +		realTag := currentTag
++		curr := selected
 +		for depth := 0; depth < 16; depth++ {
-+			nextOut, ok := r.outboundManager.Outbound(realTag)
++			g, ok := curr.(adapter.OutboundGroup)
 +			if !ok {
 +				break
 +			}
-+			g, ok := nextOut.(adapter.OutboundGroup)
-+			if !ok {
++			nextOut := g.Selected(network)
++			if nextOut == nil {
 +				break
 +			}
-+			nextTag := g.Now()
++			nextTag := nextOut.Tag()
 +			if nextTag == "" || nextTag == realTag {
 +				break
 +			}
++			curr = nextOut
 +			realTag = nextTag
 +		}
 +		matched := false

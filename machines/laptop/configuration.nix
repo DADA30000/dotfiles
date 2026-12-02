@@ -8,6 +8,7 @@
 {
   graphics.nvidia.enable = true;
   amd-ai.enable = false;
+  nix-mineral.settings.kernel.amd-iommu-force-isolation = false;
 
   home-manager.users.${user} = import ./home.nix;
 
