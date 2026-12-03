@@ -1,8 +1,13 @@
--- Prompt via XDG AccessDialog when a sandboxed client on a mic-portal socket
--- starts an Audio capture stream; redirect to sandbox-null-mic on denial.
+-- Enforce microphone & monitor capture policies for sandboxed clients:
+-- - Block sink monitor capture on all restricted* clients
+-- - Redirect restricted-nomic capture streams to sandbox-null-mic
+-- - Prompt via XDG AccessDialog for restricted-mic-portal capture streams
+-- - Reject linking to spoofed targets owned by restricted clients
 
-lutils = require ("linking-utils")
-log = Log.open_topic ("s-linking")
+local cutils = require ("common-utils")
+local lutils = require ("linking-utils")
+local sutils = require ("sandbox-utils")
+local log = Log.open_topic ("s-linking")
 
 local mic_portal = Plugin.find ("mic-portal")
 local pending = {}
@@ -28,13 +33,15 @@ local function find_null_mic (om)
   return nil
 end
 
-local function is_mic_portal_client (client)
-  local acc = client.properties["pipewire.access"]
-  local cacc = client.properties["pipewire.client.access"]
-  local sock = client.properties["pipewire.sec.socket"]
-  return acc == "restricted-mic-portal"
-      or cacc == "restricted-mic-portal"
-      or sock == "pipewire-0-restricted-mic-portal"
+local function redirect_to_null_mic (event, om, si, reason)
+  local null_mic = find_null_mic (om)
+  if null_mic then
+    log:info (si, reason .. "; redirecting stream to sandbox-null-mic")
+    event:set_data ("target", null_mic)
+  else
+    log:warning (si, reason .. " and sandbox-null-mic not found; dropping target")
+    event:set_data ("target", nil)
+  end
 end
 
 AsyncEventHook {
@@ -59,7 +66,23 @@ AsyncEventHook {
         local source, om, si, si_props, _, target =
             lutils:unwrap_select_target_event (event)
 
-        if not target or si_props["media.class"] ~= "Stream/Input/Audio" then
+        if not target then
+          transition:advance ()
+          return
+        end
+
+        local clients_om = source:call ("get-object-manager", "client")
+
+        -- Never link any stream to a target node owned by a restricted client.
+        local target_node = target:get_associated_proxy ("node")
+        if target_node and sutils.is_restricted_node (clients_om, target_node) then
+          log:warning (si, "Refusing target owned by restricted client")
+          event:set_data ("target", nil)
+          transition:advance ()
+          return
+        end
+
+        if si_props["media.class"] ~= "Stream/Input/Audio" then
           transition:advance ()
           return
         end
@@ -71,16 +94,31 @@ AsyncEventHook {
 
         local node = si:get_associated_proxy ("node")
         local client_id = node and node.properties["client.id"]
-        if not client_id then
+        local client = sutils.lookup_client (clients_om, client_id)
+        local access = sutils.resolve_sandbox_access (client)
+        if not access then
           transition:advance ()
           return
         end
 
-        local clients_om = source:call ("get-object-manager", "client")
-        local client = clients_om and clients_om:lookup {
-          Constraint { "bound-id", "=", client_id, type = "gobject" },
-        }
-        if not client or not is_mic_portal_client (client) then
+        -- Block desktop audio monitor capture (stream.capture.sink / Audio/Sink)
+        -- for all restricted* clients regardless of microphone setting.
+        local is_sink_capture = cutils.parseBool (si_props["stream.capture.sink"])
+            or (node and cutils.parseBool (node.properties["stream.capture.sink"]))
+            or target.properties["media.class"] == "Audio/Sink"
+        if is_sink_capture then
+          redirect_to_null_mic (event, om, si, "Monitor capture denied for sandboxed client")
+          transition:advance ()
+          return
+        end
+
+        if access == "restricted-nomic" then
+          redirect_to_null_mic (event, om, si, "Microphone disabled (restricted-nomic)")
+          transition:advance ()
+          return
+        end
+
+        if access ~= "restricted-mic-portal" then
           transition:advance ()
           return
         end
@@ -89,12 +127,7 @@ AsyncEventHook {
         local cached = decisions[stream_id]
         if cached ~= nil then
           if not cached then
-            local null_mic = find_null_mic (om)
-            if null_mic then
-              event:set_data ("target", null_mic)
-            else
-              event:set_data ("target", nil)
-            end
+            redirect_to_null_mic (event, om, si, "Microphone denied (cached)")
           end
           transition:advance ()
           return
@@ -103,14 +136,7 @@ AsyncEventHook {
         local function finish (granted)
           decisions[stream_id] = granted
           if not granted then
-            local null_mic = find_null_mic (om)
-            if null_mic then
-              log:info (si, "Microphone denied; redirecting stream to sandbox-null-mic")
-              event:set_data ("target", null_mic)
-            else
-              log:warning (si, "Microphone denied and sandbox-null-mic not found; dropping target")
-              event:set_data ("target", nil)
-            end
+            redirect_to_null_mic (event, om, si, "Microphone denied")
           else
             log:info (si, "Microphone access granted")
           end
@@ -122,10 +148,7 @@ AsyncEventHook {
           return
         end
 
-        local app_id = client.properties["pipewire.access.portal.app_id"]
-            or client.properties["application.name"] or ""
-        local app_name = client.properties["application.name"] or app_id
-
+        local app_id, app_name = sutils.client_app_identity (client)
         local req_id = mic_portal:call ("request-access", app_id, app_name)
         if not req_id or req_id == 0 then
           finish (false)

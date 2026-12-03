@@ -1,0 +1,17 @@
+--- a/src/pipewire/impl-link.c
++++ b/src/pipewire/impl-link.c
+@@ -1403,6 +1403,14 @@
+ 	if (!PW_PERM_IS_R(in_perms) || !PW_PERM_IS_R(out_perms))
+ 		return -ENOENT;
+ 
++	if (context->current_client != NULL) {
++		if (output->global == NULL ||
++		    !PW_PERM_IS_R(pw_global_get_permissions(output->global, context->current_client)) ||
++		    input->global == NULL ||
++		    !PW_PERM_IS_R(pw_global_get_permissions(input->global, context->current_client)))
++			return -ENOENT;
++	}
++
+ 	if ((res = check_owner_permissions(context, output->node,
+ 					in_global, PW_PERM_R)) < 0) {
+ 		/* output node owner can't see input node, check if the current

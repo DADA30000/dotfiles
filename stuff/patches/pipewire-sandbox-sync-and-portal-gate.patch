@@ -1,0 +1,163 @@
+diff -ruN a/src/pipewire/impl-client.c b/src/pipewire/impl-client.c
+--- a/src/pipewire/impl-client.c	2026-12-03 16:03:25.328422537 +0300
++++ b/src/pipewire/impl-client.c	2026-12-03 16:03:25.356837026 +0300
+@@ -801,6 +801,41 @@
+ 	}
+ }
+ 
++bool pw_impl_client_owns_properties(struct pw_impl_client *client,
++		const struct pw_properties *props)
++{
++	const char *str;
++	uint32_t client_id;
++
++	if (client == NULL || props == NULL)
++		return false;
++	if ((str = pw_properties_get(props, PW_KEY_CLIENT_ID)) == NULL)
++		return false;
++	if (!spa_atou32(str, &client_id, 0))
++		return false;
++	return client_id == client->info.id;
++}
++
++void pw_impl_client_grant_global_permissions(struct pw_impl_client *client,
++		struct pw_global *global, uint32_t permissions)
++{
++	struct pw_context *context;
++	struct pw_impl_client *current;
++	struct pw_permission perm;
++
++	if (client == NULL || global == NULL)
++		return;
++	if (PW_PERM_IS_R(pw_global_get_permissions(global, client)))
++		return;
++
++	context = client->context;
++	current = context->current_client;
++	context->current_client = NULL;
++	perm = PW_PERMISSION_INIT(global->id, permissions);
++	pw_impl_client_update_permissions(client, 1, &perm);
++	context->current_client = current;
++}
++
+ SPA_EXPORT
+ int pw_impl_client_check_permissions(struct pw_impl_client *client,
+ 		uint32_t global_id, uint32_t permissions)
+diff -ruN a/src/pipewire/impl-core.c b/src/pipewire/impl-core.c
+--- a/src/pipewire/impl-core.c	2026-12-03 16:03:25.329815344 +0300
++++ b/src/pipewire/impl-core.c	2026-12-03 16:03:25.356889154 +0300
+@@ -163,15 +163,34 @@
+ 	return 0;
+ }
+ 
++static bool portal_gate_supported(struct pw_context *context)
++{
++	struct pw_impl_client *c;
++	const char *str;
++
++	spa_list_for_each(c, &context->client_list, link) {
++		if (c->properties == NULL)
++			continue;
++		if ((str = pw_properties_get(c->properties,
++					"pipewire.access.portal.gate-supported")) != NULL &&
++		    spa_atob(str))
++			return true;
++	}
++	return false;
++}
++
+ static int core_hello(void *object, uint32_t version)
+ {
+ 	struct pw_resource *resource = object;
+ 	struct pw_impl_client *client = resource->client;
+ 	struct pw_context *context = client->context;
+ 	struct pw_impl_core *this = client->core;
++	const char *access;
++	bool is_rehello;
+ 	int res;
+ 
+ 	pw_log_debug("%p: hello %d from resource %p", context, version, resource);
++	is_rehello = pw_impl_client_find_resource(client, PW_ID_CLIENT) != NULL;
+ 	pw_map_for_each(&client->objects, destroy_resource, client);
+ 
+ 	resource->version = version;
+@@ -186,6 +205,21 @@
+ 				PW_PERM_ALL, PW_VERSION_CLIENT, PW_ID_CLIENT)) < 0)
+ 			return res;
+ 	}
++
++	access = client->properties ? pw_properties_get(client->properties, PW_KEY_ACCESS) : NULL;
++	if (is_rehello && spa_streq(access, "portal") && portal_gate_supported(context)) {
++		struct pw_impl_client *current = context->current_client;
++		struct spa_dict_item items[1] = {
++			SPA_DICT_ITEM_INIT("pipewire.access.portal.gated", "true"),
++		};
++		struct pw_permission perm = PW_PERMISSION_INIT(PW_ID_CORE, 0);
++
++		pw_log_info("%p: gating portal client %p on fd handoff", context, client);
++		context->current_client = NULL;
++		pw_impl_client_update_properties(client, &SPA_DICT_INIT(items, 1));
++		pw_impl_client_update_permissions(client, 1, &perm);
++		context->current_client = current;
++	}
+ 	return 0;
+ }
+ 
+diff -ruN a/src/pipewire/impl-link.c b/src/pipewire/impl-link.c
+--- a/src/pipewire/impl-link.c	2026-12-03 16:03:25.334410777 +0300
++++ b/src/pipewire/impl-link.c	2026-12-03 16:03:25.357328329 +0300
+@@ -1737,6 +1737,13 @@
+ 
+ 	pw_global_add_listener(link->global, &link->global_listener, &global_events, link);
+ 	pw_global_register(link->global);
++	if (context->current_client != NULL &&
++	    (pw_impl_client_owns_properties(context->current_client, output_node->properties) ||
++	     pw_impl_client_owns_properties(context->current_client, input_node->properties))) {
++		uint32_t perms = pw_impl_client_owns_properties(context->current_client, link->properties)
++			? PW_PERM_ALL : (PW_PERM_R | PW_PERM_X);
++		pw_impl_client_grant_global_permissions(context->current_client, link->global, perms);
++	}
+ 
+ 	pw_impl_link_prepare(link);
+ 
+diff -ruN a/src/pipewire/impl-node.c b/src/pipewire/impl-node.c
+--- a/src/pipewire/impl-node.c	2026-12-03 16:03:25.331103764 +0300
++++ b/src/pipewire/impl-node.c	2026-12-03 16:03:25.357073961 +0300
+@@ -995,6 +995,8 @@
+ 
+ 	pw_global_add_listener(this->global, &this->global_listener, &global_events, this);
+ 	pw_global_register(this->global);
++	if (pw_impl_client_owns_properties(context->current_client, this->properties))
++		pw_impl_client_grant_global_permissions(context->current_client, this->global, PW_PERM_ALL);
+ 
+ 	if (this->node)
+ 		update_io(this);
+diff -ruN a/src/pipewire/impl-port.c b/src/pipewire/impl-port.c
+--- a/src/pipewire/impl-port.c	2026-12-03 16:03:25.332766508 +0300
++++ b/src/pipewire/impl-port.c	2026-12-03 16:03:25.357207843 +0300
+@@ -1404,7 +1404,10 @@
+ 
+ 	pw_impl_port_emit_initialized(port);
+ 
+-	return pw_global_register(port->global);
++	int res = pw_global_register(port->global);
++	if (res >= 0 && pw_impl_client_owns_properties(node->context->current_client, node->properties))
++		pw_impl_client_grant_global_permissions(node->context->current_client, port->global, PW_PERM_ALL);
++	return res;
+ }
+ 
+ static void node_info_changed(void *data, const struct pw_node_info *info)
+diff -ruN a/src/pipewire/private.h b/src/pipewire/private.h
+--- a/src/pipewire/private.h	2026-12-03 16:03:25.326830897 +0300
++++ b/src/pipewire/private.h	2026-12-03 16:03:25.356746917 +0300
+@@ -1381,6 +1381,10 @@
+ void pw_control_destroy(struct pw_control *control);
+ 
+ void pw_impl_client_unref(struct pw_impl_client *client);
++bool pw_impl_client_owns_properties(struct pw_impl_client *client,
++		const struct pw_properties *props);
++void pw_impl_client_grant_global_permissions(struct pw_impl_client *client,
++		struct pw_global *global, uint32_t permissions);
+ 
+ #define PW_LOG_OBJECT_POD	(1<<0)
+ #define PW_LOG_OBJECT_FORMAT	(1<<1)

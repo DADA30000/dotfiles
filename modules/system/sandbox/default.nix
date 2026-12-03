@@ -48,8 +48,15 @@ let
         -o libwireplumber-module-mic-portal.so
     '';
     installPhase = ''
-      mkdir -p $out/lib/wireplumber-0.5 $out/share/wireplumber/scripts/linking
+      mkdir -p $out/lib/wireplumber-0.5 \
+        $out/share/wireplumber/scripts/lib \
+        $out/share/wireplumber/scripts/client \
+        $out/share/wireplumber/scripts/linking
       cp libwireplumber-module-mic-portal.so $out/lib/wireplumber-0.5/
+      cp ${../../../stuff/system/sandbox/sandbox-utils.lua} \
+        $out/share/wireplumber/scripts/lib/sandbox-utils.lua
+      cp ${../../../stuff/system/sandbox/wp-sandbox-access.lua} \
+        $out/share/wireplumber/scripts/client/wp-sandbox-access.lua
       cp ${../../../stuff/system/sandbox/wp-mic-portal.lua} \
         $out/share/wireplumber/scripts/linking/wp-mic-portal.lua
     '';
@@ -65,7 +72,7 @@ let
     ];
     "module.access.args"."access.socket" = {
       "pipewire-0" = "unrestricted";
-      "pipewire-0-manager" = "unrestricted";
+      "pipewire-0-manager" = "manager";
       "pipewire-0-restricted" = "restricted";
       "pipewire-0-restricted-nomic" = "restricted-nomic";
       "pipewire-0-restricted-mic-portal" = "restricted-mic-portal";
@@ -130,66 +137,22 @@ let
   };
 
   wireplumberRestrictedPermissionsConfig = {
-    "access.permission-managers" = [
-      {
-        name = "sandbox-restricted";
-        default_permissions = "rx";
-        core_permissions = "rx";
-        rules = [
-          {
-            matches = [
-              { "media.class" = "~Video/.*"; }
-              { "media.role" = "Camera"; }
-              { "device.api" = "v4l2"; }
-              { "device.api" = "libcamera"; }
-            ];
-            actions.set-permissions = "-";
-          }
-        ];
-      }
-      {
-        name = "sandbox-restricted-nomic";
-        default_permissions = "rx";
-        core_permissions = "rx";
-        rules = [
-          {
-            matches = [
-              { "media.class" = "~Video/.*"; }
-              { "media.role" = "Camera"; }
-              { "device.api" = "v4l2"; }
-              { "device.api" = "libcamera"; }
-              { "media.class" = "~Audio/Source.*"; }
-            ];
-            actions.set-permissions = "-";
-          }
-        ];
-      }
-    ];
     "access.rules" = [
       {
+        # Grant WirePlumber PW_PERM_L so it can link sandboxed streams to nodes
+        # that sandboxed clients are not allowed to see or link directly.
         matches = [
-          { "pipewire.access" = "restricted"; }
-          { "pipewire.access" = "restricted-mic-portal"; }
-          { "pipewire.access" = "flatpak"; }
-          { "pipewire.sec.socket" = "pipewire-0-restricted"; }
-          { "pipewire.sec.socket" = "pipewire-0-restricted-mic-portal"; }
+          {
+            "pipewire.sec.socket" = "pipewire-0-manager";
+            "application.name" = "~WirePlumber.*";
+          }
         ];
-        actions.update-props.permission_manager_name = "sandbox-restricted";
-      }
-      {
-        matches = [
-          { "pipewire.access" = "restricted-nomic"; }
-          { "pipewire.sec.socket" = "pipewire-0-restricted-nomic"; }
-        ];
-        actions.update-props.permission_manager_name = "sandbox-restricted-nomic";
+        actions.update-props.default_permissions = "rwxml";
       }
     ];
   };
 
   wireplumberRestrictedPermissionsText = ''
-    access.permission-managers = ${
-      builtins.toJSON wireplumberRestrictedPermissionsConfig."access.permission-managers"
-    }
     access.rules = ${builtins.toJSON wireplumberRestrictedPermissionsConfig."access.rules"}
     wireplumber.components = [
       {
@@ -197,6 +160,13 @@ let
         type = module
         provides = api.mic-portal
         requires = [ support.dbus ]
+      }
+      {
+        name = client/wp-sandbox-access.lua
+        type = script/lua
+        provides = script.client.access-sandbox
+        requires = [ api.mic-portal ]
+        wants = [ support.portal-permissionstore ]
       }
       {
         name = linking/wp-mic-portal.lua
@@ -207,6 +177,7 @@ let
     ]
     wireplumber.profiles = {
       main = {
+        script.client.access-sandbox = required
         hooks.linking.mic-portal = required
       }
     }
@@ -225,6 +196,10 @@ in
           patches = (old.patches or [ ]) ++ [
             ../../../stuff/patches/pipewire-quirk-block-mute.patch
             ../../../stuff/patches/pipewire-pulse-socket-access.patch
+            ../../../stuff/patches/pipewire-link-port-permissions.patch
+            ../../../stuff/patches/pipewire-pulse-protect-props.patch
+            ../../../stuff/patches/pipewire-access-manager-and-client-access.patch
+            ../../../stuff/patches/pipewire-sandbox-sync-and-portal-gate.patch
           ];
         });
         wireplumber = {
@@ -232,7 +207,13 @@ in
             postInstall = (old.postInstall or "") + ''
               ln -s ${wp-mic-portal-pkg}/lib/wireplumber-0.5/libwireplumber-module-mic-portal.so \
                 $out/lib/wireplumber-0.5/libwireplumber-module-mic-portal.so
-              mkdir -p $out/share/wireplumber/scripts/linking
+              mkdir -p $out/share/wireplumber/scripts/lib \
+                $out/share/wireplumber/scripts/client \
+                $out/share/wireplumber/scripts/linking
+              ln -s ${wp-mic-portal-pkg}/share/wireplumber/scripts/lib/sandbox-utils.lua \
+                $out/share/wireplumber/scripts/lib/sandbox-utils.lua
+              ln -s ${wp-mic-portal-pkg}/share/wireplumber/scripts/client/wp-sandbox-access.lua \
+                $out/share/wireplumber/scripts/client/wp-sandbox-access.lua
               ln -s ${wp-mic-portal-pkg}/share/wireplumber/scripts/linking/wp-mic-portal.lua \
                 $out/share/wireplumber/scripts/linking/wp-mic-portal.lua
             '';

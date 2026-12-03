@@ -1,0 +1,103 @@
+--- a/src/modules/module-protocol-pulse/pulse-server.c	2026-12-03 15:15:32.998608389 +0300
++++ b/src/modules/module-protocol-pulse/pulse-server.c	2026-12-03 15:15:33.015564527 +0300
+@@ -1030,6 +1030,28 @@
+ 	.object_data_timeout = manager_object_data_timeout,
+ };
+ 
++static void sanitize_client_proplist(struct pw_properties *props, bool is_stream)
++{
++	const struct spa_dict_item *it;
++	spa_autoptr(pw_properties) clean = pw_properties_new(NULL, NULL);
++	if (clean == NULL)
++		return;
++	spa_dict_for_each(it, &props->dict) {
++		if (spa_strstartswith(it->key, "pipewire.") ||
++		    spa_strstartswith(it->key, "pulse.server.") ||
++		    spa_streq(it->key, "client.access") ||
++		    spa_streq(it->key, "access"))
++			continue;
++		if (is_stream &&
++		    (spa_streq(it->key, PW_KEY_MEDIA_CLASS) ||
++		     spa_streq(it->key, PW_KEY_STREAM_CAPTURE_SINK)))
++			continue;
++		pw_properties_set(clean, it->key, it->value);
++	}
++	pw_properties_clear(props);
++	pw_properties_update(props, &clean->dict);
++}
++
+ static int do_set_client_name(struct client *client, uint32_t command, uint32_t tag, struct message *m)
+ {
+ 	struct impl *impl = client->impl;
+@@ -1045,10 +1067,15 @@
+ 			changed += pw_properties_set(client->props,
+ 					PW_KEY_APP_NAME, name);
+ 	} else {
++		spa_autoptr(pw_properties) proplist = pw_properties_new(NULL, NULL);
++		if (proplist == NULL)
++			return -errno;
+ 		if (message_get(m,
+-				TAG_PROPLIST, client->props,
++				TAG_PROPLIST, proplist,
+ 				TAG_INVALID) < 0)
+ 			return -EPROTO;
++		sanitize_client_proplist(proplist, false);
++		pw_properties_update(client->props, &proplist->dict);
+ 		changed++;
+ 	}
+ 
+@@ -1697,12 +1724,17 @@
+ 	}
+ 
+ 	if (client->version >= 13) {
++		spa_autoptr(pw_properties) proplist = pw_properties_new(NULL, NULL);
++		if (proplist == NULL)
++			goto error_errno;
+ 		if (message_get(m,
+ 				TAG_BOOLEAN, &muted,
+ 				TAG_BOOLEAN, &adjust_latency,
+-				TAG_PROPLIST, props,
++				TAG_PROPLIST, proplist,
+ 				TAG_INVALID) < 0)
+ 			goto error_protocol;
++		sanitize_client_proplist(proplist, true);
++		pw_properties_update(props, &proplist->dict);
+ 	}
+ 	if (client->version >= 14) {
+ 		if (message_get(m,
+@@ -1967,13 +1999,18 @@
+ 			goto error_protocol;
+ 	}
+ 	if (client->version >= 13) {
++		spa_autoptr(pw_properties) proplist = pw_properties_new(NULL, NULL);
++		if (proplist == NULL)
++			goto error_errno;
+ 		if (message_get(m,
+ 				TAG_BOOLEAN, &peak_detect,
+ 				TAG_BOOLEAN, &adjust_latency,
+-				TAG_PROPLIST, props,
++				TAG_PROPLIST, proplist,
+ 				TAG_U32, &direct_on_input_idx,
+ 				TAG_INVALID) < 0)
+ 			goto error_protocol;
++		sanitize_client_proplist(proplist, true);
++		pw_properties_update(props, &proplist->dict);
+ 	}
+ 	if (client->version >= 14) {
+ 		if (message_get(m,
+@@ -3281,6 +3318,7 @@
+ 		return -EPROTO;
+ 
+ 	if (command != COMMAND_UPDATE_CLIENT_PROPLIST) {
++		sanitize_client_proplist(props, true);
+ 		struct stream *stream = pw_map_lookup(&client->streams, channel);
+ 		if (stream == NULL || stream->type == STREAM_TYPE_UPLOAD)
+ 			return -ENOENT;
+@@ -3288,6 +3326,7 @@
+ 		if (pw_stream_update_properties(stream->stream, &props->dict) > 0)
+ 			stream_update_tag_param(stream);
+ 	} else {
++		sanitize_client_proplist(props, false);
+ 		if (pw_properties_update(client->props, &props->dict) > 0) {
+ 			client_update_quirks(client);
+ 			client->name = pw_properties_get(client->props, PW_KEY_APP_NAME);

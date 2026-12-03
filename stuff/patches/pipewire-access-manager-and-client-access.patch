@@ -1,0 +1,24 @@
+--- a/src/modules/module-access.c	2026-12-03 15:23:44.075923324 +0300
++++ b/src/modules/module-access.c	2026-12-03 15:23:44.091882050 +0300
+@@ -239,7 +239,20 @@
+ 		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.sec.flatpak", "true");
+ 	}
+ 
+-	if (spa_streq(access, ACCESS_UNRESTRICTED)) {
++	if (spa_streq(access, ACCESS_UNRESTRICTED) &&
++	    (str = pw_properties_get(props, PW_KEY_CLIENT_ACCESS)) != NULL &&
++	    !spa_streq(str, "allowed") && !spa_streq(str, ACCESS_UNRESTRICTED)) {
++		access = str;
++	}
++
++	if (spa_streq(access, "manager")) {
++		pw_log_info("%p: client %p 'manager' access granted", impl, client);
++		items[nitems++] = SPA_DICT_ITEM_INIT(PW_KEY_ACCESS, ACCESS_UNRESTRICTED);
++		pw_impl_client_update_properties(client, &SPA_DICT_INIT(items, nitems));
++
++		permissions[0] = PW_PERMISSION_INIT(PW_ID_ANY, PW_PERM_RWXML);
++		pw_impl_client_update_permissions(client, 1, permissions);
++	} else if (spa_streq(access, ACCESS_UNRESTRICTED)) {
+ 		pw_log_info("%p: client %p '%s' access granted", impl, client, access);
+ 		items[nitems++] = SPA_DICT_ITEM_INIT(PW_KEY_ACCESS, access);
+ 		pw_impl_client_update_properties(client, &SPA_DICT_INIT(items, nitems));
