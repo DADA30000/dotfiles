@@ -12,6 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -104,16 +105,169 @@ const EFD_NONBLOCK: i32 = 0x800;
 const SFD_CLOEXEC: i32 = 0x8_0000;
 const SFD_NONBLOCK: i32 = 0x800;
 const SIG_BLOCK: i32 = 0;
+const SIG_UNBLOCK: i32 = 1;
 const SIG_SETMASK: i32 = 2;
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
+const SIGILL: i32 = 4;
+const SIGTRAP: i32 = 5;
+const SIGABRT: i32 = 6;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGUSR1: i32 = 10;
+const SIGSEGV: i32 = 11;
+const SIGUSR2: i32 = 12;
+const SIGPIPE: i32 = 13;
+const SIGALRM: i32 = 14;
 const SIGTERM: i32 = 15;
+const SIGSTKFLT: i32 = 16;
+const SIGCHLD: i32 = 17;
+const SIGXCPU: i32 = 24;
+const SIGXFSZ: i32 = 25;
+const SIGVTALRM: i32 = 26;
+const SIGPROF: i32 = 27;
 const SIGWINCH: i32 = 28;
+const SIGIO: i32 = 29;
+const SIGPWR: i32 = 30;
+const SIGSYS: i32 = 31;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+const SA_RESETHAND: i32 = 0x8000_0000_u32.cast_signed();
+const SYS_RT_SIGPROCMASK: i64 = 14;
+const SYS_CLONE: i64 = 56;
+const SYS_EXECVE: i64 = 59;
+const SYS_EXIT: i64 = 60;
 const POLLIN: i16 = 0x0001;
 const EINTR: i32 = 4;
+
+const ASYNC_TERM_SIGNALS: &[i32] = &[
+    SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGTERM, SIGSTKFLT, SIGXCPU, SIGXFSZ,
+    SIGVTALRM, SIGPROF, SIGIO, SIGPWR,
+];
+const FAULT_SIGNALS: &[i32] = &[SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigSet([u64; 16]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    handler: usize,
+    mask: SigSet,
+    flags: i32,
+    restorer: usize,
+}
+
+const _: () = assert!(size_of::<SigAction>() == 152);
+
+static ORIG_SIGMASK_WORDS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static HAS_ORIG_SIGMASK: AtomicBool = AtomicBool::new(false);
+static CRASH_STOP_ARGV: AtomicPtr<*const i8> = AtomicPtr::new(std::ptr::null_mut());
+static CRASH_STOP_ENVP: AtomicPtr<*const i8> = AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn crash_teardown_handler(sig: i32) {
+    let argv = CRASH_STOP_ARGV.load(Ordering::Acquire);
+    let envp = CRASH_STOP_ENVP.load(Ordering::Acquire);
+    if !argv.is_null() && !envp.is_null() {
+        let pid = unsafe { syscall(SYS_CLONE, i64::from(SIGCHLD), 0i64, 0i64, 0i64, 0i64) };
+        if pid == 0 {
+            if HAS_ORIG_SIGMASK.load(Ordering::Relaxed) {
+                let orig_word0 = ORIG_SIGMASK_WORDS[0].load(Ordering::Relaxed);
+                unsafe {
+                    syscall(
+                        SYS_RT_SIGPROCMASK,
+                        i64::from(SIG_SETMASK),
+                        &raw const orig_word0,
+                        0i64,
+                        8i64,
+                    );
+                }
+            }
+            let devnull = unsafe { open(c"/dev/null".as_ptr(), 2) };
+            if devnull >= 0 {
+                unsafe {
+                    libc_dup2(devnull, 0);
+                    libc_dup2(devnull, 1);
+                    libc_dup2(devnull, 2);
+                    if devnull > 2 {
+                        close(devnull);
+                    }
+                }
+            }
+            unsafe {
+                let exe = *argv;
+                syscall(SYS_EXECVE, exe, argv, envp);
+                syscall(SYS_EXIT, 127i64);
+            }
+        } else if let Ok(pid_i32) = i32::try_from(pid)
+            && pid_i32 > 0
+        {
+            let mut status = 0i32;
+            while unsafe { waitpid(pid_i32, &raw mut status, 0) } < 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(bit) = u32::try_from(sig - 1)
+        && bit < 64
+    {
+        let word: u64 = 1u64 << bit;
+        unsafe {
+            syscall(
+                SYS_RT_SIGPROCMASK,
+                i64::from(SIG_UNBLOCK),
+                &raw const word,
+                0i64,
+                8i64,
+            );
+        }
+    }
+    unsafe { raise(sig) };
+}
+
+fn set_signal_disposition(sig: i32, handler: usize, flags: i32) {
+    let mut act = SigAction {
+        handler,
+        mask: SigSet([0u64; 16]),
+        flags,
+        restorer: 0,
+    };
+    unsafe {
+        sigemptyset(&raw mut act.mask);
+        sigaction(sig, &raw const act, std::ptr::null_mut());
+    }
+}
+
+fn fill_termination_sigset(mask: &mut SigSet) {
+    unsafe {
+        sigemptyset(mask);
+        for &sig in ASYNC_TERM_SIGNALS {
+            sigaddset(mask, sig);
+        }
+        // Signals 32..=34 are reserved by musl for internal timer/cancel/setxid.
+        for sig in 35..=64 {
+            sigaddset(mask, sig);
+        }
+    }
+}
+
+fn restore_child_signals_pre_exec() {
+    if HAS_ORIG_SIGMASK.load(Ordering::Acquire) {
+        let mut orig = SigSet([0u64; 16]);
+        for (dst, src) in orig.0.iter_mut().zip(ORIG_SIGMASK_WORDS.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        unsafe { sigprocmask(SIG_SETMASK, &raw const orig, std::ptr::null_mut()) };
+    }
+    set_signal_disposition(SIGPIPE, SIG_DFL, 0);
+    for &sig in FAULT_SIGNALS {
+        set_signal_disposition(sig, SIG_DFL, 0);
+    }
+}
 
 fn fail_exit(msg: &str) -> ! {
     eprintln!("[sb-run] Error: {msg}");
@@ -3471,6 +3625,12 @@ fn send_seccomp_notification(
         cmd.args(["-r", &id.to_string()]);
     }
     cmd.arg(summary).arg(body);
+    unsafe {
+        cmd.pre_exec(|| {
+            restore_child_signals_pre_exec();
+            Ok(())
+        });
+    }
     let out = cmd.output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -3749,6 +3909,7 @@ fn try_connect_running_sandbox(
     ipc_sock: &Path,
     cfg: &SandboxConfig,
     seccomp_bpf: Option<&[u8]>,
+    reraise_sig: bool,
 ) -> Option<i32> {
     let mut stream = UnixStream::connect(ipc_sock).ok()?;
     let cwd = env::current_dir().map_or_else(|_| "/".into(), |p| p.to_string_lossy().to_string());
@@ -3803,7 +3964,7 @@ fn try_connect_running_sandbox(
     if !is_cli {
         return Some(0);
     }
-    Some(wait_for_cli_exit_response(&mut stream, is_tty))
+    Some(wait_for_cli_exit_response(&mut stream, is_tty, reraise_sig))
 }
 
 struct SigMaskGuard {
@@ -3859,27 +4020,27 @@ fn send_initial_winsize(stream: &mut UnixStream) {
     }
 }
 
-fn parse_exit_status(raw_status: i32) -> i32 {
+fn parse_exit_status(raw_status: i32, reraise_sig: bool) -> i32 {
     let term_sig = raw_status & 0x7f;
     if term_sig != 0 {
-        unsafe { raise(term_sig) };
+        if reraise_sig {
+            unsafe { raise(term_sig) };
+        }
         128 + term_sig
     } else {
         (raw_status >> 8) & 0xff
     }
 }
 
-fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool) -> i32 {
+fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool, reraise_sig: bool) -> i32 {
     if is_tty {
         send_initial_winsize(stream);
     }
 
     let mut mask = SigSet([0u64; 16]);
     let mut old_mask = SigSet([0u64; 16]);
+    fill_termination_sigset(&mut mask);
     unsafe {
-        sigemptyset(&raw mut mask);
-        sigaddset(&raw mut mask, SIGINT);
-        sigaddset(&raw mut mask, SIGTERM);
         sigaddset(&raw mut mask, SIGWINCH);
         sigprocmask(SIG_BLOCK, &raw const mask, &raw mut old_mask);
     }
@@ -3946,7 +4107,7 @@ fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool) -> i32 {
         return 1;
     }
     drop(mask_guard);
-    parse_exit_status(i32::from_le_bytes(status_buf))
+    parse_exit_status(i32::from_le_bytes(status_buf), reraise_sig)
 }
 
 fn print_help_and_exit() -> ! {
@@ -4694,6 +4855,7 @@ fn add_bwrap_pre_exec(
 
     unsafe {
         cmd.pre_exec(move || {
+            restore_child_signals_pre_exec();
             if let Some((r_block, w_info)) = pasta_sync {
                 let _ = fcntl(r_block, 2, 0);
                 let _ = fcntl(w_info, 2, 0);
@@ -4973,6 +5135,7 @@ fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path) -> Option<Chil
     cmd.args(args).arg("-s").arg(host_sock);
     unsafe {
         cmd.pre_exec(|| {
+            restore_child_signals_pre_exec();
             prctl(1, 15, 0, 0, 0);
             Ok(())
         });
@@ -5014,7 +5177,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     "-s".into(),
                     in_sandbox_sock,
                 ];
-                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None);
+                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false);
             }
             BridgeDirection::ToSandbox => {
                 let mut bridge_cfg = SandboxConfig::for_helper_stub(cfg);
@@ -5027,7 +5190,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     "-s".into(),
                     in_sandbox_sock,
                 ];
-                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None);
+                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false);
                 wait_for_file_created(sandbox_runtime, &sock_name, 500);
                 if let Some(c) = spawn_host_bridge(
                     &cfg.rust_bridge_bin,
@@ -5154,6 +5317,7 @@ fn start_way_secure(cfg: &SandboxConfig, sandbox_runtime: &Path) -> Option<i32> 
 
     unsafe {
         cmd.pre_exec(move || {
+            restore_child_signals_pre_exec();
             let _ = fcntl(ready_w, 2, 0);
             let _ = fcntl(close_r, 2, 0);
             prctl(1, 15, 0, 0, 0);
@@ -5229,6 +5393,7 @@ fn spawn_dbus_proxy_bwrap(
     }
     unsafe {
         proxy_cmd.pre_exec(|| {
+            restore_child_signals_pre_exec();
             prctl(1, 15, 0, 0, 0);
             Ok(())
         });
@@ -5342,6 +5507,13 @@ fn start_pasta(cfg: &SandboxConfig, child_pid: u32) -> Option<Child> {
     }
     cmd.args(&cfg.pasta_args);
     cmd.arg(child_pid.to_string());
+    unsafe {
+        cmd.pre_exec(|| {
+            restore_child_signals_pre_exec();
+            prctl(1, 15, 0, 0, 0);
+            Ok(())
+        });
+    }
     match cmd.spawn() {
         Ok(child) => Some(child),
         Err(err) => fail_exit(&format!("failed to spawn pasta: {err}")),
@@ -5430,15 +5602,20 @@ fn cleanup_session(
         let _ = fs::remove_dir_all(&paths.runtime);
         let _ = fs::remove_dir_all(&paths.home);
     }
-    if let Ok(scope) = env::var("MY_SCOPE")
-        && scope_matches_app(&scope, cfg)
-    {
-        let _ = Command::new(&cfg.systemctl_bin)
+    if let Some(scope) = resolve_scope_name(cfg) {
+        let mut stop_cmd = Command::new(&cfg.systemctl_bin);
+        stop_cmd
             .args(["--user", "--no-block", "stop", &scope])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        unsafe {
+            stop_cmd.pre_exec(|| {
+                restore_child_signals_pre_exec();
+                Ok(())
+            });
+        }
+        let _ = stop_cmd.status();
     }
 }
 
@@ -5581,23 +5758,89 @@ enum MonitorExit {
     Signal(i32),
 }
 
-fn create_termination_signalfd() -> Option<(SigMaskGuard, OwnedFd)> {
+fn resolve_binary_path(bin: &Path) -> Option<PathBuf> {
+    if bin.as_os_str().is_empty() {
+        return None;
+    }
+    if bin.to_string_lossy().contains('/') {
+        return Some(bin.to_path_buf());
+    }
+    let path_env = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_env) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn prepare_crash_stop_command(cfg: &SandboxConfig) {
+    let Some(scope) = resolve_scope_name(cfg) else {
+        return;
+    };
+    let Some(systemctl_path) = resolve_binary_path(&cfg.systemctl_bin) else {
+        return;
+    };
+    let Ok(c_exe) = CString::new(systemctl_path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let Ok(c_scope) = CString::new(scope.as_bytes()) else {
+        return;
+    };
+    let mut envp_ptrs: Vec<*const i8> = Vec::new();
+    for (k, v) in env::vars_os() {
+        let mut entry = k.as_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(entry) {
+            envp_ptrs.push(cs.into_raw().cast_const());
+        }
+    }
+    envp_ptrs.push(std::ptr::null());
+    let envp_raw = Box::into_raw(envp_ptrs.into_boxed_slice()).cast::<*const i8>();
+
+    let argv_boxed: Box<[*const i8; 6]> = Box::new([
+        c_exe.into_raw().cast_const(),
+        c"--user".as_ptr(),
+        c"--no-block".as_ptr(),
+        c"stop".as_ptr(),
+        c_scope.into_raw().cast_const(),
+        std::ptr::null(),
+    ]);
+    let argv_raw = Box::into_raw(argv_boxed).cast::<*const i8>();
+
+    CRASH_STOP_ENVP.store(envp_raw, Ordering::Release);
+    CRASH_STOP_ARGV.store(argv_raw, Ordering::Release);
+}
+
+fn install_supervisor_signals(cfg: &SandboxConfig) -> Option<OwnedFd> {
+    set_signal_disposition(SIGPIPE, SIG_IGN, 0);
+
     let mut mask = SigSet([0u64; 16]);
     let mut old_mask = SigSet([0u64; 16]);
+    fill_termination_sigset(&mut mask);
     unsafe {
-        sigemptyset(&raw mut mask);
-        sigaddset(&raw mut mask, SIGINT);
-        sigaddset(&raw mut mask, SIGTERM);
         if sigprocmask(SIG_BLOCK, &raw const mask, &raw mut old_mask) != 0 {
             return None;
         }
     }
-    let guard = SigMaskGuard { old_mask };
+    for (dst, src) in ORIG_SIGMASK_WORDS.iter().zip(old_mask.0.iter()) {
+        dst.store(*src, Ordering::Relaxed);
+    }
+    HAS_ORIG_SIGMASK.store(true, Ordering::Release);
+
+    prepare_crash_stop_command(cfg);
+    let handler_addr = crash_teardown_handler as *const () as usize;
+    for &sig in FAULT_SIGNALS {
+        set_signal_disposition(sig, handler_addr, SA_RESETHAND);
+    }
+
     let fd = unsafe { signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK) };
     if fd < 0 {
         return None;
     }
-    Some((guard, unsafe { OwnedFd::from_raw_fd(fd) }))
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn read_signal_from_fd(sig_fd: RawFd) -> Option<i32> {
@@ -5648,22 +5891,14 @@ fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32) -> i32 {
             break 128 + sig;
         }
         if pfds[0].revents != 0 {
-            break child.wait().map_or(1, |s| s.code().unwrap_or(1));
+            break child.wait().map_or(1, |s| {
+                s.code()
+                    .unwrap_or_else(|| s.signal().map_or(1, |sig| 128 + sig))
+            });
         }
     };
     unsafe { close(child_pfd) };
     exit_code
-}
-
-fn terminate_cgroup_procs(cgroup_path: &str) {
-    let self_pid = unsafe { getpid() };
-    for sub in ["inside/cgroup.procs", "helpers/cgroup.procs"] {
-        for pid in read_pids_from_file(&PathBuf::from(cgroup_path).join(sub)) {
-            if pid > 0 && pid != self_pid {
-                unsafe { kill(pid, SIGTERM) };
-            }
-        }
-    }
 }
 
 fn process_epoll_events(
@@ -5811,9 +6046,8 @@ fn monitor_scope_and_cleanup(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     mut args: ScopeMonitorArgs<'_>,
+    sig_fd: i32,
 ) -> ! {
-    let sig_state = create_termination_signalfd();
-    let sig_fd = sig_state.as_ref().map_or(-1, |(_, f)| f.as_raw_fd());
     let mut exit_code = 0;
 
     if let Ok(cgroup_path) = env::var("MY_CGROUP")
@@ -5826,17 +6060,13 @@ fn monitor_scope_and_cleanup(
         )
     {
         if let MonitorExit::Signal(sig) = reason {
-            let _ = args.child.kill();
-            let _ = args.child.wait();
-            terminate_cgroup_procs(&cgroup_path);
             exit_code = 128 + sig;
         }
+        let _ = args.child.kill();
+        let _ = args.child.wait();
     } else {
         let status = wait_for_child_or_signal(args.child, sig_fd);
         if status >= 128 {
-            if let Ok(cgroup_path) = env::var("MY_CGROUP") {
-                terminate_cgroup_procs(&cgroup_path);
-            }
             exit_code = status;
         }
     }
@@ -7157,6 +7387,7 @@ fn spawn_portal_bwrap(
 
     unsafe {
         setup.cmd.pre_exec(move || {
+            restore_child_signals_pre_exec();
             if u1_raw >= 0 && setns(u1_raw, CLONE_NEWUSER) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -7593,6 +7824,7 @@ fn spawn_initial_helpers(cfg: &SandboxConfig, sandbox_runtime: &Path) -> HelperP
         bridge_cmd.arg(&sb_bridge_sock);
         unsafe {
             bridge_cmd.pre_exec(|| {
+                restore_child_signals_pre_exec();
                 prctl(1, 15, 0, 0, 0);
                 Ok(())
             });
@@ -7670,6 +7902,28 @@ fn systemd_unescape(s: &str) -> String {
 
 fn scope_matches_app(scope_str: &str, cfg: &SandboxConfig) -> bool {
     systemd_unescape(scope_str).contains(&cfg.app_id)
+}
+
+fn resolve_scope_name(cfg: &SandboxConfig) -> Option<String> {
+    if (cfg.flags & CFG_SCOPE) == 0 {
+        return None;
+    }
+    if let Ok(scope) = env::var("MY_SCOPE")
+        && scope_matches_app(&scope, cfg)
+    {
+        return Some(scope);
+    }
+    let cgroup_content = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let line = cgroup_content.lines().next().unwrap_or("");
+    let mut rel_path = line.strip_prefix("0::").unwrap_or(line).trim();
+    while let Some(parent) = rel_path.strip_suffix("/helpers") {
+        rel_path = parent;
+    }
+    while let Some(parent) = rel_path.strip_suffix("/inside") {
+        rel_path = parent;
+    }
+    let scope = Path::new(rel_path).file_name()?.to_str()?;
+    scope_matches_app(scope, cfg).then(|| scope.to_string())
 }
 
 fn ensure_app2unit_scope(cfg: &SandboxConfig) {
@@ -7800,13 +8054,75 @@ fn ensure_start_time() {
     }
 }
 
+fn wait_ready_pipe_or_signal(ready_pipe: &Path, child: &Child, sig_fd: i32) -> Result<(), i32> {
+    let Ok(c_pipe) = CString::new(ready_pipe.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    // Open O_RDWR | O_NONBLOCK | O_CLOEXEC so open never blocks before child opens writer.
+    let pipe_fd = unsafe { open(c_pipe.as_ptr(), 0x8_0802) };
+    if pipe_fd < 0 {
+        return Ok(());
+    }
+    let child_pfd = i32::try_from(child.id())
+        .ok()
+        .and_then(pidfd_open)
+        .unwrap_or(-1);
+
+    let mut result = Ok(());
+    loop {
+        let mut pfds = [
+            PollFd {
+                fd: pipe_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: child_pfd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: sig_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+        if res < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break;
+        }
+        if sig_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
+            result = Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
+            break;
+        }
+        if (pfds[0].revents & POLLIN) != 0 {
+            let mut buf = [0u8; 16];
+            let _ = unsafe { read(pipe_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            break;
+        }
+        if (child_pfd >= 0 && pfds[1].revents != 0) || pfds[0].revents != 0 {
+            break;
+        }
+    }
+
+    if child_pfd >= 0 {
+        unsafe { close(child_pfd) };
+    }
+    unsafe { close(pipe_fd) };
+    result
+}
+
 fn spawn_bwrap_session(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     token_hex: &str,
     has_seccomp_socket: bool,
     helpers: &mut HelperProcesses,
-) -> (Child, u32) {
+    sig_fd: i32,
+) -> Result<(Child, u32), (Child, i32)> {
     let pasta_sync_fds = if cfg.network == "sandboxed" {
         let mut block_fds = [0i32; 2];
         let mut info_fds = [0i32; 2];
@@ -7864,11 +8180,11 @@ fn spawn_bwrap_session(
         extra_runner_pid
     };
 
-    if let Ok(mut pipe_file) = fs::File::open(&paths.ready_pipe) {
-        let mut buf = [0u8; 16];
-        let _ = pipe_file.read(&mut buf);
-    }
+    let ready_res = wait_ready_pipe_or_signal(&paths.ready_pipe, &child, sig_fd);
     let _ = fs::remove_file(&paths.ready_pipe);
+    if let Err(sig) = ready_res {
+        return Err((child, sig));
+    }
 
     if let Ok(cgroup) = env::var("MY_CGROUP")
         && runner_pid > 0
@@ -7879,7 +8195,7 @@ fn spawn_bwrap_session(
         );
     }
 
-    (child, runner_pid)
+    Ok((child, runner_pid))
 }
 
 fn setup_migrator_and_handle_initial(runtime: &Path, cfg: &SandboxConfig) -> Option<UnixListener> {
@@ -7895,21 +8211,33 @@ fn setup_migrator_and_handle_initial(runtime: &Path, cfg: &SandboxConfig) -> Opt
     listener
 }
 
-fn migrate_first_process(listener: Option<&UnixListener>) -> bool {
+fn migrate_first_process(listener: Option<&UnixListener>, sig_fd: i32) -> Result<bool, i32> {
     let inside_procs = env::var("MY_CGROUP")
         .ok()
         .map(|cg| PathBuf::from(format!("{cg}/inside/cgroup.procs")));
     if let Some(l) = listener {
-        let mut pfd = PollFd {
-            fd: l.as_raw_fd(),
-            events: 1,
-            revents: 0,
-        };
-        if unsafe { poll(&raw mut pfd, 1, 5000) } > 0 {
-            return handle_migration(l, inside_procs.as_deref()).is_some();
+        let mut pfds = [
+            PollFd {
+                fd: l.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: sig_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if sig_fd >= 0 { 2 } else { 1 };
+        let res = unsafe { poll(pfds.as_mut_ptr(), nfds, 5000) };
+        if sig_fd >= 0 && res > 0 && (pfds[1].revents & POLLIN) != 0 {
+            return Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
+        }
+        if res > 0 && (pfds[0].revents & POLLIN) != 0 {
+            return Ok(handle_migration(l, inside_procs.as_deref()).is_some());
         }
     }
-    false
+    Ok(false)
 }
 
 fn init_config(raw_args: &[String]) -> SandboxConfig {
@@ -8020,6 +8348,171 @@ fn start_seccomp_monitor_if_needed(
     }
 }
 
+struct SessionResources {
+    child: Child,
+    helpers: HelperProcesses,
+    seccomp_mon: Option<SeccompMonitorHandle>,
+    portal: Option<FlatpakPortalHandle>,
+}
+
+fn teardown_session_resources(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    mut res: SessionResources,
+    kill_child: bool,
+    exit_code: i32,
+) -> ! {
+    if kill_child {
+        let _ = res.child.kill();
+        let _ = res.child.wait();
+    }
+    cleanup_session(
+        cfg,
+        paths,
+        res.helpers,
+        res.seccomp_mon.as_mut(),
+        res.portal.as_mut(),
+    );
+    exit(exit_code);
+}
+
+fn run_commandless_session(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    mut res: SessionResources,
+    sig_fd: i32,
+) -> ! {
+    let mut status = wait_for_child_or_signal(&mut res.child, sig_fd);
+    if status < 0 {
+        status = 1;
+    }
+    teardown_session_resources(cfg, paths, res, false, status);
+}
+
+fn run_cli_session(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    seccomp_bpf: Option<&[u8]>,
+    migrator_listener: Option<UnixListener>,
+    res: SessionResources,
+) -> ! {
+    let migrator_thread =
+        migrator_listener.map(|l| thread::spawn(move || migrate_first_process(Some(&l), -1)));
+    let exit_code =
+        try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).unwrap_or(1);
+    if let Some(h) = migrator_thread {
+        let _ = h.join();
+    }
+    teardown_session_resources(cfg, paths, res, true, exit_code);
+}
+
+fn run_supervisor_session(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    seccomp_bpf: Option<&[u8]>,
+    seccomp_mon: Option<SeccompMonitorHandle>,
+    sig_fd: i32,
+) -> ! {
+    let mut helpers = spawn_initial_helpers(cfg, &paths.runtime);
+    let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime, cfg);
+
+    let auth_token = create_token_for_app(&cfg.app_id);
+    let token_hex = bytes_to_hex(&auth_token);
+    let (mut child, runner_pid) = match spawn_bwrap_session(
+        cfg,
+        paths,
+        &token_hex,
+        seccomp_mon.is_some(),
+        &mut helpers,
+        sig_fd,
+    ) {
+        Ok(res) => res,
+        Err((c, sig)) => teardown_session_resources(
+            cfg,
+            paths,
+            SessionResources {
+                child: c,
+                helpers,
+                seccomp_mon,
+                portal: None,
+            },
+            true,
+            128 + sig,
+        ),
+    };
+    let flatpak_portal = start_flatpak_portal(
+        cfg,
+        paths,
+        runner_pid,
+        seccomp_bpf.map(<[u8]>::to_vec),
+        seccomp_mon.is_some(),
+    );
+
+    if !cfg.bridges.is_empty() {
+        helpers.bridges = setup_bridges(cfg, &paths.runtime, &paths.ipc_sock);
+    }
+
+    if cfg.command.is_empty() {
+        run_commandless_session(
+            cfg,
+            paths,
+            SessionResources {
+                child,
+                helpers,
+                seccomp_mon,
+                portal: flatpak_portal,
+            },
+            sig_fd,
+        );
+    }
+
+    if (cfg.flags & CFG_IS_CLI) != 0 {
+        run_cli_session(
+            cfg,
+            paths,
+            seccomp_bpf,
+            migrator_listener,
+            SessionResources {
+                child,
+                helpers,
+                seccomp_mon,
+                portal: flatpak_portal,
+            },
+        );
+    }
+
+    let _ = try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false);
+    let initial_seen = match migrate_first_process(migrator_listener.as_ref(), sig_fd) {
+        Ok(seen) => seen,
+        Err(sig) => teardown_session_resources(
+            cfg,
+            paths,
+            SessionResources {
+                child,
+                helpers,
+                seccomp_mon,
+                portal: flatpak_portal,
+            },
+            true,
+            128 + sig,
+        ),
+    };
+
+    monitor_scope_and_cleanup(
+        cfg,
+        paths,
+        ScopeMonitorArgs {
+            helpers,
+            seccomp_mon,
+            portal: flatpak_portal,
+            child: &mut child,
+            migrator_listener: migrator_listener.as_ref(),
+            initial_seen,
+        },
+        sig_fd,
+    );
+}
+
 fn main() {
     ensure_start_time();
     let raw_args: Vec<String> = env::args().collect();
@@ -8033,7 +8526,7 @@ fn main() {
     prepare_singbox_config(&mut cfg, &paths.runtime);
 
     if let Some(exit_code) =
-        try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref())
+        try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref(), true)
     {
         exit(exit_code);
     }
@@ -8041,82 +8534,11 @@ fn main() {
     ensure_app2unit_scope(&cfg);
     setup_cgroup_and_scope(&cfg);
 
-    let mut seccomp_mon =
-        start_seccomp_monitor_if_needed(&cfg, &paths, syscall_table, seccomp_policy);
+    let sig_owned = install_supervisor_signals(&cfg);
+    let sig_fd = sig_owned.as_ref().map_or(-1, AsRawFd::as_raw_fd);
 
-    let mut helpers = spawn_initial_helpers(&cfg, &paths.runtime);
-    let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime, &cfg);
-
-    let auth_token = create_token_for_app(&cfg.app_id);
-    let token_hex = bytes_to_hex(&auth_token);
-    let (mut child, runner_pid) = spawn_bwrap_session(
-        &cfg,
-        &paths,
-        &token_hex,
-        seccomp_mon.is_some(),
-        &mut helpers,
-    );
-    let mut flatpak_portal = start_flatpak_portal(
-        &cfg,
-        &paths,
-        runner_pid,
-        seccomp_bpf.clone(),
-        seccomp_mon.is_some(),
-    );
-
-    if !cfg.bridges.is_empty() {
-        helpers.bridges = setup_bridges(&cfg, &paths.runtime, &paths.ipc_sock);
-    }
-
-    if cfg.command.is_empty() {
-        let sig_state = create_termination_signalfd();
-        let sig_fd = sig_state.as_ref().map_or(-1, |(_, f)| f.as_raw_fd());
-        let status = wait_for_child_or_signal(&mut child, sig_fd);
-        cleanup_session(
-            &cfg,
-            &paths,
-            helpers,
-            seccomp_mon.as_mut(),
-            flatpak_portal.as_mut(),
-        );
-        exit(status);
-    }
-
-    if (cfg.flags & CFG_IS_CLI) != 0 {
-        let migrator_thread =
-            migrator_listener.map(|l| thread::spawn(move || migrate_first_process(Some(&l))));
-        let exit_code =
-            try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref()).unwrap_or(1);
-        if let Some(h) = migrator_thread {
-            let _ = h.join();
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        cleanup_session(
-            &cfg,
-            &paths,
-            helpers,
-            seccomp_mon.as_mut(),
-            flatpak_portal.as_mut(),
-        );
-        exit(exit_code);
-    }
-
-    let _ = try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref());
-    let initial_seen = migrate_first_process(migrator_listener.as_ref());
-
-    monitor_scope_and_cleanup(
-        &cfg,
-        &paths,
-        ScopeMonitorArgs {
-            helpers,
-            seccomp_mon,
-            portal: flatpak_portal,
-            child: &mut child,
-            migrator_listener: migrator_listener.as_ref(),
-            initial_seen,
-        },
-    );
+    let seccomp_mon = start_seccomp_monitor_if_needed(&cfg, &paths, syscall_table, seccomp_policy);
+    run_supervisor_session(&cfg, &paths, seccomp_bpf.as_deref(), seccomp_mon, sig_fd);
 }
 
 unsafe extern "C" {
@@ -8153,7 +8575,9 @@ unsafe extern "C" {
     fn sigemptyset(set: *mut SigSet) -> i32;
     fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
     fn sigprocmask(how: i32, set: *const SigSet, oldset: *mut SigSet) -> i32;
+    fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn getsockopt(
         sockfd: i32,

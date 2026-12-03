@@ -28,6 +28,7 @@ const FLAG_SECCOMP: u32 = 1 << 3;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const SIGTERM: i32 = 15;
+const PR_SET_PDEATHSIG: i32 = 1;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const SYS_SECCOMP: i64 = 317;
 const SECCOMP_SET_MODE_FILTER: usize = 1;
@@ -908,18 +909,17 @@ fn signal_pipe(pipe_path: &str, msg: &str) {
 fn start_singbox_services(bin_path: &str, config_path: &str, sock_path: &str, bridge_addr: &str) {
     if !sock_path.is_empty() && !bridge_addr.is_empty() {
         let mut bridge_cmd = Command::new("rust-bridge");
-        bridge_cmd.args([
-            "-r",
-            "listen",
-            "-s",
-            sock_path,
-            "--address",
-            bridge_addr,
-            "-d",
-        ]);
+        bridge_cmd.args(["-r", "listen", "-s", sock_path, "--address", bridge_addr]);
         unsafe {
             bridge_cmd.pre_exec(|| {
                 unblock_sigchld();
+                prctl(
+                    PR_SET_PDEATHSIG,
+                    usize::try_from(SIGTERM).unwrap_or(15),
+                    0,
+                    0,
+                    0,
+                );
                 Ok(())
             });
         }
@@ -937,6 +937,13 @@ fn start_singbox_services(bin_path: &str, config_path: &str, sock_path: &str, br
     unsafe {
         sb_cmd.pre_exec(|| {
             unblock_sigchld();
+            prctl(
+                PR_SET_PDEATHSIG,
+                usize::try_from(SIGTERM).unwrap_or(15),
+                0,
+                0,
+                0,
+            );
             Ok(())
         });
     }
@@ -1139,6 +1146,13 @@ fn start_initial_services(cli: &ExecutorCli) {
         unsafe {
             x_cmd.pre_exec(|| {
                 unblock_sigchld();
+                prctl(
+                    PR_SET_PDEATHSIG,
+                    usize::try_from(SIGTERM).unwrap_or(15),
+                    0,
+                    0,
+                    0,
+                );
                 Ok(())
             });
         }
