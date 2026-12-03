@@ -10,6 +10,8 @@ local pps_plugin = Plugin.find ("portal-permissionstore")
 local pending_reqs = {}
 local jack_pending = {}
 local jack_decisions = {}
+local stream_pending = {}
+local stream_decisions = {}
 local cached_camera_permissions = nil
 local camera_permissions_loaded = false
 
@@ -27,19 +29,55 @@ local nodes_om = ObjectManager { Interest { type = "node" } }
 local clients_om = ObjectManager { Interest { type = "client" } }
 
 local node_cache = {}
-local client_access_cache = {}
+local stream_output_owners = {}
+local client_meta_cache = {}
 local client_seen = {}
+
+local function adjust_stream_output_owner (client_id, delta)
+  if not client_id then
+    return
+  end
+  local next_count = (stream_output_owners[client_id] or 0) + delta
+  if next_count > 0 then
+    stream_output_owners[client_id] = next_count
+  else
+    stream_output_owners[client_id] = nil
+  end
+end
 
 local function record_node (node)
   local id = node["bound-id"]
   if not id then
     return
   end
+  local prev = node_cache[id]
+  if prev and prev.media_class == "Stream/Output/Audio" then
+    adjust_stream_output_owner (prev.client_id, -1)
+  end
+
+  local client_id = tonumber (node.properties["client.id"])
+  local mc = node.properties["media.class"]
   node_cache[id] = {
-    client_id = tonumber (node.properties["client.id"]),
-    media_class = node.properties["media.class"],
+    client_id = client_id,
+    media_class = mc,
     node_name = node.properties["node.name"],
   }
+  if mc == "Stream/Output/Audio" then
+    adjust_stream_output_owner (client_id, 1)
+  end
+end
+
+local function unrecord_node (node)
+  local id = node["bound-id"]
+  if not id then
+    return nil
+  end
+  local prev = node_cache[id]
+  node_cache[id] = nil
+  if prev and prev.media_class == "Stream/Output/Audio" then
+    adjust_stream_output_owner (prev.client_id, -1)
+  end
+  return prev
 end
 
 local function record_client (client)
@@ -48,7 +86,11 @@ local function record_client (client)
     return
   end
   client_seen[id] = true
-  client_access_cache[id] = sutils.resolve_sandbox_access (client)
+  client_meta_cache[id] = {
+    parsed = sutils.parse_sandbox_access (client),
+    app_id = client.properties["pipewire.access.portal.app_id"],
+    instance_id = client.properties["pipewire.access.portal.instance_id"],
+  }
 end
 
 local function get_node_info (node_id_val)
@@ -70,19 +112,76 @@ local function get_node_info (node_id_val)
   return nil
 end
 
+local function get_client_meta (client_id)
+  if not client_id then
+    return nil
+  end
+  if client_seen[client_id] then
+    return client_meta_cache[client_id]
+  end
+  local client = sutils.lookup_client (clients_om, client_id)
+  if not client then
+    return nil
+  end
+  record_client (client)
+  return client_meta_cache[client_id]
+end
+
 local function is_restricted_client_id (client_id)
   if not client_id then
     return false
   end
-  if client_seen[client_id] then
-    return client_access_cache[client_id] ~= nil
-  end
-  local client = sutils.lookup_client (clients_om, client_id)
-  if not client then
+  local meta = get_client_meta (client_id)
+  if not meta then
     return true
   end
-  record_client (client)
-  return client_access_cache[client_id] ~= nil
+  return meta.parsed ~= nil
+end
+
+local function same_sandbox_ids (id_a, id_b)
+  if not id_a or not id_b then
+    return false
+  end
+  if id_a == id_b then
+    return true
+  end
+  local ma = get_client_meta (id_a)
+  local mb = get_client_meta (id_b)
+  if not ma or not mb then
+    return false
+  end
+  if ma.instance_id and ma.instance_id ~= "" and mb.instance_id and mb.instance_id ~= "" then
+    return ma.instance_id == mb.instance_id
+  end
+  if ma.app_id and ma.app_id ~= "" and mb.app_id and mb.app_id ~= "" then
+    return ma.app_id == mb.app_id
+  end
+  return false
+end
+
+local function client_allows_stream_audio (stream_mode, client_id)
+  if stream_mode == "allow" then
+    return true
+  end
+  if stream_mode == "portal" then
+    return stream_decisions[client_id] == true
+  end
+  return false
+end
+
+local function client_has_stream_output (client_id)
+  if stream_output_owners[client_id] then
+    return true
+  end
+  local found = nodes_om:lookup {
+    Constraint { "client.id", "=", tostring (client_id) },
+    Constraint { "media.class", "=", "Stream/Output/Audio" },
+  }
+  if found then
+    record_node (found)
+    return true
+  end
+  return false
 end
 
 local function get_camera_permissions ()
@@ -140,8 +239,16 @@ local function add_common_own_rules (pm, opts)
 
   pm:add_interest_match (
     function (_, client, target_client)
-      if target_client["bound-id"] == client["bound-id"] then
+      local cid = client["bound-id"]
+      local tid = target_client["bound-id"]
+      if tid == cid then
         return Perm.ALL
+      end
+      if opts.stream_mode and opts.stream_mode ~= "off"
+          and client_allows_stream_audio (opts.stream_mode, cid)
+          and not same_sandbox_ids (cid, tid)
+          and client_has_stream_output (tid) then
+        return Perm.R
       end
       return Perm.NONE
     end,
@@ -158,6 +265,14 @@ local function add_common_own_rules (pm, opts)
       local in_info = get_node_info (link.properties["link.input.node"])
       if (out_info and out_info.client_id == client_id)
           or (in_info and in_info.client_id == client_id) then
+        return Perm.RX
+      end
+      if opts.stream_mode and opts.stream_mode ~= "off"
+          and client_allows_stream_audio (opts.stream_mode, client_id)
+          and out_info and out_info.media_class == "Stream/Output/Audio"
+          and not same_sandbox_ids (client_id, out_info.client_id)
+          and in_info
+          and (in_info.media_class == "Audio/Sink" or in_info.media_class == "Audio/Duplex") then
         return Perm.RX
       end
       return Perm.NONE
@@ -180,11 +295,19 @@ local function make_sandbox_pm (opts)
       if owner_id == client_id then
         return own_node_perm
       end
+
+      local mc = node.properties["media.class"]
+      if mc == "Stream/Output/Audio"
+          and opts.stream_mode and opts.stream_mode ~= "off"
+          and client_allows_stream_audio (opts.stream_mode, client_id)
+          and not same_sandbox_ids (client_id, owner_id) then
+        return target_node_perm
+      end
+
       if is_restricted_client_id (owner_id) then
         return Perm.NONE
       end
 
-      local mc = node.properties["media.class"]
       local nname = node.properties["node.name"]
 
       if mc == "Audio/Sink" and opts.allow_sinks then
@@ -246,6 +369,46 @@ local function make_sandbox_pm (opts)
     Interest { type = "port" }
   )
 
+  if opts.stream_mode == "portal" then
+    pm:connect ("client-properties-changed", function (_, c)
+      if c:get_property ("pipewire.access.portal.stream_audio_requested") ~= "true" then
+        return
+      end
+      local cid = c["bound-id"]
+      if not cid or stream_decisions[cid] ~= nil or stream_pending[cid] then
+        return
+      end
+      if not mic_portal then
+        stream_decisions[cid] = false
+        return
+      end
+      stream_pending[cid] = true
+      local app_id, app_name = sutils.client_app_identity (c)
+      local req_id = mic_portal:call ("request-stream-access", app_id, app_name)
+      if not req_id or req_id == 0 then
+        stream_pending[cid] = nil
+        stream_decisions[cid] = false
+        return
+      end
+      pending_reqs[req_id] = function (granted)
+        stream_pending[cid] = nil
+        if not sutils.lookup_client (clients_om, cid) then
+          return
+        end
+        stream_decisions[cid] = granted
+        mic_portal:call ("set-stream-grant", cid, granted)
+        if granted then
+          log:info (c, string.format (
+              "Stream audio capture granted for '%s'", tostring (app_id)))
+          pm:update_permissions ()
+        else
+          log:info (c, string.format (
+              "Stream audio capture denied for '%s'", tostring (app_id)))
+        end
+      end
+    end)
+  end
+
   return pm
 end
 
@@ -303,48 +466,35 @@ if pps_plugin then
 end
 
 local pms = {
-  native_nomic = make_sandbox_pm {
-    allow_link_factory = false,
-    allow_metadata = true,
-    allow_sinks = true,
-    allow_sources = false,
-    expose_ports = false,
-    expose_null_mic = true,
-  },
-  native_mic_portal = make_sandbox_pm {
-    allow_link_factory = false,
-    allow_metadata = true,
-    allow_sinks = true,
-    allow_sources = true,
-    expose_ports = false,
-    expose_null_mic = true,
-  },
-  native_allow = make_sandbox_pm {
-    allow_link_factory = false,
-    allow_metadata = true,
-    allow_sinks = true,
-    allow_sources = true,
-    expose_ports = false,
-    expose_null_mic = false,
-  },
-  jack_nomic = make_sandbox_pm {
-    allow_link_factory = true,
-    allow_metadata = true,
-    allow_sinks = true,
-    allow_sources = false,
-    expose_ports = true,
-    expose_null_mic = true,
-  },
-  jack_allow = make_sandbox_pm {
-    allow_link_factory = true,
-    allow_metadata = true,
-    allow_sinks = true,
-    allow_sources = true,
-    expose_ports = true,
-    expose_null_mic = false,
-  },
   camera_portal = camera_portal_pm,
 }
+local stream_pms = {}
+
+local function pm_key (is_jack, mic_eff, stream_mode)
+  return (is_jack and "jack" or "native") .. ":" .. mic_eff .. ":" .. stream_mode
+end
+
+for _, is_jack in ipairs ({ false, true }) do
+  local mic_list = is_jack and { "off", "allow" } or { "off", "portal", "allow" }
+  for _, mic_eff in ipairs (mic_list) do
+    for _, stream_mode in ipairs ({ "off", "portal", "allow" }) do
+      local key = pm_key (is_jack, mic_eff, stream_mode)
+      local pm = make_sandbox_pm {
+        allow_link_factory = is_jack,
+        allow_metadata = true,
+        allow_sinks = true,
+        allow_sources = (mic_eff ~= "off"),
+        expose_ports = is_jack,
+        expose_null_mic = (mic_eff ~= "allow"),
+        stream_mode = stream_mode,
+      }
+      pms[key] = pm
+      if stream_mode ~= "off" then
+        table.insert (stream_pms, pm)
+      end
+    end
+  end
+end
 
 local function refresh_all_pms ()
   for _, pm in pairs (pms) do
@@ -352,28 +502,43 @@ local function refresh_all_pms ()
   end
 end
 
+local function refresh_stream_pms ()
+  for _, pm in ipairs (stream_pms) do
+    pm:update_permissions ()
+  end
+end
+
 nodes_om:connect ("object-added", function (_, node)
   record_node (node)
+  if node.properties["media.class"] == "Stream/Output/Audio" then
+    refresh_stream_pms ()
+  end
 end)
 nodes_om:connect ("object-removed", function (_, node)
-  local id = node["bound-id"]
-  if id then
-    node_cache[id] = nil
+  local prev = unrecord_node (node)
+  if prev and prev.media_class == "Stream/Output/Audio" then
+    refresh_stream_pms ()
   end
 end)
 clients_om:connect ("object-added", function (_, client)
   local id = client["bound-id"]
-  local prev = id and client_access_cache[id]
+  local prev = id and client_meta_cache[id] and client_meta_cache[id].parsed and client_meta_cache[id].parsed.raw
   record_client (client)
-  if id and client_access_cache[id] ~= prev then
+  local curr = id and client_meta_cache[id] and client_meta_cache[id].parsed and client_meta_cache[id].parsed.raw
+  if id and curr ~= prev then
     refresh_all_pms ()
   end
 end)
 clients_om:connect ("object-removed", function (_, client)
   local id = client["bound-id"]
   if id then
-    client_access_cache[id] = nil
+    client_meta_cache[id] = nil
     client_seen[id] = nil
+    stream_decisions[id] = nil
+    stream_pending[id] = nil
+    if mic_portal then
+      mic_portal:call ("set-stream-grant", id, false)
+    end
   end
 end)
 
@@ -455,41 +620,35 @@ AsyncEventHook {
           end
         end
 
-        local access = sutils.resolve_sandbox_access (client)
-        if not access then
+        local parsed = sutils.parse_sandbox_access (client)
+        if not parsed then
           transition:advance ()
           return
         end
 
         if event:get_data ("effective-access") == nil then
-          event:set_data ("effective-access", access)
+          event:set_data ("effective-access", parsed.raw)
+        end
+
+        if parsed.stream == "allow" and mic_portal and client["bound-id"] then
+          mic_portal:call ("set-stream-grant", client["bound-id"], true)
         end
 
         local is_jack = client:get_property ("client.api") == "jack"
 
-        if access == "restricted-nomic" then
-          event:set_data ("permission-manager", is_jack and pms.jack_nomic or pms.native_nomic)
-          transition:advance ()
-          return
-        elseif access == "restricted" then
-          event:set_data ("permission-manager", is_jack and pms.jack_allow or pms.native_allow)
+        if not is_jack or parsed.mic ~= "portal" then
+          event:set_data ("permission-manager", pms[pm_key (is_jack, parsed.mic, parsed.stream)])
           transition:advance ()
           return
         end
 
-        -- access == "restricted-mic-portal"
-        if not is_jack then
-          event:set_data ("permission-manager", pms.native_mic_portal)
-          transition:advance ()
-          return
-        end
-
-        -- Gate pw-jack clients before completing core sync so jack_get_ports()
-        -- immediately reflects the user's AccessDialog decision.
+        -- Gate pw-jack clients with mic=portal before completing core sync so
+        -- jack_get_ports() immediately reflects the user's AccessDialog decision.
         local key = jack_session_key (client)
         if key and jack_decisions[key] ~= nil then
           local granted = jack_decisions[key]
-          event:set_data ("permission-manager", granted and pms.jack_allow or pms.jack_nomic)
+          local eff = granted and "allow" or "off"
+          event:set_data ("permission-manager", pms[pm_key (true, eff, parsed.stream)])
           transition:advance ()
           return
         end
@@ -498,7 +657,7 @@ AsyncEventHook {
           if key then
             jack_decisions[key] = false
           end
-          event:set_data ("permission-manager", pms.jack_nomic)
+          event:set_data ("permission-manager", pms[pm_key (true, "off", parsed.stream)])
           transition:advance ()
           return
         end
@@ -507,6 +666,7 @@ AsyncEventHook {
           client_id = client["bound-id"],
           event = event,
           transition = transition,
+          stream_mode = parsed.stream,
         }
         if key and jack_pending[key] then
           table.insert (jack_pending[key], wait_entry)
@@ -519,7 +679,7 @@ AsyncEventHook {
           if key then
             jack_decisions[key] = false
           end
-          event:set_data ("permission-manager", pms.jack_nomic)
+          event:set_data ("permission-manager", pms[pm_key (true, "off", parsed.stream)])
           transition:advance ()
           return
         end
@@ -534,10 +694,10 @@ AsyncEventHook {
             jack_pending[key] = nil
             jack_decisions[key] = granted
           end
-          local pm = granted and pms.jack_allow or pms.jack_nomic
+          local eff = granted and "allow" or "off"
           for _, w in ipairs (waiters) do
             if sutils.lookup_client (clients_om, w.client_id) then
-              w.event:set_data ("permission-manager", pm)
+              w.event:set_data ("permission-manager", pms[pm_key (true, eff, w.stream_mode)])
               w.transition:advance ()
             else
               w.transition:return_error ("client disconnected during mic-portal prompt")

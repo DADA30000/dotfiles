@@ -214,6 +214,7 @@ let
       network = "singbox";
       pulse = "sandboxed";
       microphone = "portal";
+      stream_audio = "portal";
       wayland = "sandboxed";
       gpu = true;
       webcam = "portal";
@@ -249,6 +250,7 @@ let
     network = "singbox";
     pulse = "sandboxed";
     microphone = "portal";
+    stream_audio = "portal";
     wayland = "sandboxed";
     gpu = true;
     webcam = "portal";

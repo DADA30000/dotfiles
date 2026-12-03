@@ -1,8 +1,9 @@
--- Enforce microphone & monitor capture policies for sandboxed clients:
--- - Block sink monitor capture on all restricted* clients
+-- Enforce microphone, stream-audio & monitor capture policies for sandboxed clients:
+-- - Allow portal/allow-authorized Stream/Input/Audio -> Stream/Output/Audio links (cross-sandbox)
+-- - Block sink monitor capture (stream.capture.sink / Audio/Sink) on all restricted* clients
 -- - Redirect restricted-nomic capture streams to sandbox-null-mic
--- - Prompt via XDG AccessDialog for restricted-mic-portal capture streams
--- - Reject linking to spoofed targets owned by restricted clients
+-- - Prompt via XDG AccessDialog for restricted-mic-portal microphone streams
+-- - Reject linking to spoofed non-stream or unauthorized restricted targets
 
 local cutils = require ("common-utils")
 local lutils = require ("linking-utils")
@@ -72,17 +73,15 @@ AsyncEventHook {
         end
 
         local clients_om = source:call ("get-object-manager", "client")
-
-        -- Never link any stream to a target node owned by a restricted client.
         local target_node = target:get_associated_proxy ("node")
-        if target_node and sutils.is_restricted_node (clients_om, target_node) then
-          log:warning (si, "Refusing target owned by restricted client")
-          event:set_data ("target", nil)
-          transition:advance ()
-          return
-        end
+        local target_mc = (target_node and target_node.properties["media.class"])
+            or target.properties["media.class"]
 
         if si_props["media.class"] ~= "Stream/Input/Audio" then
+          if target_node and sutils.is_restricted_node (clients_om, target_node) then
+            log:warning (si, "Refusing target owned by restricted client")
+            event:set_data ("target", nil)
+          end
           transition:advance ()
           return
         end
@@ -95,30 +94,115 @@ AsyncEventHook {
         local node = si:get_associated_proxy ("node")
         local client_id = node and node.properties["client.id"]
         local client = sutils.lookup_client (clients_om, client_id)
-        local access = sutils.resolve_sandbox_access (client)
-        if not access then
+        local parsed = sutils.parse_sandbox_access (client)
+
+        if target_mc == "Stream/Output/Audio" then
+          if not parsed then
+            transition:advance ()
+            return
+          end
+
+          local target_owner_id = target_node and target_node.properties["client.id"]
+          local target_owner = sutils.lookup_client (clients_om, target_owner_id)
+          if not target_owner or sutils.same_sandbox (client, target_owner) then
+            redirect_to_null_mic (event, om, si, "Same-sandbox or unknown stream capture denied")
+            transition:advance ()
+            return
+          end
+
+          local cid = client and client["bound-id"]
+          local allowed = parsed.stream == "allow"
+              or (parsed.stream == "portal" and mic_portal and cid
+                  and mic_portal:call ("has-stream-grant", cid) == true)
+          if allowed then
+            log:info (si, "Stream audio capture authorized")
+          else
+            redirect_to_null_mic (event, om, si, "Application stream audio capture denied")
+          end
           transition:advance ()
           return
         end
 
-        -- Block desktop audio monitor capture (stream.capture.sink / Audio/Sink)
-        -- for all restricted* clients regardless of microphone setting.
+        -- Never link non-stream-audio capture to a target node owned by a restricted client.
+        if target_node and sutils.is_restricted_node (clients_om, target_node) then
+          log:warning (si, "Refusing target owned by restricted client")
+          event:set_data ("target", nil)
+          transition:advance ()
+          return
+        end
+
+        if not parsed then
+          transition:advance ()
+          return
+        end
+
+        -- Desktop audio / sink monitor capture (stream.capture.sink / Audio/Sink):
+        -- gated by stream_audio policy (off -> deny, allow -> allow, portal -> stream AccessDialog).
         local is_sink_capture = cutils.parseBool (si_props["stream.capture.sink"])
             or (node and cutils.parseBool (node.properties["stream.capture.sink"]))
-            or target.properties["media.class"] == "Audio/Sink"
+            or target_mc == "Audio/Sink"
         if is_sink_capture then
-          redirect_to_null_mic (event, om, si, "Monitor capture denied for sandboxed client")
+          if parsed.stream == "off" then
+            redirect_to_null_mic (event, om, si, "Monitor capture denied (stream_audio=off)")
+            transition:advance ()
+            return
+          end
+          if parsed.stream == "allow" then
+            log:info (si, "Monitor capture authorized (stream_audio=allow)")
+            transition:advance ()
+            return
+          end
+
+          local cid = client and client["bound-id"]
+          if mic_portal and cid and mic_portal:call ("has-stream-grant", cid) == true then
+            log:info (si, "Monitor capture authorized (cached stream grant)")
+            transition:advance ()
+            return
+          end
+
+          local stream_id = si.id
+          if decisions[stream_id] == false then
+            redirect_to_null_mic (event, om, si, "Monitor capture denied (cached)")
+            transition:advance ()
+            return
+          end
+
+          local function finish_stream (granted)
+            decisions[stream_id] = granted
+            if mic_portal and cid and granted then
+              mic_portal:call ("set-stream-grant", cid, true)
+            end
+            if not granted then
+              redirect_to_null_mic (event, om, si, "Monitor capture denied")
+            else
+              log:info (si, "Monitor capture access granted")
+            end
+            transition:advance ()
+          end
+
+          if not mic_portal then
+            finish_stream (false)
+            return
+          end
+
+          local app_id, app_name = sutils.client_app_identity (client)
+          local req_id = mic_portal:call ("request-stream-access", app_id, app_name)
+          if not req_id or req_id == 0 then
+            finish_stream (false)
+            return
+          end
+
+          pending[req_id] = finish_stream
+          return
+        end
+
+        if parsed.mic == "off" then
+          redirect_to_null_mic (event, om, si, "Microphone disabled (nomic)")
           transition:advance ()
           return
         end
 
-        if access == "restricted-nomic" then
-          redirect_to_null_mic (event, om, si, "Microphone disabled (restricted-nomic)")
-          transition:advance ()
-          return
-        end
-
-        if access ~= "restricted-mic-portal" then
+        if parsed.mic ~= "portal" then
           transition:advance ()
           return
         end

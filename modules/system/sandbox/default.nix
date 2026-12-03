@@ -62,21 +62,30 @@ let
     '';
   };
 
+  restrictedAccessNames = lib.concatMap (
+    micSuffix:
+    map (streamSuffix: "restricted${micSuffix}${streamSuffix}") [
+      ""
+      "-stream-portal"
+      "-stream"
+    ]
+  ) [
+    ""
+    "-nomic"
+    "-mic-portal"
+  ];
+
   pipewireRestrictedSocketConfig = {
     "module.protocol-native.args".sockets = [
       { name = "pipewire-0"; }
       { name = "pipewire-0-manager"; }
-      { name = "pipewire-0-restricted"; }
-      { name = "pipewire-0-restricted-nomic"; }
-      { name = "pipewire-0-restricted-mic-portal"; }
-    ];
+    ]
+    ++ map (a: { name = "pipewire-0-${a}"; }) restrictedAccessNames;
     "module.access.args"."access.socket" = {
       "pipewire-0" = "unrestricted";
       "pipewire-0-manager" = "manager";
-      "pipewire-0-restricted" = "restricted";
-      "pipewire-0-restricted-nomic" = "restricted-nomic";
-      "pipewire-0-restricted-mic-portal" = "restricted-mic-portal";
-    };
+    }
+    // lib.listToAttrs (map (a: lib.nameValuePair "pipewire-0-${a}" a) restrictedAccessNames);
     "context.objects" = [
       {
         factory = "adapter";
@@ -98,26 +107,17 @@ let
   pipewirePulseRestrictedSocketConfig = {
     "pulse.properties"."server.address" = [
       "unix:native"
-      {
-        address = "unix:restricted";
-        "client.access" = "restricted";
-      }
-      {
-        address = "unix:restricted-nomic";
-        "client.access" = "restricted-nomic";
-      }
-      {
-        address = "unix:restricted-mic-portal";
-        "client.access" = "restricted-mic-portal";
-      }
-    ];
+    ]
+    ++ map (a: {
+      address = "unix:${a}";
+      "client.access" = a;
+    }) restrictedAccessNames;
     "pulse.rules" = [
       {
-        matches = [
-          { "pipewire.client.access" = "restricted"; }
-          { "pipewire.client.access" = "restricted-mic-portal"; }
-          { "pipewire.client.access" = "flatpak"; }
-        ];
+        matches =
+          map (a: { "pipewire.client.access" = a; }) (
+            lib.remove "restricted-nomic" restrictedAccessNames ++ [ "flatpak" ]
+          );
         actions.quirks = [
           "block-source-volume"
           "block-sink-volume"
@@ -200,6 +200,7 @@ in
             ../../../stuff/patches/pipewire-pulse-protect-props.patch
             ../../../stuff/patches/pipewire-access-manager-and-client-access.patch
             ../../../stuff/patches/pipewire-sandbox-sync-and-portal-gate.patch
+            ../../../stuff/patches/pipewire-sandbox-identity-and-stream-audio.patch
           ];
         });
         wireplumber = {
@@ -227,14 +228,35 @@ in
       };
     };
 
+    systemd.user.sockets.sb-sandbox-id = {
+      description = "sb-run Sandbox Identity Lookup Socket";
+      wantedBy = [ "sockets.target" ];
+      before = [
+        "pipewire.service"
+        "pipewire-pulse.service"
+      ];
+      socketConfig = {
+        ListenStream = "%t/sb-sandbox-id.sock";
+        SocketMode = "0600";
+        Service = "sb-flatpak-portal.service";
+      };
+    };
+
     systemd.user.services.sb-flatpak-portal = {
       description = "sb-run Flatpak Portal Relay";
       partOf = [ "graphical-session.target" ];
-      requires = [ "dbus.service" ];
-      after = [ "dbus.service" ];
+      requires = [
+        "dbus.service"
+        "sb-sandbox-id.socket"
+      ];
+      after = [
+        "dbus.service"
+        "sb-sandbox-id.socket"
+      ];
       serviceConfig = {
         Type = "dbus";
         BusName = "org.freedesktop.portal.Flatpak";
+        Sockets = [ "sb-sandbox-id.socket" ];
         ExecStart = "${sb-flatpak-portal-pkg}/libexec/sb-flatpak-portal";
         Restart = "on-failure";
         RestartSec = "1s";

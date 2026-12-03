@@ -432,6 +432,15 @@ let
           default = "off";
           description = "Microphone capture policy for sandboxed PulseAudio/PipeWire.";
         };
+        stream_audio = lib.mkOption {
+          type = lib.types.enum [
+            "off"
+            "portal"
+            "allow"
+          ];
+          default = "off";
+          description = "Application stream audio capture policy for sandboxed PulseAudio/PipeWire.";
+        };
         webcam = lib.mkOption {
           type = lib.types.enum [
             "off"

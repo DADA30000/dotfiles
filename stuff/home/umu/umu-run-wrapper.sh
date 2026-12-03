@@ -35,6 +35,7 @@ if [[ "${1:-}" == *.desktop && -f "$1" ]]; then
   export UMU_PULSE_MODE="$(get_dprop 'X-UMU-Pulse')"
   export UMU_PIPEWIRE_MODE="$(get_dprop 'X-UMU-Pipewire')"
   export UMU_MICROPHONE="$(get_dprop 'X-UMU-Microphone')"
+  export UMU_STREAM_AUDIO="$(get_dprop 'X-UMU-Stream-Audio')"
   export UMU_SB_GPU="$(get_dprop 'X-UMU-GPU')"
   export UMU_WEBCAM="$(get_dprop 'X-UMU-Webcam')"
   export UMU_DBUS_MODE="$(get_dprop 'X-UMU-DBus')"
@@ -409,6 +410,7 @@ EXTRA_SB_ARGS=()
 [[ -n "${UMU_PULSE_MODE:-}" ]] && EXTRA_SB_ARGS+=(--pulse "$UMU_PULSE_MODE")
 [[ -n "${UMU_PIPEWIRE_MODE:-}" ]] && EXTRA_SB_ARGS+=(--pipewire "$UMU_PIPEWIRE_MODE")
 [[ -n "${UMU_MICROPHONE:-}" ]] && EXTRA_SB_ARGS+=(--microphone "$UMU_MICROPHONE")
+[[ -n "${UMU_STREAM_AUDIO:-}" ]] && EXTRA_SB_ARGS+=(--stream-audio "$UMU_STREAM_AUDIO")
 if [[ "${UMU_SB_GPU:-1}" == "0" ]]; then
   EXTRA_SB_ARGS+=(--no-gpu)
 else

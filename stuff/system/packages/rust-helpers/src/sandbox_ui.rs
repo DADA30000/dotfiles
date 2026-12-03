@@ -32,6 +32,10 @@ struct SbSeccompSection {
     deny: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
+fn default_off() -> String {
+    "off".into()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct SbConfigFile {
     network: String,
@@ -40,6 +44,8 @@ struct SbConfigFile {
     pulse: String,
     pipewire: String,
     microphone: String,
+    #[serde(default = "default_off")]
+    stream_audio: String,
     webcam: Value,
     shm: String,
     tmp: String,
@@ -72,6 +78,7 @@ pub struct SbRunConfig {
     pub pulse: String,
     pub pipewire: String,
     pub microphone: String,
+    pub stream_audio: String,
     pub webcam: String,
     pub dbus: String,
     pub shm: String,
@@ -239,6 +246,7 @@ impl SbRunConfig {
             pulse: parsed.pulse,
             pipewire: parsed.pipewire,
             microphone: parsed.microphone,
+            stream_audio: parsed.stream_audio,
             webcam: match parsed.webcam {
                 Value::String(s) => s,
                 Value::Number(n) => n.to_string(),
@@ -360,6 +368,7 @@ pub struct SandboxFormData {
     pub pulse: String,
     pub pipewire: String,
     pub microphone: String,
+    pub stream_audio: String,
     pub webcam: String,
     pub dbus: String,
     pub dbus_args: String,
@@ -390,6 +399,7 @@ impl SandboxFormData {
             pulse: decl.pulse.clone(),
             pipewire: decl.pipewire.clone(),
             microphone: decl.microphone.clone(),
+            stream_audio: decl.stream_audio.clone(),
             webcam: decl.webcam.clone(),
             dbus: decl.dbus.clone(),
             dbus_args: String::new(),
@@ -1537,6 +1547,7 @@ pub struct SandboxOptionsWidget {
     pub combo_pulse: gtk4::ComboBoxText,
     pub combo_pipewire: gtk4::ComboBoxText,
     pub combo_microphone: gtk4::ComboBoxText,
+    pub combo_stream_audio: gtk4::ComboBoxText,
     pub toggle_gpu: gtk4::CheckButton,
     pub toggle_gamepad: gtk4::CheckButton,
     pub combo_webcam_mode: gtk4::ComboBoxText,
@@ -1643,6 +1654,7 @@ struct SubsysGridWidgets {
     combo_pulse: gtk4::ComboBoxText,
     combo_pipewire: gtk4::ComboBoxText,
     combo_microphone: gtk4::ComboBoxText,
+    combo_stream_audio: gtk4::ComboBoxText,
     toggle_gpu: gtk4::CheckButton,
     toggle_gamepad: gtk4::CheckButton,
     combo_webcam_mode: gtk4::ComboBoxText,
@@ -1724,37 +1736,17 @@ fn attach_display_and_audio_combos(
     (cmb_wl, cmb_x11, cmb_pw, cmb_pulse, row)
 }
 
-fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridWidgets {
-    let grid = gtk4::Grid::new();
-    grid.set_column_spacing(12);
-    grid.set_row_spacing(8);
-
-    let combo_wayland = attach_display_and_audio_combos(&grid, mode, init);
-    let mut row = combo_wayland.4;
-
-    let (mic_box, cmb_mic) = create_labelled_combo(
-        "Микрофон:",
-        &[
-            ("off", "Отключен"),
-            ("portal", "Портал (AccessDialog)"),
-            ("allow", "Разрешен"),
-        ],
-        &init.microphone,
-    );
-    grid.attach(&mic_box, 0, row, 2, 1);
-    row += 1;
-
-    let chk_gpu = gtk4::CheckButton::with_label("GPU / 3D Ускорение");
-    chk_gpu.set_active(init.hw.gpu);
-    let chk_gamepad = gtk4::CheckButton::with_label("Геймпад (/dev/input)");
-    chk_gamepad.set_active(init.hw.gamepad);
-    grid.attach(&chk_gpu, 0, row, 1, 1);
-    grid.attach(&chk_gamepad, 1, row, 1, 1);
-    row += 1;
-
-    let init_webcam_mode = if init.webcam == "portal" {
+fn build_webcam_widgets(
+    webcam: &str,
+) -> (
+    gtk4::Box,
+    gtk4::ComboBoxText,
+    gtk4::Box,
+    Vec<(u32, gtk4::CheckButton)>,
+) {
+    let init_webcam_mode = if webcam == "portal" {
         "portal"
-    } else if init.webcam == "off" || init.webcam.is_empty() {
+    } else if webcam == "off" || webcam.is_empty() {
         "off"
     } else {
         "nodes"
@@ -1769,8 +1761,6 @@ fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridW
         ],
         init_webcam_mode,
     );
-    grid.attach(&cam_box, 0, row, 2, 1);
-    row += 1;
 
     let detected_nodes = detect_video_nodes();
     let nodes_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -1786,15 +1776,15 @@ fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridW
             .build();
         nodes_box.append(&lbl);
     } else {
-        let active_set: HashSet<u32> =
-            if init.webcam == "portal" || init.webcam == "off" || init.webcam.is_empty() {
-                HashSet::new()
-            } else {
-                init.webcam
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<u32>().ok())
-                    .collect()
-            };
+        let active_set: HashSet<u32> = if webcam == "portal" || webcam == "off" || webcam.is_empty()
+        {
+            HashSet::new()
+        } else {
+            webcam
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect()
+        };
 
         for (idx, desc) in detected_nodes {
             let chk = gtk4::CheckButton::builder()
@@ -1815,6 +1805,52 @@ fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridW
         nodes_box_clone.set_visible(is_nodes_selected);
     });
 
+    (cam_box, cmb_cam, nodes_box, node_toggles)
+}
+
+fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridWidgets {
+    let grid = gtk4::Grid::new();
+    grid.set_column_spacing(12);
+    grid.set_row_spacing(8);
+
+    let combo_wayland = attach_display_and_audio_combos(&grid, mode, init);
+    let mut row = combo_wayland.4;
+
+    let (mic_box, cmb_mic) = create_labelled_combo(
+        "Микрофон:",
+        &[
+            ("off", "Отключен"),
+            ("portal", "Портал (AccessDialog)"),
+            ("allow", "Разрешен"),
+        ],
+        &init.microphone,
+    );
+    grid.attach(&mic_box, 0, row, 2, 1);
+    row += 1;
+
+    let (stream_box, cmb_stream) = create_labelled_combo(
+        "Потоковое аудио:",
+        &[
+            ("off", "Отключено"),
+            ("portal", "Портал (AccessDialog)"),
+            ("allow", "Разрешено"),
+        ],
+        &init.stream_audio,
+    );
+    grid.attach(&stream_box, 0, row, 2, 1);
+    row += 1;
+
+    let chk_gpu = gtk4::CheckButton::with_label("GPU / 3D Ускорение");
+    chk_gpu.set_active(init.hw.gpu);
+    let chk_gamepad = gtk4::CheckButton::with_label("Геймпад (/dev/input)");
+    chk_gamepad.set_active(init.hw.gamepad);
+    grid.attach(&chk_gpu, 0, row, 1, 1);
+    grid.attach(&chk_gamepad, 1, row, 1, 1);
+    row += 1;
+
+    let (cam_box, cmb_cam, nodes_box, node_toggles) = build_webcam_widgets(&init.webcam);
+    grid.attach(&cam_box, 0, row, 2, 1);
+    row += 1;
     grid.attach(&nodes_box, 0, row, 2, 1);
 
     SubsysGridWidgets {
@@ -1824,6 +1860,7 @@ fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridW
         combo_pipewire: combo_wayland.2,
         combo_pulse: combo_wayland.3,
         combo_microphone: cmb_mic,
+        combo_stream_audio: cmb_stream,
         toggle_gpu: chk_gpu,
         toggle_gamepad: chk_gamepad,
         combo_webcam_mode: cmb_cam,
@@ -2206,6 +2243,7 @@ impl SandboxOptionsWidget {
             combo_pulse: sub.combo_pulse,
             combo_pipewire: sub.combo_pipewire,
             combo_microphone: sub.combo_microphone,
+            combo_stream_audio: sub.combo_stream_audio,
             toggle_gpu: sub.toggle_gpu,
             toggle_gamepad: sub.toggle_gamepad,
             combo_webcam_mode: sub.combo_webcam_mode,
@@ -2261,6 +2299,7 @@ impl SandboxOptionsWidget {
             pulse: combo_val(&self.combo_pulse, &self.decl.pulse),
             pipewire: combo_val(&self.combo_pipewire, &self.decl.pipewire),
             microphone: combo_val(&self.combo_microphone, &self.decl.microphone),
+            stream_audio: combo_val(&self.combo_stream_audio, &self.decl.stream_audio),
             webcam: match self.combo_webcam_mode.active_id().as_deref() {
                 Some("portal") => "portal".to_string(),
                 Some("nodes") => {
@@ -2318,6 +2357,8 @@ impl SandboxOptionsWidget {
         self.combo_pulse.set_active_id(Some(&data.pulse));
         self.combo_pipewire.set_active_id(Some(&data.pipewire));
         self.combo_microphone.set_active_id(Some(&data.microphone));
+        self.combo_stream_audio
+            .set_active_id(Some(&data.stream_audio));
         self.toggle_gpu.set_active(data.hw.gpu);
         self.toggle_gamepad.set_active(data.hw.gamepad);
         if data.webcam == "portal" {
@@ -2384,6 +2425,8 @@ impl SandboxOptionsWidget {
             d.pipewire.clone(),
             "--microphone".into(),
             d.microphone.clone(),
+            "--stream-audio".into(),
+            d.stream_audio.clone(),
             "--x11".into(),
             d.x11.clone(),
             "--dbus".into(),

@@ -4,6 +4,7 @@
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
 #include <gio/gunixfdmessage.h>
+#include <gio/gunixsocketaddress.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,9 @@ static GDBusNodeInfo *introspection_data = NULL;
 static GMainLoop *main_loop = NULL;
 static GHashTable *children_by_pid = NULL;
 static GHashTable *sender_cache = NULL;
+static GSocket *id_listen_sock = NULL;
+static GSource *id_listen_source = NULL;
+static gchar *id_sock_path = NULL;
 
 typedef struct
 {
@@ -184,6 +188,276 @@ read_sandbox_app_id (guint32 pid)
   if (!valid_app_id (content))
     return NULL;
   return g_steal_pointer (&content);
+}
+
+static void
+sanitize_field (gchar *s)
+{
+  if (!s)
+    return;
+  for (gchar *p = s; *p; p++)
+    {
+      if (*p == '\t' || *p == '\n' || *p == '\r')
+        *p = ' ';
+    }
+}
+
+static gchar *
+read_sandbox_instance_id (guint32 pid)
+{
+  g_autofree gchar *cg_path = g_strdup_printf ("/proc/%u/cgroup", pid);
+  g_autofree gchar *cg = NULL;
+  if (g_file_get_contents (cg_path, &cg, NULL, NULL))
+    {
+      g_auto (GStrv) lines = g_strsplit (cg, "\n", -1);
+      for (gchar **it = lines; it && *it; it++)
+        {
+          gchar *inside = g_strrstr (*it, "/inside");
+          if (inside && inside[7] == '\0')
+            {
+              *inside = '\0';
+              const gchar *slash = strrchr (*it, '/');
+              const gchar *scope = slash ? (slash + 1) : *it;
+              if (g_str_has_suffix (scope, ".scope") && *scope != '\0')
+                {
+                  gchar *res = g_strdup (scope);
+                  sanitize_field (res);
+                  return res;
+                }
+            }
+        }
+    }
+
+  g_autofree gchar *ns_path = g_strdup_printf ("/proc/%u/ns/mnt", pid);
+  gchar buf[128];
+  ssize_t n = readlink (ns_path, buf, sizeof (buf) - 1);
+  if (n > 0)
+    {
+      buf[n] = '\0';
+      sanitize_field (buf);
+      return g_strdup (buf);
+    }
+  return g_strdup ("");
+}
+
+static gchar *
+build_sandbox_id_response (guint32 pid)
+{
+  if (pid == 0)
+    return g_strdup ("\n");
+
+  g_autofree gchar *app_id = read_sandbox_app_id (pid);
+  if (app_id)
+    {
+      g_autofree gchar *inst = read_sandbox_instance_id (pid);
+      sanitize_field (app_id);
+      return g_strdup_printf ("sb\t%s\t%s\t\n", app_id, inst ? inst : "");
+    }
+
+  g_autofree gchar *fp_path = g_strdup_printf ("/proc/%u/root/.flatpak-info", pid);
+  g_autoptr (GKeyFile) kf = g_key_file_new ();
+  if (g_key_file_load_from_file (kf, fp_path, G_KEY_FILE_NONE, NULL))
+    {
+      g_autofree gchar *fp_app = g_key_file_get_value (kf, "Application", "name", NULL);
+      if (fp_app && valid_app_id (fp_app))
+        {
+          g_autofree gchar *fp_inst = g_key_file_get_value (kf, "Instance", "instance-id", NULL);
+          g_autofree gchar *fp_devs = g_key_file_get_value (kf, "Context", "devices", NULL);
+          sanitize_field (fp_app);
+          sanitize_field (fp_inst);
+          sanitize_field (fp_devs);
+          return g_strdup_printf ("flatpak\t%s\t%s\t%s\n", fp_app,
+                                  fp_inst ? fp_inst : "", fp_devs ? fp_devs : "");
+        }
+    }
+
+  return g_strdup ("\n");
+}
+
+typedef struct
+{
+  GSocket *sock;
+  GSource *source;
+  guint8 req[4];
+  gsize req_len;
+  gchar *resp;
+  gsize resp_len;
+  gsize resp_off;
+} IdClient;
+
+static void
+id_client_free (IdClient *ic)
+{
+  if (!ic)
+    return;
+  if (ic->source)
+    {
+      g_source_destroy (ic->source);
+      g_source_unref (ic->source);
+    }
+  if (ic->sock)
+    g_object_unref (ic->sock);
+  g_free (ic->resp);
+  g_free (ic);
+}
+
+static gboolean
+on_id_client_io (GSocket *sock, GIOCondition cond, gpointer user_data)
+{
+  IdClient *ic = user_data;
+
+  if ((cond & G_IO_ERR) || ((cond & G_IO_HUP) && !(cond & G_IO_IN)))
+    {
+      id_client_free (ic);
+      return G_SOURCE_REMOVE;
+    }
+
+  if (!ic->resp && (cond & G_IO_IN))
+    {
+      while (ic->req_len < sizeof (ic->req))
+        {
+          g_autoptr (GError) err = NULL;
+          gssize r = g_socket_receive (sock, (gchar *) ic->req + ic->req_len,
+                                       sizeof (ic->req) - ic->req_len, NULL, &err);
+          if (r > 0)
+            {
+              ic->req_len += (gsize) r;
+              continue;
+            }
+          if (r < 0 && g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+            return G_SOURCE_CONTINUE;
+          id_client_free (ic);
+          return G_SOURCE_REMOVE;
+        }
+
+      guint32 pid = 0;
+      memcpy (&pid, ic->req, sizeof (pid));
+      ic->resp = build_sandbox_id_response (pid);
+      ic->resp_len = strlen (ic->resp);
+      ic->resp_off = 0;
+    }
+
+  if (ic->resp)
+    {
+      while (ic->resp_off < ic->resp_len)
+        {
+          g_autoptr (GError) err = NULL;
+          gssize w = g_socket_send (sock, ic->resp + ic->resp_off,
+                                    ic->resp_len - ic->resp_off, NULL, &err);
+          if (w > 0)
+            {
+              ic->resp_off += (gsize) w;
+              continue;
+            }
+          if (w < 0 && g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+            {
+              if (cond & G_IO_IN)
+                {
+                  g_source_destroy (ic->source);
+                  g_source_unref (ic->source);
+                  ic->source = g_socket_create_source (sock, G_IO_OUT | G_IO_HUP | G_IO_ERR, NULL);
+                  g_source_set_callback (ic->source, G_SOURCE_FUNC (on_id_client_io), ic, NULL);
+                  g_source_attach (ic->source, NULL);
+                  return G_SOURCE_REMOVE;
+                }
+              return G_SOURCE_CONTINUE;
+            }
+          id_client_free (ic);
+          return G_SOURCE_REMOVE;
+        }
+
+      id_client_free (ic);
+      return G_SOURCE_REMOVE;
+    }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+on_id_listen_accept (GSocket *listener, GIOCondition cond G_GNUC_UNUSED,
+                     gpointer user_data G_GNUC_UNUSED)
+{
+  for (;;)
+    {
+      g_autoptr (GError) err = NULL;
+      GSocket *conn = g_socket_accept (listener, NULL, &err);
+      if (!conn)
+        {
+          if (err && g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+            break;
+          break;
+        }
+
+      struct ucred cred;
+      socklen_t clen = sizeof (cred);
+      if (getsockopt (g_socket_get_fd (conn), SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+          cred.uid != getuid ())
+        {
+          g_object_unref (conn);
+          continue;
+        }
+
+      g_socket_set_blocking (conn, FALSE);
+      IdClient *ic = g_new0 (IdClient, 1);
+      ic->sock = conn;
+      ic->source = g_socket_create_source (conn, G_IO_IN | G_IO_HUP | G_IO_ERR, NULL);
+      g_source_set_callback (ic->source, G_SOURCE_FUNC (on_id_client_io), ic, NULL);
+      g_source_attach (ic->source, NULL);
+    }
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+setup_sandbox_id_socket (void)
+{
+  g_autoptr (GError) err = NULL;
+  const gchar *lpid = g_getenv ("LISTEN_PID");
+  const gchar *lfds = g_getenv ("LISTEN_FDS");
+  if (lpid && lfds && g_ascii_strtoull (lpid, NULL, 10) == (guint64) getpid () &&
+      g_ascii_strtoull (lfds, NULL, 10) >= 1)
+    {
+      (void) fcntl (3, F_SETFD, FD_CLOEXEC);
+      id_listen_sock = g_socket_new_from_fd (3, &err);
+      g_unsetenv ("LISTEN_PID");
+      g_unsetenv ("LISTEN_FDS");
+      g_unsetenv ("LISTEN_FDNAMES");
+      if (!id_listen_sock)
+        {
+          g_printerr ("[sb-flatpak-portal] Failed to adopt LISTEN_FDS socket: %s\n",
+                      err ? err->message : "unknown");
+          return;
+        }
+    }
+  else
+    {
+      id_sock_path = g_build_filename (g_get_user_runtime_dir (), "sb-sandbox-id.sock", NULL);
+      (void) unlink (id_sock_path);
+      id_listen_sock = g_socket_new (G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM, 0, &err);
+      if (!id_listen_sock)
+        {
+          g_printerr ("[sb-flatpak-portal] Failed to create ID socket: %s\n",
+                      err ? err->message : "unknown");
+          g_clear_pointer (&id_sock_path, g_free);
+          return;
+        }
+      g_autoptr (GSocketAddress) addr = g_unix_socket_address_new (id_sock_path);
+      if (!g_socket_bind (id_listen_sock, addr, TRUE, &err) ||
+          chmod (id_sock_path, 0600) != 0 ||
+          !g_socket_listen (id_listen_sock, &err))
+        {
+          g_printerr ("[sb-flatpak-portal] Failed to bind/listen ID socket: %s\n",
+                      err ? err->message : "unknown");
+          g_clear_object (&id_listen_sock);
+          (void) unlink (id_sock_path);
+          g_clear_pointer (&id_sock_path, g_free);
+          return;
+        }
+    }
+
+  g_socket_set_blocking (id_listen_sock, FALSE);
+  id_listen_source = g_socket_create_source (id_listen_sock, G_IO_IN, NULL);
+  g_source_set_callback (id_listen_source, G_SOURCE_FUNC (on_id_listen_accept), NULL, NULL);
+  g_source_attach (id_listen_source, NULL);
 }
 
 static const SenderInfo *
@@ -803,6 +1077,7 @@ main (void)
   children_by_pid = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, child_watch_free);
   sender_cache = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, sender_info_free);
   main_loop = g_main_loop_new (NULL, FALSE);
+  setup_sandbox_id_socket ();
 
   guint owner_id = g_bus_own_name (G_BUS_TYPE_SESSION, PORTAL_BUS_NAME,
                                    G_BUS_NAME_OWNER_FLAGS_NONE, on_bus_acquired, NULL,
@@ -811,6 +1086,17 @@ main (void)
   g_main_loop_run (main_loop);
 
   g_bus_unown_name (owner_id);
+  if (id_listen_source)
+    {
+      g_source_destroy (id_listen_source);
+      g_source_unref (id_listen_source);
+    }
+  g_clear_object (&id_listen_sock);
+  if (id_sock_path)
+    {
+      (void) unlink (id_sock_path);
+      g_clear_pointer (&id_sock_path, g_free);
+    }
   g_hash_table_destroy (children_by_pid);
   g_hash_table_destroy (sender_cache);
   g_main_loop_unref (main_loop);

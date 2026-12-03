@@ -137,6 +137,7 @@ fn load_sandbox_from_desktop(
         ("X-UMU-Pulse", &mut sb.pulse),
         ("X-UMU-Pipewire", &mut sb.pipewire),
         ("X-UMU-Microphone", &mut sb.microphone),
+        ("X-UMU-Stream-Audio", &mut sb.stream_audio),
         ("X-UMU-Webcam", &mut sb.webcam),
         ("X-UMU-DBus", &mut sb.dbus),
         ("X-UMU-SHM", &mut sb.shm),
@@ -449,6 +450,7 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ("X-UMU-Pulse", sb.pulse.as_str()),
         ("X-UMU-Pipewire", sb.pipewire.as_str()),
         ("X-UMU-Microphone", sb.microphone.as_str()),
+        ("X-UMU-Stream-Audio", sb.stream_audio.as_str()),
         ("X-UMU-GPU", bool_str(sb.hw.gpu)),
         ("X-UMU-Webcam", sb.webcam.as_str()),
         ("X-UMU-DBus", sb.dbus.as_str()),
@@ -1172,6 +1174,7 @@ impl UmuOptionsWidget {
         envs.insert("UMU_PULSE_MODE".into(), sb.pulse);
         envs.insert("UMU_PIPEWIRE_MODE".into(), sb.pipewire);
         envs.insert("UMU_MICROPHONE".into(), sb.microphone);
+        envs.insert("UMU_STREAM_AUDIO".into(), sb.stream_audio);
         envs.insert("UMU_SB_GPU".into(), bool_str(sb.hw.gpu).into());
         envs.insert("UMU_WEBCAM".into(), sb.webcam);
         envs.insert("UMU_DBUS_MODE".into(), sb.dbus);

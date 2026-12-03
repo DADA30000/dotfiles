@@ -396,20 +396,20 @@ impl WebcamMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MicMode {
+enum AudioGateMode {
     Off,
     Portal,
     Allow,
 }
 
-impl MicMode {
-    fn parse(s: &str) -> Self {
+impl AudioGateMode {
+    fn parse(field: &str, s: &str) -> Self {
         match s {
             "off" => Self::Off,
             "portal" => Self::Portal,
             "allow" => Self::Allow,
             other => fail_exit(&format!(
-                "invalid microphone mode '{other}' (expected: off, portal, allow)"
+                "invalid {field} mode '{other}' (expected: off, portal, allow)"
             )),
         }
     }
@@ -1074,7 +1074,8 @@ struct SandboxConfig {
     x11_mode: String,
     pulse_mode: String,
     pipewire_mode: String,
-    microphone: MicMode,
+    microphone: AudioGateMode,
+    stream_audio: AudioGateMode,
     dbus_mode: String,
     shm_mode: String,
     tmp_mode: String,
@@ -1158,7 +1159,8 @@ impl SandboxConfig {
             x11_mode: "off".into(),
             pulse_mode: "sandboxed".into(),
             pipewire_mode: "sandboxed".into(),
-            microphone: MicMode::Off,
+            microphone: AudioGateMode::Off,
+            stream_audio: AudioGateMode::Off,
             dbus_mode: "sandboxed".into(),
             shm_mode: "sandboxed".into(),
             tmp_mode: "sandboxed".into(),
@@ -1458,7 +1460,10 @@ impl SandboxConfig {
             cfg.pipewire_mode = v;
         }
         if let Some(v) = root.opt_str("microphone", "config") {
-            cfg.microphone = MicMode::parse(&v);
+            cfg.microphone = AudioGateMode::parse("microphone", &v);
+        }
+        if let Some(v) = root.opt_str("stream_audio", "config") {
+            cfg.stream_audio = AudioGateMode::parse("stream_audio", &v);
         }
         if let Some(v) = root.opt_str("webcam", "config") {
             cfg.webcam = WebcamMode::parse(&v);
@@ -1695,7 +1700,11 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
             *i += 2;
         }
         "--microphone" if has_next => {
-            cfg.microphone = MicMode::parse(&args[*i + 1]);
+            cfg.microphone = AudioGateMode::parse("microphone", &args[*i + 1]);
+            *i += 2;
+        }
+        "--stream-audio" if has_next => {
+            cfg.stream_audio = AudioGateMode::parse("stream_audio", &args[*i + 1]);
             *i += 2;
         }
         "--audio" => {
@@ -3977,6 +3986,7 @@ fn print_help_and_exit() -> ! {
         "  --pulse <MODE> / --no-pulse       PulseAudio: sandboxed | passthrough | off\n",
         "  --pipewire <M> / --no-pipewire    PipeWire: sandboxed | passthrough | off\n",
         "  --microphone <MODE>               Microphone: off | portal | allow\n",
+        "  --stream-audio <MODE>             Stream audio capture: off | portal | allow\n",
         "  --wayland <M> / --no-wayland      Wayland: sandboxed | passthrough | off\n",
         "  --x11 <MODE> / --no-x11           X11: sandboxed | passthrough | off\n",
         "  --webcam <MODE>                   Webcam: auto | portal | off | <nodes>\n",
@@ -4253,20 +4263,30 @@ fn add_gpu_binds(cmd: &mut Command, cfg: &SandboxConfig) {
     }
 }
 
+fn restricted_audio_socket_name(mic: AudioGateMode, stream: AudioGateMode) -> String {
+    let mic_suffix = match mic {
+        AudioGateMode::Off => "-nomic",
+        AudioGateMode::Portal => "-mic-portal",
+        AudioGateMode::Allow => "",
+    };
+    let stream_suffix = match stream {
+        AudioGateMode::Off => "",
+        AudioGateMode::Portal => "-stream-portal",
+        AudioGateMode::Allow => "-stream",
+    };
+    format!("restricted{mic_suffix}{stream_suffix}")
+}
+
 fn add_audio_display_binds(
     cmd: &mut Command,
     cfg: &SandboxConfig,
     runtime_dir: &str,
     sandbox_runtime: &Path,
 ) {
+    let restricted_sock = restricted_audio_socket_name(cfg.microphone, cfg.stream_audio);
     match cfg.pulse_mode.as_str() {
         "sandboxed" => {
-            let sock_name = match cfg.microphone {
-                MicMode::Off => "restricted-nomic",
-                MicMode::Portal => "restricted-mic-portal",
-                MicMode::Allow => "restricted",
-            };
-            let src = format!("{runtime_dir}/pulse/{sock_name}");
+            let src = format!("{runtime_dir}/pulse/{restricted_sock}");
             let dst = format!("{runtime_dir}/pulse/native");
             if Path::new(&src).exists() {
                 cmd.arg("--ro-bind-try").arg(&src).arg(&dst);
@@ -4283,12 +4303,7 @@ fn add_audio_display_binds(
 
     match cfg.pipewire_mode.as_str() {
         "sandboxed" => {
-            let sock_name = match cfg.microphone {
-                MicMode::Off => "pipewire-0-restricted-nomic",
-                MicMode::Portal => "pipewire-0-restricted-mic-portal",
-                MicMode::Allow => "pipewire-0-restricted",
-            };
-            let src = format!("{runtime_dir}/{sock_name}");
+            let src = format!("{runtime_dir}/pipewire-0-{restricted_sock}");
             let dst = format!("{runtime_dir}/pipewire-0");
             if Path::new(&src).exists() {
                 cmd.arg("--ro-bind-try").arg(&src).arg(&dst);
@@ -5038,6 +5053,7 @@ impl SandboxConfig {
             pulse_mode: parent.pulse_mode.clone(),
             pipewire_mode: parent.pipewire_mode.clone(),
             microphone: parent.microphone,
+            stream_audio: parent.stream_audio,
             dbus_mode: parent.dbus_mode.clone(),
             shm_mode: parent.shm_mode.clone(),
             tmp_mode: parent.tmp_mode.clone(),

@@ -1,0 +1,555 @@
+diff -ruN a/src/modules/flatpak-utils.h b/src/modules/flatpak-utils.h
+--- a/src/modules/flatpak-utils.h	2026-12-03 17:44:11.632218398 +0300
++++ b/src/modules/flatpak-utils.h	2026-12-03 17:44:11.671154603 +0300
+@@ -8,10 +8,16 @@
+ #include "config.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <errno.h>
+ #ifdef HAVE_SYS_VFS_H
+ #include <sys/vfs.h>
+ #endif
+@@ -141,6 +147,232 @@
+ #else
+ 	return 0;
+ #endif
++}
++
++static bool pw_sb_valid_app_id(const char *s)
++{
++	if (s == NULL || s[0] == '\0' || strstr(s, "..") != NULL)
++		return false;
++	for (const char *p = s; *p; p++) {
++		if (*p == '/' || *p == '\\' || (unsigned char)*p < 0x20)
++			return false;
++	}
++	return true;
++}
++
++static int pw_read_sb_sandbox_file(int root_fd, char **app_id)
++{
++	struct stat st;
++	char buf[512];
++	ssize_t n;
++
++	spa_autoclose int fd = openat(root_fd, ".sb-sandbox", O_RDONLY | O_CLOEXEC | O_NOCTTY);
++	if (fd < 0)
++		return errno == ENOENT ? 0 : -errno;
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
++		return 0;
++	n = read(fd, buf, sizeof(buf) - 1);
++	if (n <= 0)
++		return 0;
++	buf[n] = '\0';
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
++			buf[n - 1] == ' ' || buf[n - 1] == '\t'))
++		buf[--n] = '\0';
++	if (!pw_sb_valid_app_id(buf))
++		return 0;
++	if (app_id)
++		*app_id = strdup(buf);
++	return 1;
++}
++
++static void pw_read_sb_instance_id(pid_t pid, char **instance_id)
++{
++	char path[128], buf[2048];
++	ssize_t n;
++
++	if (!instance_id)
++		return;
++	*instance_id = NULL;
++
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
++	spa_autoclose int cg_fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
++	if (cg_fd >= 0) {
++		n = read(cg_fd, buf, sizeof(buf) - 1);
++		if (n > 0) {
++			buf[n] = '\0';
++			char *save = NULL;
++			for (char *line = strtok_r(buf, "\n", &save); line;
++			     line = strtok_r(NULL, "\n", &save)) {
++				size_t len = strlen(line);
++				if (len > 7 && strcmp(line + len - 7, "/inside") == 0) {
++					line[len - 7] = '\0';
++					char *slash = strrchr(line, '/');
++					const char *scope = slash ? (slash + 1) : line;
++					size_t slen = strlen(scope);
++					if (slen > 6 && strcmp(scope + slen - 6, ".scope") == 0) {
++						*instance_id = strdup(scope);
++						return;
++					}
++				}
++			}
++		}
++	}
++
++	snprintf(path, sizeof(path), "/proc/%d/ns/mnt", (int)pid);
++	n = readlink(path, buf, sizeof(buf) - 1);
++	if (n > 0) {
++		buf[n] = '\0';
++		*instance_id = strdup(buf);
++	}
++}
++
++static int pw_query_sb_sandbox_socket(pid_t pid, char **app_id, char **instance_id,
++		char **devices, bool *is_flatpak)
++{
++	const char *rt = getenv("XDG_RUNTIME_DIR");
++	struct sockaddr_un addr;
++	struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
++	uint32_t u_pid = (uint32_t)pid;
++	char buf[1024];
++	size_t off = 0;
++
++	if (rt == NULL || rt[0] == '\0' || pid <= 0)
++		return -ENOENT;
++
++	spa_autoclose int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0)
++		return -errno;
++
++	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++
++	memset(&addr, 0, sizeof(addr));
++	addr.sun_family = AF_UNIX;
++	if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/sb-sandbox-id.sock", rt) >=
++	    (int)sizeof(addr.sun_path))
++		return -ENAMETOOLONG;
++
++	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++		return -errno;
++
++	while (off < sizeof(u_pid)) {
++		ssize_t w = send(fd, (const char *)&u_pid + off, sizeof(u_pid) - off, MSG_NOSIGNAL);
++		if (w < 0) {
++			if (errno == EINTR)
++				continue;
++			return -errno;
++		}
++		off += (size_t)w;
++	}
++
++	off = 0;
++	while (off + 1 < sizeof(buf)) {
++		ssize_t r = recv(fd, buf + off, sizeof(buf) - 1 - off, 0);
++		if (r < 0) {
++			if (errno == EINTR)
++				continue;
++			return -errno;
++		}
++		if (r == 0)
++			break;
++		off += (size_t)r;
++		if (memchr(buf, '\n', off) != NULL)
++			break;
++	}
++	buf[off] = '\0';
++	char *nl = strchr(buf, '\n');
++	if (nl)
++		*nl = '\0';
++	if (buf[0] == '\0')
++		return 0;
++
++	char *t1 = strchr(buf, '\t');
++	if (!t1)
++		return 0;
++	*t1++ = '\0';
++	char *t2 = strchr(t1, '\t');
++	if (!t2)
++		return 0;
++	*t2++ = '\0';
++	char *t3 = strchr(t2, '\t');
++	if (!t3)
++		return 0;
++	*t3++ = '\0';
++
++	if (!pw_sb_valid_app_id(t1))
++		return 0;
++
++	if (strcmp(buf, "sb") == 0) {
++		if (is_flatpak)
++			*is_flatpak = false;
++		if (app_id)
++			*app_id = strdup(t1);
++		if (instance_id && t2[0] != '\0')
++			*instance_id = strdup(t2);
++		return 1;
++	}
++	if (strcmp(buf, "flatpak") == 0) {
++		if (is_flatpak)
++			*is_flatpak = true;
++		if (app_id)
++			*app_id = strdup(t1);
++		if (instance_id && t2[0] != '\0')
++			*instance_id = strdup(t2);
++		if (devices && t3[0] != '\0')
++			*devices = strdup(t3);
++		return 1;
++	}
++	return 0;
++}
++
++static int pw_check_sandbox_identity(pid_t pid, char **app_id, char **instance_id,
++		char **devices, bool *is_flatpak)
++{
++#ifdef __linux__
++	char root_path[128];
++	int res;
++
++	if (app_id)
++		*app_id = NULL;
++	if (instance_id)
++		*instance_id = NULL;
++	if (devices)
++		*devices = NULL;
++	if (is_flatpak)
++		*is_flatpak = false;
++
++	if (pid <= 0)
++		return 0;
++
++	snprintf(root_path, sizeof(root_path), "/proc/%d/root", (int)pid);
++	spa_autoclose int root_fd = openat(AT_FDCWD, root_path,
++			O_RDONLY | O_NONBLOCK | O_DIRECTORY | O_CLOEXEC | O_NOCTTY);
++	if (root_fd < 0) {
++		res = -errno;
++		if (res == -EACCES) {
++			int q = pw_query_sb_sandbox_socket(pid, app_id, instance_id, devices,
++					is_flatpak);
++			return q >= 0 ? q : 0;
++		}
++		return res;
++	}
++
++	res = pw_read_sb_sandbox_file(root_fd, app_id);
++	if (res == 1) {
++		if (is_flatpak)
++			*is_flatpak = false;
++		if (instance_id)
++			pw_read_sb_instance_id(pid, instance_id);
++		return 1;
++	}
++
++	res = pw_check_flatpak(pid, app_id, instance_id, devices);
++	if (res == 1 && is_flatpak)
++		*is_flatpak = true;
++	return res;
++#else
++	return 0;
++#endif
+ }
+ 
+ #endif /* FLATPAK_UTILS_H */
+diff -ruN a/src/modules/module-access.c b/src/modules/module-access.c
+--- a/src/modules/module-access.c	2026-12-03 17:44:11.666510558 +0300
++++ b/src/modules/module-access.c	2026-12-03 17:44:11.671221328 +0300
+@@ -167,7 +167,7 @@
+ {
+ 	struct impl *impl = data;
+ 	struct pw_permission permissions[1];
+-	struct spa_dict_item items[4];
++	struct spa_dict_item items[6];
+ 	const struct pw_properties *props;
+ 	const char *str;
+ 	const char *access;
+@@ -176,6 +176,7 @@
+ 	spa_autofree char *flatpak_instance_id = NULL;
+ 	int nitems = 0;
+ 	bool sandbox_flatpak;
++	bool is_flatpak = false;
+ 	int pid, res;
+ 
+ 	/* Get client properties */
+@@ -198,14 +199,17 @@
+ 	} else {
+ 		pw_log_info("client %p has trusted pid %d", client, pid);
+ 
+-		res = pw_check_flatpak(pid, &flatpak_app_id, &flatpak_instance_id, NULL);
++		res = pw_check_sandbox_identity(pid, &flatpak_app_id, &flatpak_instance_id,
++				NULL, &is_flatpak);
+ 		if (res != 0) {
+ 			if (res < 0)
+-				pw_log_warn("%p: client %p flatpak check failed: %s",
++				pw_log_warn("%p: client %p sandbox check failed: %s",
+ 						impl, client, spa_strerror(res));
+ 
+-			pw_log_info("client %p is from flatpak", client);
+-			sandbox_flatpak = true;
++			pw_log_info("client %p is from %s (%s)", client,
++					is_flatpak ? "flatpak" : "sb-run",
++					flatpak_app_id ? flatpak_app_id : "?");
++			sandbox_flatpak = (res == 1);
+ 		}
+ 	}
+ 
+@@ -234,10 +238,17 @@
+ 	if (sandbox_flatpak) {
+ 		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.app_id",
+ 				flatpak_app_id);
+-		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.instance_id",
+-				flatpak_instance_id);
+-		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.sec.flatpak", "true");
++		if (flatpak_instance_id != NULL)
++			items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.instance_id",
++					flatpak_instance_id);
++		if (is_flatpak)
++			items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.sec.flatpak", "true");
++	} else if (socket != NULL && spa_strstartswith(socket, "pipewire-0-restricted")) {
++		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.app_id", NULL);
++		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.instance_id", NULL);
+ 	}
++	if (socket != NULL && spa_strstartswith(socket, "pipewire-0-restricted"))
++		items[nitems++] = SPA_DICT_ITEM_INIT("pipewire.access.portal.stream_audio_requested", NULL);
+ 
+ 	if (spa_streq(access, ACCESS_UNRESTRICTED) &&
+ 	    (str = pw_properties_get(props, PW_KEY_CLIENT_ACCESS)) != NULL &&
+diff -ruN a/src/modules/module-protocol-pulse/client.h b/src/modules/module-protocol-pulse/client.h
+--- a/src/modules/module-protocol-pulse/client.h	2026-12-03 17:44:11.638034273 +0300
++++ b/src/modules/module-protocol-pulse/client.h	2026-12-03 17:44:11.671278946 +0300
+@@ -86,6 +86,10 @@
+ 	unsigned int disconnect:1;
+ 	unsigned int new_msg_since_last_flush:1;
+ 	unsigned int authenticated:1;
++	unsigned int is_sandboxed:1;
++	unsigned int stream_audio_requested:1;
++
++	pid_t peer_pid;
+ 
+ 	struct pw_manager_object *prev_default_sink;
+ 	struct pw_manager_object *prev_default_source;
+diff -ruN a/src/modules/module-protocol-pulse/pulse-server.c b/src/modules/module-protocol-pulse/pulse-server.c
+--- a/src/modules/module-protocol-pulse/pulse-server.c	2026-12-03 17:44:11.665509212 +0300
++++ b/src/modules/module-protocol-pulse/pulse-server.c	2026-12-03 17:44:11.686772031 +0300
+@@ -744,8 +744,11 @@
+ 		TAG_U32, stream->index,		/* source_output/stream index */
+ 		TAG_INVALID);
+ 
+-	if (peer && pw_manager_object_is_sink_input(peer))
++	if (peer && pw_manager_object_is_sink_input(peer)) {
+ 		peer = find_linked(manager, peer->id, PW_DIRECTION_OUTPUT);
++		if (peer == NULL)
++			peer = find_device(client, SPA_ID_INVALID, NULL, true, NULL);
++	}
+ 	if (peer && pw_manager_object_is_source_or_monitor(peer)) {
+ 		name = pw_properties_get(peer->props, PW_KEY_NODE_NAME);
+ 		if (name == NULL)
+@@ -1030,9 +1033,10 @@
+ 	.object_data_timeout = manager_object_data_timeout,
+ };
+ 
+-static void sanitize_client_proplist(struct pw_properties *props, bool is_stream)
++static void sanitize_client_proplist(struct client *client, struct pw_properties *props, bool is_stream)
+ {
+ 	const struct spa_dict_item *it;
++	bool pin_pid = client != NULL && client->is_sandboxed && client->peer_pid > 0;
+ 	spa_autoptr(pw_properties) clean = pw_properties_new(NULL, NULL);
+ 	if (clean == NULL)
+ 		return;
+@@ -1042,6 +1046,8 @@
+ 		    spa_streq(it->key, "client.access") ||
+ 		    spa_streq(it->key, "access"))
+ 			continue;
++		if (pin_pid && spa_streq(it->key, PW_KEY_APP_PROCESS_ID))
++			continue;
+ 		if (is_stream &&
+ 		    (spa_streq(it->key, PW_KEY_MEDIA_CLASS) ||
+ 		     spa_streq(it->key, PW_KEY_STREAM_CAPTURE_SINK)))
+@@ -1052,6 +1058,23 @@
+ 	pw_properties_update(props, &clean->dict);
+ }
+ 
++static void mark_stream_audio_requested(struct client *client)
++{
++	const char *access;
++
++	if (client->stream_audio_requested || client->core == NULL || client->props == NULL)
++		return;
++	access = pw_properties_get(client->props, PW_KEY_CLIENT_ACCESS);
++	if (access == NULL || strstr(access, "restricted") == NULL)
++		return;
++
++	client->stream_audio_requested = true;
++	static const struct spa_dict_item items[] = {
++		SPA_DICT_ITEM_INIT("pipewire.access.portal.stream_audio_requested", "true"),
++	};
++	pw_core_update_properties(client->core, &SPA_DICT_INIT(items, 1));
++}
++
+ static int do_set_client_name(struct client *client, uint32_t command, uint32_t tag, struct message *m)
+ {
+ 	struct impl *impl = client->impl;
+@@ -1074,11 +1097,15 @@
+ 				TAG_PROPLIST, proplist,
+ 				TAG_INVALID) < 0)
+ 			return -EPROTO;
+-		sanitize_client_proplist(proplist, false);
++		sanitize_client_proplist(client, proplist, false);
+ 		pw_properties_update(client->props, &proplist->dict);
+ 		changed++;
+ 	}
+ 
++	if (client->is_sandboxed && client->peer_pid > 0)
++		pw_properties_setf(client->props, PW_KEY_APP_PROCESS_ID,
++				"%d", (int)client->peer_pid);
++
+ 	client_update_quirks(client);
+ 
+ 	client->name = pw_properties_get(client->props, PW_KEY_APP_NAME);
+@@ -1131,6 +1158,8 @@
+ 		return -EINVAL;
+ 
+ 	client->subscribed = mask;
++	if ((mask & SUBSCRIPTION_MASK_SINK_INPUT) != 0)
++		mark_stream_audio_requested(client);
+ 
+ 	return reply_simple_ack(client, tag);
+ }
+@@ -1733,7 +1762,7 @@
+ 				TAG_PROPLIST, proplist,
+ 				TAG_INVALID) < 0)
+ 			goto error_protocol;
+-		sanitize_client_proplist(proplist, true);
++		sanitize_client_proplist(client, proplist, true);
+ 		pw_properties_update(props, &proplist->dict);
+ 	}
+ 	if (client->version >= 14) {
+@@ -2009,7 +2038,7 @@
+ 				TAG_U32, &direct_on_input_idx,
+ 				TAG_INVALID) < 0)
+ 			goto error_protocol;
+-		sanitize_client_proplist(proplist, true);
++		sanitize_client_proplist(client, proplist, true);
+ 		pw_properties_update(props, &proplist->dict);
+ 	}
+ 	if (client->version >= 14) {
+@@ -2146,11 +2175,14 @@
+ 	if (direct_on_input_idx != SPA_ID_INVALID) {
+ 		dont_inhibit_auto_suspend = false;
+ 		source_index = direct_on_input_idx;
++		mark_stream_audio_requested(client);
+ 	} else if (source_name != NULL) {
+ 		if ((id = atoi(source_name)) != 0)
+ 			source_index = id;
+ 	}
+ 	if (source_index != SPA_ID_INVALID && source_index != 0) {
++		if (o == NULL)
++			mark_stream_audio_requested(client);
+ 		pw_properties_setf(props,
+ 				PW_KEY_TARGET_OBJECT, "%u", source_index);
+ 	} else if (source_name != NULL) {
+@@ -3323,7 +3355,7 @@
+ 		return -EPROTO;
+ 
+ 	if (command != COMMAND_UPDATE_CLIENT_PROPLIST) {
+-		sanitize_client_proplist(props, true);
++		sanitize_client_proplist(client, props, true);
+ 		struct stream *stream = pw_map_lookup(&client->streams, channel);
+ 		if (stream == NULL || stream->type == STREAM_TYPE_UPLOAD)
+ 			return -ENOENT;
+@@ -3331,7 +3363,7 @@
+ 		if (pw_stream_update_properties(stream->stream, &props->dict) > 0)
+ 			stream_update_tag_param(stream);
+ 	} else {
+-		sanitize_client_proplist(props, false);
++		sanitize_client_proplist(client, props, false);
+ 		if (pw_properties_update(client->props, &props->dict) > 0) {
+ 			client_update_quirks(client);
+ 			client->name = pw_properties_get(client->props, PW_KEY_APP_NAME);
+@@ -3376,6 +3408,8 @@
+ 		pw_properties_set(props, key, key);
+ 	}
+ 
++	sanitize_client_proplist(client, props, command != COMMAND_REMOVE_CLIENT_PROPLIST);
++
+ 	dict.n_items = props->dict.n_items;
+ 	if (dict.n_items > MAX_ALLOCA_SIZE / sizeof(struct spa_dict_item))
+ 		return -ENOMEM;
+@@ -4366,6 +4400,7 @@
+ 		fill_func = fill_source_info;
+ 		break;
+ 	case COMMAND_GET_SINK_INPUT_INFO:
++		mark_stream_audio_requested(client);
+ 		sel.type = pw_manager_object_is_sink_input;
+ 		fill_func = fill_sink_input_info;
+ 		break;
+@@ -4565,6 +4600,7 @@
+ 		info.fill_func = fill_source_info;
+ 		break;
+ 	case COMMAND_GET_SINK_INPUT_INFO_LIST:
++		mark_stream_audio_requested(client);
+ 		info.fill_func = fill_sink_input_info;
+ 		break;
+ 	case COMMAND_GET_SOURCE_OUTPUT_INFO_LIST:
+diff -ruN a/src/modules/module-protocol-pulse/server.c b/src/modules/module-protocol-pulse/server.c
+--- a/src/modules/module-protocol-pulse/server.c	2026-12-03 17:44:11.663624927 +0300
++++ b/src/modules/module-protocol-pulse/server.c	2026-12-03 17:44:11.671681733 +0300
+@@ -447,40 +447,31 @@
+ 		if (setsockopt(client->source->fd, SOL_SOCKET, SO_PRIORITY, &val, sizeof(val)) < 0)
+ 			pw_log_warn("setsockopt(SO_PRIORITY) failed: %m");
+ #endif
++		bool is_flatpak = false;
+ 		pid = get_client_pid(client, client->source->fd);
+-		if (pid != 0 && pw_check_flatpak(pid, &app_id, &instance_id, &devices) == 1) {
+-			/*
+-			 * XXX: we should really use Portal client access here
+-			 *
+-			 * However, session managers currently support only camera
+-			 * permissions, and the XDG Portal doesn't have a "Sound Manager"
+-			 * permission defined. So for now, use access=flatpak, and determine
+-			 * extra permissions here.
+-			 *
+-			 * The application has access to the Pulseaudio socket,
+-			 * and with real PA it would always then have full sound access.
+-			 * We'll restrict the full access here behind devices=all;
+-			 * if the application can access all devices it can then
+-			 * also sound and camera devices directly, so granting also the
+-			 * Manager permissions here is reasonable.
+-			 *
+-			 * The "Manager" permission in any case is also currently not safe
+-			 * as the session manager does not check any permission store
+-			 * for it.
+-			 */
+-			if (client_access == NULL)
++		client->peer_pid = pid;
++		if (pid != 0 && pw_check_sandbox_identity(pid, &app_id, &instance_id, &devices, &is_flatpak) == 1) {
++			client->is_sandboxed = true;
++			if (is_flatpak && client_access == NULL)
+ 				client_access = "flatpak";
+-			pw_properties_set(client->props, "pipewire.access.portal.app_id",
+-					app_id);
+-			pw_properties_set(client->props, "pipewire.access.portal.instance_id",
+-					instance_id);
++			if (app_id != NULL)
++				pw_properties_set(client->props, "pipewire.access.portal.app_id",
++						app_id);
++			if (instance_id != NULL)
++				pw_properties_set(client->props, "pipewire.access.portal.instance_id",
++						instance_id);
++			pw_properties_setf(client->props, "pipewire.access.portal.peer_pid",
++					"%d", (int)pid);
+ 
+-			if (devices && (spa_streq(devices, "all") ||
++			if (is_flatpak && devices && (spa_streq(devices, "all") ||
+ 							spa_strstartswith(devices, "all;") ||
+ 							strstr(devices, ";all;")))
+ 				pw_properties_set(client->props, PW_KEY_MEDIA_CATEGORY, "Manager");
+-			else
++			else if (is_flatpak)
+ 				pw_properties_set(client->props, PW_KEY_MEDIA_CATEGORY, NULL);
++		} else if (pid > 0 && client_access != NULL) {
++			pw_properties_setf(client->props, "pipewire.access.portal.peer_pid",
++					"%d", (int)pid);
+ 		}
+ 		// check SNAP permissions
+ #ifdef HAVE_SNAP
