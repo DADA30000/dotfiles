@@ -36,6 +36,27 @@ let
   # ---------------------------------------------------------------------------
   # Sandboxed Applications
   # ---------------------------------------------------------------------------
+  toneLibGFXSandbox = mkSandbox {
+    x11 = "sandboxed";
+    appId = "net.tonelib.GFX";
+    network = "sandboxed";
+    pipewire = "sandboxed";
+    pulse = "sandboxed";
+    microphone = "portal";
+    gpu = true;
+    package = pkgs.symlinkJoin {
+      name = "tonelib-gfx-wrapped";
+      paths = [ pkgs.tonelib-gfx ];
+      nativeBuildInputs = [ pkgs.makeWrapper ];
+      postBuild = ''
+        rm $out/bin/ToneLib-GFX
+        makeWrapper ${osConfig.services.pipewire.package.jack}/bin/pw-jack $out/bin/ToneLib-GFX \
+          --add-flags "${pkgs.tonelib-gfx}/bin/ToneLib-GFX"
+        mv $out/share/applications/ToneLib-GFX.desktop $out/share/applications/net.tonelib.GFX.desktop
+      '';
+    };
+  };
+
   aistudio2apiSandbox = mkSandbox rec {
     appId = "io.github.mag1cfall.aistudio2api";
     package = aistudio2apiPkg;
@@ -166,7 +187,19 @@ let
 
   discordSandbox =
     let
-      baseDiscord = pkgs.discord.override { withVencord = true; };
+      baseDiscord = pkgs.discord.override {
+        withVencord = true;
+        unwrappedDiscord = pkgs.discord.unwrappedDiscord.overrideAttrs (old: {
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.jq ];
+          postInstall = (old.postInstall or "") + ''
+            for app in $out/opt/*/; do
+              jq --arg root "''${app}modules" '. + { disableUpdater: true, localModulesRoot: $root }' \
+                "$app/resources/build_info.json" > build_info.json
+              install -m444 build_info.json "$app/resources/build_info.json"
+            done
+          '';
+        });
+      };
       zypakDiscordUnwrapped = baseDiscord.unwrappedDiscord.overrideAttrs (old: {
         postInstall = (old.postInstall or "") + ''
           substituteInPlace $out/opt/Discord/Discord \
@@ -861,28 +894,28 @@ let
       hash = "sha256-Dc+6EqH/2TriT2zUYsF+Xe3O3+7DBTdbXqIEHu053Ik=";
     };
 
-    nativeBuildInputs = with pkgs; [
-      cmake
-      pkg-config
-      wrapGAppsHook3
+    nativeBuildInputs = [
+      pkgs.cmake
+      pkgs.pkg-config
+      pkgs.wrapGAppsHook3
     ];
 
-    buildInputs = with pkgs; [
-      pipewire
-      libpulseaudio
-      libx11
-      libxi
-      libxtst
-      libwnck
-      gtk3
-      webkitgtk_4_1
-      libappindicator-gtk3
-      tl-expected
-      openssl
-      glib
-      gst_all_1.gstreamer
-      gst_all_1.gst-plugins-base
-      gst_all_1.gst-plugins-good
+    buildInputs = [
+      pkgs.pipewire
+      pkgs.libpulseaudio
+      pkgs.libx11
+      pkgs.libxi
+      pkgs.libxtst
+      pkgs.libwnck
+      pkgs.gtk3
+      pkgs.webkitgtk_4_1
+      pkgs.libappindicator-gtk3
+      pkgs.tl-expected
+      pkgs.openssl
+      pkgs.glib
+      pkgs.gst_all_1.gstreamer
+      pkgs.gst_all_1.gst-plugins-base
+      pkgs.gst_all_1.gst-plugins-good
     ];
 
     cmakeFlags = [ "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" ];
@@ -1259,7 +1292,6 @@ let
     pkgs.uv
     pkgs.bindfs
     pkgs.imagemagick
-    pkgs.tonelib-gfx
     pkgs.sbctl
     pkgs.virt-manager
     pkgs.jq
@@ -1385,6 +1417,7 @@ let
     gtkshutdownPkg
     anicliRuPkg
 
+    toneLibGFXSandbox
     aistudio2apiSandbox
     geminiWeb2ApiSandbox
     antigravity2apiSandbox
@@ -1427,7 +1460,7 @@ let
           (lib.hiPrio winner)
           (lib.lowPrio loser)
         ];
-        extraOutputsToInstall = osConfig.environment.extraOutputsToInstall or [ ] ++ [ "lib" ];
+        extraOutputsToInstall = config.home.extraOutputsToInstall;
       };
     in
     (lib.setPrio prio merged)
@@ -1438,6 +1471,14 @@ let
     };
 
   mergedPackages = [
+    [
+      pkgs.kdePackages.qtsvg
+      pkgs.libsForQt5.qtsvg
+    ]
+    [
+      pkgs.openssl
+      pkgs.libressl
+    ]
     [
       pkgs.clang
       pkgs.gcc
@@ -1518,15 +1559,17 @@ let
 
 in
 {
-  home.extraOutputsToInstall = osConfig.environment.extraOutputsToInstall ++ [ "lib" ];
+  home.extraOutputsToInstall = osConfig.environment.extraOutputsToInstall ++ [
+    "lib"
+    "out"
+    "bin"
+    "jack"
+    "dev"
+  ];
 
   home.packages = allHomePackages;
 
-  home.sessionVariables = {
-    NIX_LD_LIBRARY_PATH = "${strictHomeEnv}/lib";
-  };
-
-  xdg.dataFile."home-env".source = strictHomeEnv;
+  home.sessionVariables.NIX_LD_LIBRARY_PATH = "${strictHomeEnv}/lib";
 
   systemd.user.services.valent = {
     Install.WantedBy = [ "graphical-session.target" ];

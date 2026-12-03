@@ -36,6 +36,7 @@ let
         builtins.attrValues zfsCompatibleKernelPackages
       )
     );
+  #zfsKernelPackages = pkgs.linuxPackages;
   zfsMajorMinor = "2.4";
   packageZfsMajorMinor = lib.versions.majorMinor config.boot.zfs.package.version;
   zfsOverride = prev: {
@@ -200,15 +201,18 @@ in
       ];
     };
 
-    services.udev.extraRules =
-      lib.optionalString cfg.autoScanZfs ''
-        ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="crypto_LUKS", RUN+="${pkgs.systemd}/bin/systemctl --no-block restart zfs-automount.service"
-        ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${pkgs.systemd}/bin/systemctl --no-block restart zfs-automount.service"
-      ''
-      + ''
-        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${zfsSched} %k"
-        ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", TEST=="queue/scheduler", RUN+="${zfsSched} %k"
-      '';
+    services = {
+      zfs.autoScrub.enable = true;
+      udev.extraRules =
+        lib.optionalString cfg.autoScanZfs ''
+          ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="crypto_LUKS", RUN+="${pkgs.systemd}/bin/systemctl --no-block restart zfs-automount.service"
+          ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${pkgs.systemd}/bin/systemctl --no-block restart zfs-automount.service"
+        ''
+        + ''
+          ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*", ENV{ID_FS_TYPE}=="zfs_member", RUN+="${zfsSched} %k"
+          ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", TEST=="queue/scheduler", RUN+="${zfsSched} %k"
+        '';
+    };
 
     systemd.services.zfs-automount = lib.mkIf cfg.autoScanZfs {
       description = "Universal LUKS & ZFS Auto-Mount Engine";

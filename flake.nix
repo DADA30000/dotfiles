@@ -2,7 +2,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     zfs = {
-      url = "github:openzfs/zfs";
+      url = "github:openzfs/zfs/a45cdc032b";
       flake = false;
     };
     aistudio2api = {

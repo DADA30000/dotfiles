@@ -1197,6 +1197,7 @@ let
         "/usr/bin"
         "/run/current-system"
         "/etc/xdg"
+        "/etc/alsa"
         "/etc/fonts"
         "/etc/localtime"
         "/etc/zoneinfo"
@@ -1368,6 +1369,169 @@ let
 
   sbRunConfigFile = (pkgs.formats.json { }).generate "sb-run-config.json" (evalSandboxConfig [ ]);
 
+  wrapProxyHelper = pkgs.writers.writePython3 "sb-wrap-proxy" { } ''
+    import os
+    import re
+    import shlex
+    import sys
+
+    out, pkg, wrapper_path, app_id, main_desktop_file = sys.argv[1:6]
+
+    with open(wrapper_path, "r", encoding="utf-8") as fh:
+        shebang, wrapper_body = fh.read().split("\n", 1)
+
+    exes = []
+    metas = []
+    seen_dirs = set()
+
+    for dirpath, dirnames, filenames in os.walk(out, followlinks=True):
+        try:
+            st = os.stat(dirpath)
+        except OSError:
+            dirnames[:] = []
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in seen_dirs:
+            dirnames[:] = []
+            continue
+        seen_dirs.add(key)
+
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            if not os.path.exists(full):
+                continue
+            rel = os.path.relpath(full, out)
+            real_target = os.path.realpath(full)
+            if fn.endswith((".desktop", ".service")):
+                metas.append((rel, real_target))
+            elif not (fn.endswith((".so", ".node")) or ".so." in fn):
+                if os.access(real_target, os.X_OK):
+                    try:
+                        with open(real_target, "rb") as f:
+                            hdr = f.read(4)
+                    except OSError:
+                        continue
+                    if hdr == b"\x7fELF" or hdr[:2] == b"#!":
+                        exes.append((rel, real_target))
+
+
+    def materialize_dir(rel_dir):
+        if not rel_dir or rel_dir == ".":
+            return
+        cur = out
+        for part in rel_dir.split(os.sep):
+            if not part or part == ".":
+                continue
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur) and os.path.isdir(cur):
+                target = os.path.realpath(cur)
+                os.unlink(cur)
+                os.makedirs(cur, mode=0o755)
+                for entry in os.listdir(target):
+                    src_entry = os.path.join(target, entry)
+                    os.symlink(src_entry, os.path.join(cur, entry))
+            elif os.path.isdir(cur):
+                os.chmod(cur, 0o755)
+
+
+    wrapped_rels = {rel for rel, _ in exes}
+    for rel, real_target in exes:
+        materialize_dir(os.path.dirname(rel))
+        dst = os.path.join(out, rel)
+        if os.path.islink(dst) or os.path.exists(dst):
+            os.unlink(dst)
+        target_line = f"TARGET={shlex.quote(real_target)}"
+        with open(dst, "w", encoding="utf-8") as fh:
+            fh.write(f"{shebang}\n{target_line}\n{wrapper_body}")
+        os.chmod(dst, 0o755)
+
+    store_path_re = re.compile(r'(/nix/store/[^/\s"\';]+/)([^\s"\';]+)')
+    token_re = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
+    exec_line_re = re.compile(r'^(\s*(?:Exec|TryExec|ExecStart)\s*=)(.*)$')
+
+
+    def rewrite_store_ref(m):
+        rel = m.group(2)
+        candidate = os.path.join(out, rel)
+        if os.path.exists(candidate):
+            return candidate
+        bin_rel = os.path.join("bin", os.path.basename(rel))
+        if bin_rel in wrapped_rels:
+            return os.path.join(out, bin_rel)
+        return m.group(0)
+
+
+    def rewrite_exec_value(val, allow_env_skip):
+        val = store_path_re.sub(rewrite_store_ref, val)
+        matches = list(token_re.finditer(val))
+        idx = 0
+        if allow_env_skip and matches:
+            first = matches[0].group(0).strip("\"'")
+            if first == "env" or first.endswith("/bin/env"):
+                idx = 1
+                while idx < len(matches):
+                    tok = matches[idx].group(0).strip("\"'")
+                    if "=" in tok and not tok.startswith("-"):
+                        idx += 1
+                    else:
+                        break
+        if idx < len(matches):
+            m = matches[idx]
+            tok = m.group(0).strip("\"'")
+            if "/" not in tok:
+                bin_rel = os.path.join("bin", tok)
+                if bin_rel in wrapped_rels:
+                    repl = os.path.join(out, bin_rel)
+                    val = val[:m.start()] + repl + val[m.end():]
+        return val
+
+
+    for rel, real_target in metas:
+        materialize_dir(os.path.dirname(rel))
+        dst = os.path.join(out, rel)
+        if os.path.islink(dst) or os.path.exists(dst):
+            os.unlink(dst)
+        with open(real_target, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().replace(pkg, out)
+
+        new_lines = []
+        for line in text.splitlines(keepends=True):
+            eol = ""
+            if line.endswith("\r\n"):
+                body, eol = line[:-2], "\r\n"
+            elif line.endswith("\n"):
+                body, eol = line[:-1], "\n"
+            else:
+                body = line
+            m = exec_line_re.match(body)
+            if m:
+                prefix, val = m.group(1), m.group(2)
+                is_exec = prefix.strip().startswith(("Exec=", "Exec "))
+                val = rewrite_exec_value(val, allow_env_skip=is_exec)
+                line = f"{prefix}{val}{eol}"
+            new_lines.append(line)
+
+        with open(dst, "w", encoding="utf-8") as fh:
+            fh.writelines(new_lines)
+        os.chmod(dst, 0o644)
+
+    apps_dir = os.path.join(out, "share", "applications")
+    if os.path.isdir(apps_dir):
+        materialize_dir(os.path.join("share", "applications"))
+        apps = sorted(
+            os.path.join(apps_dir, fn)
+            for fn in os.listdir(apps_dir)
+            if fn.endswith(".desktop")
+        )
+        target_name = os.path.join(apps_dir, f"{app_id}.desktop")
+        if main_desktop_file != "none":
+            src = os.path.join(apps_dir, main_desktop_file)
+            if os.path.exists(src) and src != target_name:
+                os.rename(src, target_name)
+        elif len(apps) == 1 and apps[0] != target_name:
+            os.rename(apps[0], target_name)
+  '';
+
   mkSandbox =
     args@{
       appId,
@@ -1455,77 +1619,8 @@ let
             pkgs.symlinkJoin {
               name = "${appId}-wrapper";
               paths = [ pkg ];
-              nativeBuildInputs = [ pkgs.findutils ];
               postBuild = ''
-                materialize_path() {
-                  local target_path="$1"
-                  local rel="''${target_path#$out/}"
-                  local current="$out"
-                  IFS='/' read -ra parts <<< "$rel"
-                  for part in "''${parts[@]}"; do
-                    [[ -z "$part" ]] && continue
-                    current="$current/$part"
-                    if [[ -L "$current" ]] && [[ -d "$current" ]]; then
-                      local link_target
-                      link_target="$(readlink -f "$current")"
-                      rm "$current"
-                      mkdir -p "$current"
-                      find "$link_target" -maxdepth 1 -mindepth 1 -exec ln -s -t "$current/" {} +
-                    fi
-                  done
-                }
-
-                find "$out" -type l -not -xtype d | while read -r link; do
-                  target="$(readlink -fm "$link")"
-                  
-                  is_desktop_or_service=0
-                  is_executable=0
-                  
-                  if [[ "$link" == *.desktop ]] || [[ "$link" == *.service ]]; then
-                    is_desktop_or_service=1
-                  elif [[ "$link" != *.so* ]]; then
-                    if LC_ALL=C grep -q "^.ELF" "$target" 2>/dev/null; then
-                      is_executable=1
-                    elif LC_ALL=C grep -q "^#!" "$target" 2>/dev/null; then
-                      is_executable=1
-                    fi
-                  fi
-
-                  if [ "$is_desktop_or_service" -eq 1 ] || [ "$is_executable" -eq 1 ]; then
-                    materialize_path "$(dirname "$link")"
-                    rm "$link"
-                    
-                    if [ "$is_desktop_or_service" -eq 1 ]; then
-                      cp "$target" "$link"
-                      chmod +w "$link"
-                      sed -i "s|${pkg}|$out|g" "$link"
-                    else
-                      cp "${wrapperScript}" "$link"
-                      sed -i "1a TARGET=\"$target\"" "$link"
-                      chmod +x "$link"
-                    fi
-                  fi
-                done
-
-                if [[ -d "$out/share/applications" ]]; then
-                  materialize_path "$out/share/applications"
-                  
-                  shopt -s nullglob
-                  apps=("$out/share/applications/"*.desktop)
-                  target_name="$out/share/applications/${appId}.desktop"
-
-                  if [[ "${main_desktop_file}" != "none" ]]; then
-                    src="$out/share/applications/${main_desktop_file}"
-                    if [[ -e "$src" ]] && [[ "$src" != "$target_name" ]]; then
-                      mv "$src" "$target_name"
-                    fi
-                  elif [[ ''${#apps[@]} -eq 1 ]]; then
-                    if [[ "''${apps[0]}" != "$target_name" ]]; then
-                      mv "''${apps[0]}" "$target_name"
-                    fi
-                  fi
-                  shopt -u nullglob
-                fi
+                ${wrapProxyHelper} "$out" "${pkg}" "${wrapperScript}" ${lib.escapeShellArg appId} ${lib.escapeShellArg main_desktop_file}
               '';
             }
             // {

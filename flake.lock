@@ -2043,15 +2043,16 @@
     "zfs": {
       "flake": false,
       "locked": {
-        "lastModified": 1796235331,
-        "narHash": "sha256-L3/BlBjrkEMDe1W4dbRVLdkvYyTAKXw9mbvYDa1psrk=",
+        "lastModified": 1795796868,
+        "narHash": "sha256-cimaykvzhrPfleZpyh6OWsvDmlUzEzJx6NE+OsprMxc=",
         "owner": "openzfs",
         "repo": "zfs",
-        "rev": "f43a4c0d606ed660264b143f947e94da76c1f92c",
+        "rev": "a45cdc032be8e084b31d4a046fa60c179f6870cb",
         "type": "github"
       },
       "original": {
         "owner": "openzfs",
+        "ref": "a45cdc032b",
         "repo": "zfs",
         "type": "github"
       }
