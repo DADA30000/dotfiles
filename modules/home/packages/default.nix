@@ -185,51 +185,58 @@ let
     );
   };
 
-  discordSandbox =
-    let
-      baseDiscord = pkgs.discord.override {
-        withVencord = true;
-        unwrappedDiscord = pkgs.discord.unwrappedDiscord.overrideAttrs (old: {
-          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.jq ];
+  discordSandbox = mkSandbox rec {
+    appId = "com.discordapp.Discord";
+    network = "singbox";
+    pulse = "sandboxed";
+    microphone = "portal";
+    stream_audio = "portal";
+    wayland = "sandboxed";
+    gpu = true;
+    webcam = "portal";
+    share_pid = true;
+    flatpak_portal = true;
+    seccomp.allow = [ "capset" ];
+    binds.rw = [ "$XDG_CONFIG_HOME/Vencord" ];
+    additional_outside_commands = ''
+      ln -sf "$HOME/.nixpak/${appId}/home/''${XDG_CONFIG_HOME#"$HOME/"}/discord" "$XDG_CONFIG_HOME/discord"
+      ln -sf "$XDG_RUNTIME_DIR/.nixpak/${appId}/runtime/discord-ipc-0" "$XDG_RUNTIME_DIR/discord-ipc-0"
+    '';
+    package =
+      let
+        discordWithVencord = pkgs.discord.override {
+          withVencord = true;
+          vencord = pkgs.vencord.overrideAttrs (
+            finalAttrs: prevAttrs: {
+              version = (builtins.fromJSON (builtins.readFile "${inputs.vencord}/package.json")).version;
+              src = inputs.vencord // {
+                owner = "Vendicated";
+                repo = "Vencord";
+                tag = finalAttrs.version;
+              };
+
+              pnpmDeps = prevAttrs.pnpmDeps.overrideAttrs {
+                inherit (finalAttrs) src;
+                outputHash = "sha256-/cnY+wj2/oHohUwf7zUHsE4aWI8YdhBNO8jSVuvQH+M=";
+                name = "${prevAttrs.pname}-pnpm-deps-${
+                  builtins.substring 0 12 (builtins.hashFile "sha256" "${inputs.vencord}/pnpm-lock.yaml")
+                }";
+              };
+            }
+          );
+        };
+      in
+      discordWithVencord.override {
+        unwrappedDiscord = discordWithVencord.unwrappedDiscord.overrideAttrs (old: {
           postInstall = (old.postInstall or "") + ''
-            for app in $out/opt/*/; do
-              jq --arg root "''${app}modules" '. + { disableUpdater: true, localModulesRoot: $root }' \
-                "$app/resources/build_info.json" > build_info.json
-              install -m444 build_info.json "$app/resources/build_info.json"
-            done
+            substituteInPlace $out/opt/Discord/Discord \
+              --replace-fail \
+                "exec -a \"\$0\" \"$out/opt/Discord/.Discord-wrapped\"" \
+                "exec ${zypakPkg}/bin/zypak-wrapper \"$out/opt/Discord/.Discord-wrapped\""
           '';
         });
       };
-      zypakDiscordUnwrapped = baseDiscord.unwrappedDiscord.overrideAttrs (old: {
-        postInstall = (old.postInstall or "") + ''
-          substituteInPlace $out/opt/Discord/Discord \
-            --replace-fail \
-              "exec -a \"\$0\" \"$out/opt/Discord/.Discord-wrapped\"" \
-              "exec ${zypakPkg}/bin/zypak-wrapper \"$out/opt/Discord/.Discord-wrapped\""
-        '';
-      });
-    in
-    mkSandbox rec {
-      appId = "com.discordapp.Discord";
-      network = "singbox";
-      pulse = "sandboxed";
-      microphone = "portal";
-      stream_audio = "portal";
-      wayland = "sandboxed";
-      gpu = true;
-      webcam = "portal";
-      share_pid = true;
-      flatpak_portal = true;
-      seccomp.allow = [ "capset" ];
-      binds.rw = [ "$XDG_CONFIG_HOME/Vencord" ];
-      additional_outside_commands = ''
-        ln -sf "$HOME/.nixpak/${appId}/home/''${XDG_CONFIG_HOME#"$HOME/"}/discord" "$XDG_CONFIG_HOME/discord"
-        ln -sf "$XDG_RUNTIME_DIR/.nixpak/${appId}/runtime/discord-ipc-0" "$XDG_RUNTIME_DIR/discord-ipc-0"
-      '';
-      package = baseDiscord.override {
-        unwrappedDiscord = zypakDiscordUnwrapped;
-      };
-    };
+  };
 
   sounduxSandbox = mkSandbox {
     appId = "io.github.Soundux";
@@ -451,7 +458,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-Z4V7Bi9LGsHnY3H7dQR9X+UdSRZ1TYt49y+4M+01dco=";
+        vendorHash = "sha256-c4UfGVqllyf+ut7XmSUvNL/+qF358IlQJCCBVUWYO/Y=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")

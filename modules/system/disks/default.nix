@@ -45,15 +45,9 @@ let
     postPatch =
       builtins.replaceStrings
         [
-          "./lib/libshare/os/linux/nfs.c"
-          "./lib/libshare/smb.h"
-          "substituteInPlace ./module/os/linux/zfs/zfs_ctldir.c"
           "^Linux-Maximum: *${lib.escapeRegex "7.2"}$"
         ]
         [
-          "./lib/libzfs/os/linux/libzfs_share_nfs.c"
-          "./lib/libzfs/libzfs_share.h"
-          "echo Skipping obsolete patch on ./module/os/linux/zfs/zfs_ctldir.c"
           "^Linux-Maximum: *${lib.escapeRegex metaMaxKernel}$"
         ]
         (prev.postPatch or "");

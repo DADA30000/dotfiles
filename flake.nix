@@ -1,8 +1,12 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    vencord = {
+      url = "github:Vendicated/Vencord";
+      flake = false;
+    };
     zfs = {
-      url = "github:openzfs/zfs/a45cdc032b";
+      url = "github:openzfs/zfs/zfs-2.4.5"; # a45cdc032b";
       flake = false;
     };
     aistudio2api = {
