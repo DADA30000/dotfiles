@@ -53,6 +53,7 @@ let
   xdgDesktopPortalPatched = pkgs.xdg-desktop-portal.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ../../../stuff/patches/xdg-desktop-portal-ephemeral-camera.patch
+      ../../../stuff/patches/xdg-desktop-portal-openuri-app2unit.patch
     ];
     doCheck = false;
   });

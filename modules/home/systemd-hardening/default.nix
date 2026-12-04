@@ -255,17 +255,9 @@ in
         );
       };
 
-      # Portals must stay in host userns so /proc/<pid>/root opens succeed;
-      # xdg-desktop-portal also spawns bwrap for xdg-desktop-portal-validate-icon --sandbox
-      xdg-desktop-portal.Service = mkDefaults (
-        hostUserns
-        // {
-          RestrictNamespaces = "user mnt ipc net pid";
-          RestrictAddressFamilies = netAF;
-          SystemCallFilter = [ "@mount" ] ++ lib.remove "~@mount" safeSyscalls;
-        }
-      );
-
+      # xdg-desktop-portal itself is intentionally left unhardened so apps
+      # spawned via OpenURI (app2unit-wrapped --scope) do not inherit
+      # NoNewPrivileges, seccomp filters, or RestrictNamespaces.
       xdg-desktop-portal-gtk.Service = mkDefaults (
         hostUserns
         // {

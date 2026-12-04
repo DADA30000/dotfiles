@@ -1,0 +1,100 @@
+--- a/src/open-uri.c	2026-12-04 20:55:17.497042955 +0300
++++ b/src/open-uri.c	2026-12-04 20:55:17.511647679 +0300
+@@ -233,6 +233,69 @@
+   return FALSE;
+ }
+ 
++static GDesktopAppInfo *
++wrap_app_info_with_app2unit (GDesktopAppInfo   *info,
++                             GAppLaunchContext *context)
++{
++  const char *filename = g_desktop_app_info_get_filename (info);
++  g_autofree char *app2unit_wrapped = NULL;
++  g_autoptr(GKeyFile) keyfile = NULL;
++  g_autofree char *exec_line = NULL;
++  g_autofree char *wrapped_exec = NULL;
++  const char *terminal_prefix = "";
++  GDesktopAppInfo *wrapped_info;
++
++  if (filename == NULL)
++    return NULL;
++
++  app2unit_wrapped = g_find_program_in_path ("app2unit-wrapped");
++  if (app2unit_wrapped == NULL)
++    return NULL;
++
++  keyfile = g_key_file_new ();
++  if (!g_key_file_load_from_file (keyfile, filename, G_KEY_FILE_NONE, NULL))
++    return NULL;
++
++  exec_line = g_key_file_get_string (keyfile,
++                                     G_KEY_FILE_DESKTOP_GROUP,
++                                     G_KEY_FILE_DESKTOP_KEY_EXEC,
++                                     NULL);
++  if (exec_line == NULL)
++    return NULL;
++
++  if (g_key_file_get_boolean (keyfile,
++                              G_KEY_FILE_DESKTOP_GROUP,
++                              G_KEY_FILE_DESKTOP_KEY_TERMINAL,
++                              NULL))
++    {
++      g_autofree char *term_exec = g_find_program_in_path ("xdg-terminal-exec");
++      if (term_exec != NULL)
++        {
++          terminal_prefix = "xdg-terminal-exec ";
++          g_key_file_set_boolean (keyfile,
++                                  G_KEY_FILE_DESKTOP_GROUP,
++                                  G_KEY_FILE_DESKTOP_KEY_TERMINAL,
++                                  FALSE);
++        }
++    }
++
++  wrapped_exec = g_strconcat ("app2unit-wrapped ", terminal_prefix, exec_line, NULL);
++  g_key_file_set_string (keyfile,
++                         G_KEY_FILE_DESKTOP_GROUP,
++                         G_KEY_FILE_DESKTOP_KEY_EXEC,
++                         wrapped_exec);
++  g_key_file_remove_key (keyfile,
++                         G_KEY_FILE_DESKTOP_GROUP,
++                         G_KEY_FILE_DESKTOP_KEY_DBUS_ACTIVATABLE,
++                         NULL);
++
++  wrapped_info = g_desktop_app_info_new_from_keyfile (keyfile);
++  if (wrapped_info != NULL)
++    g_app_launch_context_setenv (context, "GIO_LAUNCHED_DESKTOP_FILE", filename);
++
++  return wrapped_info;
++}
++
+ static gboolean
+ launch_application_with_uri (const char *choice_id,
+                              const char *uri,
+@@ -243,8 +306,10 @@
+ {
+   g_autofree char *desktop_id = g_strconcat (choice_id, ".desktop", NULL);
+   g_autoptr(GDesktopAppInfo) info = g_desktop_app_info_new (desktop_id);
++  g_autoptr(GDesktopAppInfo) wrapped_info = NULL;
+   g_autoptr(XdpAppLaunchContext) xdp_context = xdp_app_launch_context_new ();
+   GAppLaunchContext *context = G_APP_LAUNCH_CONTEXT (xdp_context);
++  GDesktopAppInfo *launch_info;
+   g_autofree char *ruri = NULL;
+   XdpDocumentFlags flags = XDP_DOCUMENT_FLAG_NONE;
+   GList uris;
+@@ -281,12 +346,13 @@
+ 
+   xdp_app_launch_context_set_activation_token (xdp_context, activation_token);
+ 
++  wrapped_info = wrap_app_info_with_app2unit (info, context);
++  launch_info = wrapped_info != NULL ? wrapped_info : info;
++
+   uris.data = (gpointer)ruri;
+   uris.next = NULL;
+ 
+-  g_app_info_launch_uris (G_APP_INFO (info), &uris, context, error);
+-
+-  return TRUE;
++  return g_app_info_launch_uris (G_APP_INFO (launch_info), &uris, context, error);
+ }
+ 
+ static void

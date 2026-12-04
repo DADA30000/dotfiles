@@ -12,6 +12,8 @@ exec run0 \
   --setenv=XDG_RUNTIME_DIR \
   --setenv=DBUS_SESSION_BUS_ADDRESS \
   --setenv=SSH_AUTH_SOCK \
+  --setenv=XDG_DATA_DIRS \
+  --setenv=XDG_CURRENT_DESKTOP \
   --setenv="MOUNT_POINT=$HOME/.local/state/nixos-config" \
   --setenv="TARGET_UID=$(id -u)" \
   --setenv="TARGET_GID=$(id -g)" \
