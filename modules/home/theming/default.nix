@@ -5,7 +5,6 @@
   inputs,
   ...
 }:
-with lib;
 let
   cfg = config.theming;
   fluent-dark = pkgs.stdenvNoCC.mkDerivation {
@@ -86,6 +85,7 @@ let
       VolumeBooster.enabled = true;
       YoutubeAdblock.enabled = true;
       BadgeAPI.enabled = true;
+      ReadAllNotificationsButton = true;
     };
     notifications = {
       timeout = 5000;
@@ -128,22 +128,22 @@ let
 in
 {
   options.theming = {
-    enable = mkEnableOption "theming stuff like cursor theme, icon theme and etc";
-    wallpaper = mkOption {
+    enable = lib.mkEnableOption "theming stuff like cursor theme, icon theme and etc";
+    wallpaper = lib.mkOption {
       description = "Wallpaper path";
       type = lib.types.path;
       defaultText = "../../../stuff/home/theming/wallpaper.png";
       default = ../../../stuff/home/theming/wallpaper.png;
       example = "../../../stuff/home/theming/wallpaper.jpg";
     };
-    cursor_size = mkOption {
+    cursor_size = lib.mkOption {
       description = "XCURSOR size";
       type = lib.types.int;
       default = 24;
     };
   };
 
-  config = mkIf cfg.enable {
+  config = lib.mkIf cfg.enable {
     xresources.properties = lib.mkForce null;
     programs.hyprtoolkit = {
       enable = true;
