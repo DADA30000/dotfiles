@@ -370,7 +370,6 @@ in
       defaultPackages = [ ];
       pathsToLink = extra-paths;
       systemPackages = system-package-list ++ [
-        pkgs.xdg-dbus-proxy
         rustHelpersPkg
       ];
     };

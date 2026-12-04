@@ -229,34 +229,106 @@ let
   '';
 
   portal-xdg-open = pkgs.writeShellScriptBin "xdg-open" ''
-    exec ${pkgs.systemd}/bin/busctl --user call \
-      org.freedesktop.portal.Desktop \
-      /org/freedesktop/portal/desktop \
-      org.freedesktop.portal.OpenURI \
-      OpenURI \
-      ssa{sv} "" "$1" 0
+    set -euo pipefail
+    uri="''${1:-}"
+    [ -n "$uri" ] || exit 1
+
+    gdbus_bin="${pkgs.glib.bin}/bin/gdbus"
+    open_local_file() {
+      local target="$1"
+      [ -e "$target" ] || exit 1
+      exec 3< "$target"
+      exec "$gdbus_bin" call --session \
+        --dest org.freedesktop.portal.Desktop \
+        --object-path /org/freedesktop/portal/desktop \
+        --method org.freedesktop.portal.OpenURI.OpenFile \
+        "" 3 "{}"
+    }
+
+    case "$uri" in
+      file://*)
+        path="''${uri#file://localhost}"
+        path="''${path#file://}"
+        path="''${path%%#*}"
+        path="''${path%%\?*}"
+        path="$(printf '%b' "$(printf '%s' "$path" | ${pkgs.gnused}/bin/sed -e 's/\\/\\\\/g' -e 's/%\([0-9a-fA-F]\{2\}\)/\\x\1/g')")"
+        open_local_file "$path"
+        ;;
+      *)
+        if [ -e "$uri" ]; then
+          open_local_file "$uri"
+        fi
+        case "$uri" in
+          [a-zA-Z]*:*)
+            exec "$gdbus_bin" call --session \
+              --dest org.freedesktop.portal.Desktop \
+              --object-path /org/freedesktop/portal/desktop \
+              --method org.freedesktop.portal.OpenURI.OpenURI \
+              "" "$uri" "{}"
+            ;;
+          *)
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
   '';
 
-  portal-files = pkgs.runCommand "portal-files" { } ''
-    mkdir -p $out/applications
+  portalExtraMimeTypes = lib.filter (s: s != "" && !(lib.hasInfix "*" s)) (
+    builtins.attrNames config.xdg.mimeApps.defaultApplications
+    ++ [
+      "x-scheme-handler/about"
+      "x-scheme-handler/file"
+      "x-scheme-handler/ftp"
+      "x-scheme-handler/ftps"
+      "x-scheme-handler/http"
+      "x-scheme-handler/https"
+      "x-scheme-handler/mailto"
+      "x-scheme-handler/unknown"
+    ]
+  );
 
-    cat > $out/applications/nixpak-portal.desktop <<EOF
-    [Desktop Entry]
-    Type=Application
-    Name=Nixpak Portal
-    Exec=${portal-xdg-open}/bin/xdg-open %u
-    MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/about;x-scheme-handler/unknown;
-    EOF
+  portal-files =
+    pkgs.runCommand "portal-files"
+      {
+        nativeBuildInputs = [
+          pkgs.desktop-file-utils
+          pkgs.python3
+        ];
+        extraMimeTypes = lib.concatStringsSep "\n" portalExtraMimeTypes;
+        passAsFile = [ "extraMimeTypes" ];
+      }
+      ''
+        mkdir -p "$out/applications"
+        python3 - "${pkgs.shared-mime-info}/share/mime/types" "$extraMimeTypesPath" "${portal-xdg-open}/bin/xdg-open" "$out" << 'PYEOF'
+        import os, sys
 
-    cat > $out/mimeapps.list <<EOF
-    [Default Applications]
-    text/html=nixpak-portal.desktop
-    x-scheme-handler/http=nixpak-portal.desktop
-    x-scheme-handler/https=nixpak-portal.desktop
-    x-scheme-handler/about=nixpak-portal.desktop
-    x-scheme-handler/unknown=nixpak-portal.desktop
-    EOF
-  '';
+        shared_path, extra_path, xdg_open, out_dir = sys.argv[1:5]
+        types = set()
+        for path in (shared_path, extra_path):
+            with open(path, "r") as f:
+                for line in f:
+                    t = line.strip()
+                    if t and "*" not in t:
+                        types.add(t)
+
+        sorted_types = sorted(types)
+        with open(os.path.join(out_dir, "applications", "nixpak-portal.desktop"), "w") as f:
+            f.write(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Nixpak Portal\n"
+                f"Exec={xdg_open} %u\n"
+                f"MimeType={';'.join(sorted_types)};\n"
+            )
+        with open(os.path.join(out_dir, "mimeapps.list"), "w") as f:
+            f.write("[Default Applications]\n")
+            for t in sorted_types:
+                f.write(f"{t}=nixpak-portal.desktop\n")
+        PYEOF
+        ln -s ../mimeapps.list "$out/applications/mimeapps.list"
+        update-desktop-database "$out/applications" 2>/dev/null
+      '';
 
   seccompActionType = lib.types.enum [
     "eperm"

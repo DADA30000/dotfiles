@@ -1479,7 +1479,35 @@ let
       };
     };
 
+  xdgUtilsPatched = pkgs.xdg-utils.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [
+      ../../../stuff/patches/xdg-utils-open-app2unit.patch
+    ];
+    passthru = old.passthru // {
+      solutions = map (
+        sol:
+        if sol.scripts == [ "bin/xdg-open" ] then
+          sol
+          // {
+            fake = sol.fake // {
+              external = sol.fake.external ++ [
+                "app2unit-wrapped"
+                "xdg-terminal-exec"
+              ];
+            };
+          }
+        else
+          sol
+      ) old.passthru.solutions;
+    };
+  });
+
   mergedPackages = [
+    [
+      xdgUtilsPatched
+      pkgs.xdg-utils
+      "xdg-utils-merged"
+    ]
     [
       pkgs.kdePackages.qtsvg
       pkgs.libsForQt5.qtsvg
@@ -1577,6 +1605,8 @@ in
   ];
 
   home.packages = allHomePackages;
+
+  rust-helpers.settings.bins.xdg_open = "${xdgUtilsPatched}/bin/xdg-open";
 
   home.sessionVariables.NIX_LD_LIBRARY_PATH = "${strictHomeEnv}/lib";
 

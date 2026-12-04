@@ -517,7 +517,6 @@ in
       pkgs.libnotify
       pkgs.winetricks
       pkgs.protontricks
-      pkgs.xdg-utils
       create-desktop-with-umu
       umu-run-wrapper
     ];

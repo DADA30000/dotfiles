@@ -1,0 +1,41 @@
+--- a/scripts/xdg-open.in	2026-12-04 21:19:08.958585154 +0300
++++ b/scripts/xdg-open.in	2026-12-04 21:19:08.973096594 +0300
+@@ -378,7 +378,15 @@
+                 args=$(( args - 1 ))
+             done
+             [ $replaced -eq 1 ] || set -- "$@" "${target:-$target_uri}"
+-            env "$command" "$@"
++            if command -v app2unit-wrapped >/dev/null 2>&1; then
++                if [ "$(get_key "${file}" "Terminal")" = "true" ] && command -v xdg-terminal-exec >/dev/null 2>&1; then
++                    app2unit-wrapped xdg-terminal-exec "$command" "$@"
++                else
++                    app2unit-wrapped "$command" "$@"
++                fi
++            else
++                env "$command" "$@"
++            fi
+             exit_success
+         fi
+     fi
+@@ -444,9 +452,19 @@
+             # URIs don't have IFS characters spaces anyway.
+             # shellcheck disable=SC2086,SC2091,SC2059
+             # All the scary things here are intentional
+-            has_single_argument $1 && $(printf "$browser" "$1")
++            has_single_argument $1 && {
++                if command -v app2unit-wrapped >/dev/null 2>&1; then
++                    app2unit-wrapped $(printf "$browser" "$1")
++                else
++                    $(printf "$browser" "$1")
++                fi
++            }
+         else
+-            $browser "$1"
++            if command -v app2unit-wrapped >/dev/null 2>&1; then
++                app2unit-wrapped $browser "$1"
++            else
++                $browser "$1"
++            fi
+         fi
+ 
+         if [ $? -eq 0 ]; then
