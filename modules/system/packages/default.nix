@@ -121,7 +121,7 @@ let
   # ---------------------------------------------------------------------------
   # Dynamic Script Handler Processing (stuff/system/packages)
   # Provides: run-exe, cgroup-executioner, hardware-control-daemon,
-  # update-cloudflare-dns, sandbox-migrator, landlock, u, neovide-term, etc.
+  # update-cloudflare-dns, sb-run, u, neovide-term, etc.
   # ---------------------------------------------------------------------------
   listDirs = listFiles;
   targetDirs = [ ../../../stuff/system/packages ];
@@ -325,7 +325,6 @@ let
   system-package-list = builtins.attrValues scripts;
 
   extra-paths = [
-    "/share/waywallen"
     "/share/zsh"
     "/share/xdg-desktop-portal"
     "/share/applications"

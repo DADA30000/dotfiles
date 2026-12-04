@@ -194,7 +194,7 @@ in
           cp -r $conf/* $out
           chmod u+w $out/qt5ct.conf
           ${pkgs.crudini}/bin/crudini --ini-options=nospace --set $out/qt5ct.conf Interface stylesheets "${config.xdg.configHome}/qt5ct/qss/kek.qss"
-          ${pkgs.crudini}/bin/crudini --ini-options=nospace --set $out/qt6ct.conf Appearance color_scheme_path "${config.xdg.dataHome}/color-schemes/Transparent.colors"
+          ${pkgs.crudini}/bin/crudini --ini-options=nospace --set $out/qt5ct.conf Appearance color_scheme_path "${config.xdg.configHome}/qt5ct/style-colors.conf"
         '';
         "qt6ct".source = pkgs.runCommand "qt6ct.conf" { conf = ../../../stuff/home/theming/qt6ct; } ''
           mkdir -p $out

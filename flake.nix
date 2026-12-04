@@ -121,22 +121,6 @@
       url = "github:DADA30000/AeroControlCenter";
       flake = false;
     };
-    waywallen-display = {
-      url = "github:waywallen/waywallen-display";
-      flake = false;
-    };
-    waywallen = {
-      url = "github:waywallen/waywallen";
-      flake = false;
-    };
-    waywallen-aur = {
-      url = "git+https://aur.archlinux.org/waywallen.git?ref=master";
-      flake = false;
-    };
-    open-wallpaper-engine = {
-      url = "github:waywallen/open-wallpaper-engine";
-      flake = false;
-    };
     btop = {
       url = "github:aristocratos/btop";
       flake = false;
@@ -171,7 +155,7 @@
     };
     split-monitor-workspaces = {
       url = "github:zjeffer/split-monitor-workspaces";
-      inputs.hyprland.follows = "hyprland";
+      flake = false;
     };
     firefox-addons = {
       url = "gitlab:rycee/nur-expressions?dir=pkgs/firefox-addons";
@@ -197,10 +181,6 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    hyprland = {
-      url = "github:hyprwm/Hyprland";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     pipewire-screenaudio = {
       url = "github:IceDBorn/pipewire-screenaudio";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -221,13 +201,6 @@
       inputs = {
         nixpkgs.follows = "nixpkgs";
         ndg.inputs.nixpkgs.follows = "nixpkgs";
-      };
-    };
-    nix-alien = {
-      url = "github:thiagokokada/nix-alien";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        nix-index-database.follows = "nix-index-database";
       };
     };
     zen-browser = {
