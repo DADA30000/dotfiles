@@ -85,7 +85,7 @@ let
       VolumeBooster.enabled = true;
       YoutubeAdblock.enabled = true;
       BadgeAPI.enabled = true;
-      ReadAllNotificationsButton = true;
+      ReadAllNotificationsButton.enabled = true;
     };
     notifications = {
       timeout = 5000;
