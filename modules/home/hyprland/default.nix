@@ -898,6 +898,7 @@ in
             ../../../stuff/patches/noctalia-bar-and-motion.patch
             ../../../stuff/patches/noctalia-ui-style.patch
             ../../../stuff/patches/noctalia-cpu-freq.patch
+            ../../../stuff/patches/noctalia-suppress-sound.patch
           ];
         });
         customPalettes.transparent-blue = {

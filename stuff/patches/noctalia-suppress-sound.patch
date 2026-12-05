@@ -1,0 +1,99 @@
+diff --git a/src/dbus/notification/kde_notification_client.cpp b/src/dbus/notification/kde_notification_client.cpp
+index 330f0cf..dde6b77 100644
+--- a/src/dbus/notification/kde_notification_client.cpp
++++ b/src/dbus/notification/kde_notification_client.cpp
+@@ -150,6 +150,7 @@ void KdeNotificationClient::onWatcherNotify(
+           .urgency = notification_dbus::notifyUrgencyFromHints(hints),
+           .timeout = normalizeNotifyExpireTimeout(timeout),
+           .transient = notification_dbus::notifyTransientFromHints(hints),
++          .suppressSound = notification_dbus::notifySuppressSoundFromHints(hints),
+           .actions = notification_dbus::sanitizeNotifyActions(actions),
+           .icon = notification_dbus::notifyIcon(appName, appIcon, hints),
+           .iconIsAppIcon = notification_dbus::notifyIconIsAppIcon(appIcon, hints),
+diff --git a/src/dbus/notification/notification_service.cpp b/src/dbus/notification/notification_service.cpp
+index d4d8821..933002b 100644
+--- a/src/dbus/notification/notification_service.cpp
++++ b/src/dbus/notification/notification_service.cpp
+@@ -236,6 +236,29 @@ namespace notification_dbus {
+     return false;
+   }
+ 
++  bool notifySuppressSoundFromHints(const std::map<std::string, sdbus::Variant>& hints) {
++    for (const char* key : {"suppress-sound", "suppress_sound"}) {
++      const auto it = hints.find(key);
++      if (it == hints.end()) {
++        continue;
++      }
++      const auto& val = it->second;
++      if (val.containsValueOfType<bool>()) {
++        return val.get<bool>();
++      }
++      if (val.containsValueOfType<std::uint8_t>()) {
++        return val.get<std::uint8_t>() != 0;
++      }
++      if (val.containsValueOfType<std::int32_t>()) {
++        return val.get<std::int32_t>() != 0;
++      }
++      if (val.containsValueOfType<std::uint32_t>()) {
++        return val.get<std::uint32_t>() != 0;
++      }
++    }
++    return false;
++  }
++
+   std::vector<std::string> sanitizeNotifyActions(const std::vector<std::string>& actions) {
+     std::vector<std::string> sanitized;
+     sanitized.reserve(actions.size() - (actions.size() % 2));
+@@ -443,6 +466,7 @@ namespace notification_dbus {
+             .timeout = timeout,
+             .origin = NotificationOrigin::External,
+             .transient = notifyTransientFromHints(hints),
++            .suppressSound = notifySuppressSoundFromHints(hints),
+             .actions = sanitizedActions,
+             .icon = notifyIcon(app_name, app_icon, hints),
+             .iconIsAppIcon = notifyIconIsAppIcon(app_icon, hints),
+diff --git a/src/dbus/notification/notification_service.h b/src/dbus/notification/notification_service.h
+index 05bf82d..f547dce 100644
+--- a/src/dbus/notification/notification_service.h
++++ b/src/dbus/notification/notification_service.h
+@@ -23,6 +23,7 @@ namespace notification_dbus {
+ 
+   Urgency notifyUrgencyFromHints(const std::map<std::string, sdbus::Variant>& hints);
+   bool notifyTransientFromHints(const std::map<std::string, sdbus::Variant>& hints);
++  bool notifySuppressSoundFromHints(const std::map<std::string, sdbus::Variant>& hints);
+   std::vector<std::string> sanitizeNotifyActions(const std::vector<std::string>& actions);
+   std::optional<std::string> notifyIcon(
+       const std::string& appName, const std::string& appIcon, const std::map<std::string, sdbus::Variant>& hints
+diff --git a/src/notification/notification_manager.cpp b/src/notification/notification_manager.cpp
+index 2ba4f62..7719776 100644
+--- a/src/notification/notification_manager.cpp
++++ b/src/notification/notification_manager.cpp
+@@ -273,6 +273,7 @@ uint32_t NotificationManager::addOrReplace(NotificationRequest request) {
+   const NotificationOrigin origin = request.origin;
+   NotificationDndPolicy dndPolicy = request.dndPolicy;
+   const bool transient = request.transient;
++  const bool suppressSound = request.suppressSound;
+   const bool persistInHistory = request.persistInHistory;
+   auto& actions = request.actions;
+   auto& icon = request.icon;
+@@ -465,7 +466,7 @@ uint32_t NotificationManager::addOrReplace(NotificationRequest request) {
+     }
+   }
+   const bool dndAllowsSound = !m_doNotDisturb || dndPolicy == NotificationDndPolicy::Bypass;
+-  if (dndAllowsSound && m_soundPlayer != nullptr && dispatch.playSound) {
++  if (dndAllowsSound && m_soundPlayer != nullptr && dispatch.playSound && !suppressSound) {
+     m_soundPlayer->play(SoundPlayer::kEventNotification);
+   }
+ 
+diff --git a/src/notification/notification_manager.h b/src/notification/notification_manager.h
+index 8dec3f3..892c606 100644
+--- a/src/notification/notification_manager.h
++++ b/src/notification/notification_manager.h
+@@ -62,6 +62,7 @@ struct NotificationRequest {
+   NotificationOrigin origin = NotificationOrigin::External;
+   NotificationDndPolicy dndPolicy = NotificationDndPolicy::Respect;
+   bool transient = false;
++  bool suppressSound = false;
+   // Internal notifications are toast-only by default; set this for one-shot alerts (calendar
+   // reminders) whose whole value is lost if the toast is missed.
+   bool persistInHistory = false;

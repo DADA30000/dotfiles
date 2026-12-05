@@ -6433,10 +6433,26 @@ fn register_wayland_security_context(cfg: &SandboxConfig, upstream_sock: &Path) 
     close_w
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct OfferSignature {
+    origin: Option<String>,
+    mimes: Vec<String>,
+}
+
 struct OfferState {
     kind: SelectionKind,
     is_dnd: bool,
     origin_app: Option<String>,
+    mimes: Vec<String>,
+}
+
+impl OfferState {
+    fn signature(&self) -> OfferSignature {
+        OfferSignature {
+            origin: self.origin_app.clone(),
+            mimes: self.mimes.clone(),
+        }
+    }
 }
 
 struct SourceState {
@@ -6463,6 +6479,18 @@ impl OneOffGrant {
     }
 }
 
+struct AwaitingFocusGrant {
+    sig: OfferSignature,
+    expires_at: Instant,
+    items: Vec<PendingPortalItem>,
+}
+
+impl AwaitingFocusGrant {
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+}
+
 #[derive(Default)]
 struct SelectionFilterState {
     active_offer: Option<u32>,
@@ -6470,6 +6498,7 @@ struct SelectionFilterState {
     held_notified_mimes: BTreeSet<String>,
     post_release: Option<OneOffGrant>,
     portal_grant: Option<OneOffGrant>,
+    awaiting_focus_grant: Option<AwaitingFocusGrant>,
 }
 
 impl SelectionFilterState {
@@ -6478,10 +6507,15 @@ impl SelectionFilterState {
         self.held_notified_mimes.clear();
         self.post_release = None;
         self.portal_grant = None;
+        self.awaiting_focus_grant = None;
     }
 }
 
 struct PendingPortalItem {
+    conn_id: u64,
+    kind: SelectionKind,
+    offer_id: u32,
+    sig: OfferSignature,
     frame: Vec<u8>,
     mime: String,
     fd: OwnedFd,
@@ -6489,17 +6523,16 @@ struct PendingPortalItem {
 
 struct PendingPortalBatch {
     req_id: u64,
-    offer_id: u32,
-    origin: Option<String>,
+    kind: SelectionKind,
+    sig: OfferSignature,
+    focus_left: bool,
+    latest_offers: HashMap<u64, u32>,
     items: Vec<PendingPortalItem>,
 }
 
 #[derive(Clone, Copy)]
 struct PortalDoneMsg {
     req_id: u64,
-    conn_id: u64,
-    kind: SelectionKind,
-    offer_id: u32,
     allowed: bool,
 }
 
@@ -6788,7 +6821,8 @@ struct WaylandRuntimeCtx {
     portal_done_tx: mpsc::Sender<PortalDoneMsg>,
     portal_done_efd: OwnedFd,
     next_portal_req: u64,
-    pending_portals: HashMap<(u64, SelectionKind), PendingPortalBatch>,
+    active_portal: Option<PendingPortalBatch>,
+    queued_portals: VecDeque<PendingPortalItem>,
 }
 
 impl WaylandRuntimeCtx {
@@ -6825,35 +6859,21 @@ impl WaylandRuntimeCtx {
         }
     }
 
-    fn cancel_pending_portal(&mut self, conn_id: u64, kind: SelectionKind) {
-        self.pending_portals.remove(&(conn_id, kind));
-    }
-
-    fn enqueue_portal_request(
-        &mut self,
-        conn_id: u64,
-        kind: SelectionKind,
-        offer_id: u32,
-        origin: Option<String>,
-        item: PendingPortalItem,
-    ) {
-        if let Some(batch) = self.pending_portals.get_mut(&(conn_id, kind)) {
-            if batch.offer_id == offer_id {
-                batch.items.push(item);
-                return;
-            }
-            self.pending_portals.remove(&(conn_id, kind));
-        }
-
+    fn spawn_portal_batch(&mut self, item: PendingPortalItem) {
         self.next_portal_req += 1;
         let req_id = self.next_portal_req;
-        let batch = PendingPortalBatch {
+        let kind = item.kind;
+        let sig = item.sig.clone();
+        let mut latest_offers = HashMap::new();
+        latest_offers.insert(item.conn_id, item.offer_id);
+        self.active_portal = Some(PendingPortalBatch {
             req_id,
-            offer_id,
-            origin,
+            kind,
+            sig,
+            focus_left: false,
+            latest_offers,
             items: vec![item],
-        };
-        self.pending_portals.insert((conn_id, kind), batch);
+        });
 
         let tx = self.portal_done_tx.clone();
         let efd = self.portal_done_efd.as_raw_fd();
@@ -6865,16 +6885,26 @@ impl WaylandRuntimeCtx {
         };
         thread::spawn(move || {
             let allowed = run_clipboard_access_dialog(&gdbus, &app_id, req_id, kind_label);
-            let _ = tx.send(PortalDoneMsg {
-                req_id,
-                conn_id,
-                kind,
-                offer_id,
-                allowed,
-            });
+            let _ = tx.send(PortalDoneMsg { req_id, allowed });
             let val = 1u64.to_ne_bytes();
             let _ = unsafe { write(efd, val.as_ptr().cast(), val.len()) };
         });
+    }
+
+    fn enqueue_portal_request(&mut self, item: PendingPortalItem) {
+        if let Some(ref mut batch) = self.active_portal {
+            if batch.kind == item.kind && batch.sig == item.sig {
+                batch
+                    .latest_offers
+                    .entry(item.conn_id)
+                    .or_insert(item.offer_id);
+                batch.items.push(item);
+            } else {
+                self.queued_portals.push_back(item);
+            }
+            return;
+        }
+        self.spawn_portal_batch(item);
     }
 }
 
@@ -6943,18 +6973,76 @@ fn run_clipboard_notify_worker(notify_bin: &Path, rx: &mpsc::Receiver<ClipboardN
     }
 }
 
+fn dispatch_grant_items(
+    conn: &mut WaylandClientConn,
+    ctx: &WaylandRuntimeCtx,
+    kind: SelectionKind,
+    live_offer_id: u32,
+    origin: Option<String>,
+    items: Vec<PendingPortalItem>,
+) {
+    let mut grant = OneOffGrant::new(live_offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
+    let mut forwarded_any = false;
+    for mut item in items {
+        item.frame[0..4].copy_from_slice(&live_offer_id.to_ne_bytes());
+        if grant.used_mimes.insert(item.mime) {
+            conn.upstream.queue_msg(&item.frame, vec![item.fd]);
+            forwarded_any = true;
+        }
+    }
+    conn.selection_mut(kind).portal_grant = Some(grant);
+    if forwarded_any {
+        ctx.emit_notify(kind, ClipboardNotifyCategory::Portal, origin);
+    }
+}
+
 fn handle_selection_change(
     conn: &mut WaylandClientConn,
     ctx: &mut WaylandRuntimeCtx,
     kind: SelectionKind,
     new_offer: Option<u32>,
 ) {
+    let new_sig = new_offer.and_then(|id| conn.offers.get(&id).map(OfferState::signature));
+
+    if let Some(ref mut batch) = ctx.active_portal
+        && batch.kind == kind
+    {
+        if let Some(new_id) = new_offer
+            && batch.focus_left
+            && new_sig.as_ref() == Some(&batch.sig)
+        {
+            batch.latest_offers.insert(conn.id, new_id);
+            let sel = conn.selection_mut(kind);
+            sel.clear_unlocks();
+            sel.active_offer = Some(new_id);
+            return;
+        }
+        if batch.latest_offers.contains_key(&conn.id) {
+            ctx.active_portal = None;
+        }
+    }
+
+    let awaiting = conn.selection_mut(kind).awaiting_focus_grant.take();
+    if let Some(aw) = awaiting
+        && !aw.is_expired()
+        && let Some(new_id) = new_offer
+        && new_sig.as_ref() == Some(&aw.sig)
+    {
+        let origin = aw.sig.origin.clone();
+        let sel = conn.selection_mut(kind);
+        sel.clear_unlocks();
+        sel.active_offer = Some(new_id);
+        dispatch_grant_items(conn, ctx, kind, new_id, origin, aw.items);
+        return;
+    }
+
     let sel = conn.selection_mut(kind);
     if sel.active_offer != new_offer {
         sel.clear_unlocks();
         sel.active_offer = new_offer;
-        ctx.cancel_pending_portal(conn.id, kind);
     }
+    ctx.queued_portals
+        .retain(|it| it.conn_id != conn.id || it.kind != kind || Some(it.offer_id) == new_offer);
 }
 
 fn try_grant_once(grant_slot: &mut Option<OneOffGrant>, offer_id: u32, mime: &str) -> Option<bool> {
@@ -6984,6 +7072,7 @@ fn authorize_receive(
         return;
     };
     let kind = info.kind;
+    let sig = info.signature();
     let origin = info.origin_app.clone();
     let mime = read_wl_str(&frame, 8).map_or_else(String::new, |(s, _)| s);
 
@@ -7032,13 +7121,15 @@ fn authorize_receive(
             return;
         }
         if sel.active_offer == Some(offer_id) {
-            ctx.enqueue_portal_request(
-                conn.id,
+            ctx.enqueue_portal_request(PendingPortalItem {
+                conn_id: conn.id,
                 kind,
                 offer_id,
-                origin,
-                PendingPortalItem { frame, mime, fd },
-            );
+                sig,
+                frame,
+                mime,
+                fd,
+            });
             return;
         }
         drop(fd);
@@ -7157,6 +7248,7 @@ fn process_s2c_frame(
                     kind: SelectionKind::Clipboard,
                     is_dnd: false,
                     origin_app: None,
+                    mimes: Vec::new(),
                 },
             );
         } else if Some(new_iface) == ctx.proto.known.primary_offer {
@@ -7166,6 +7258,7 @@ fn process_s2c_frame(
                     kind: SelectionKind::Primary,
                     is_dnd: false,
                     origin_app: None,
+                    mimes: Vec::new(),
                 },
             );
         }
@@ -7187,13 +7280,16 @@ fn process_s2c_frame(
     } else if (iface_id == k.wl_data_offer && opcode == WL_DATA_OFFER_EV_OFFER)
         || (iface_id == k.primary_offer && opcode == ZWP_PRIMARY_OFFER_EV_OFFER)
     {
-        if let Some((mime, _)) = read_wl_str(frame, 8)
-            && let Some(origin) = mime.strip_prefix(SB_ORIGIN_PREFIX)
-        {
-            if let Some(offer) = conn.offers.get_mut(&obj_id) {
-                offer.origin_app = Some(origin.to_string());
+        if let Some((mime, _)) = read_wl_str(frame, 8) {
+            if let Some(origin) = mime.strip_prefix(SB_ORIGIN_PREFIX) {
+                if let Some(offer) = conn.offers.get_mut(&obj_id) {
+                    offer.origin_app = Some(origin.to_string());
+                }
+                return;
             }
-            return;
+            if let Some(offer) = conn.offers.get_mut(&obj_id) {
+                offer.mimes.push(mime);
+            }
         }
     } else if iface_id == k.wl_data_device && opcode == WL_DATA_DEVICE_EV_ENTER {
         if let Some(offer_id) = read_wl_u32(frame, 24)
@@ -7235,7 +7331,7 @@ fn process_s2c_frame(
 
 fn handle_keyboard_event(
     conn: &mut WaylandClientConn,
-    ctx: &WaylandRuntimeCtx,
+    ctx: &mut WaylandRuntimeCtx,
     opcode: u16,
     frame: &[u8],
     fd: Option<RawFd>,
@@ -7253,6 +7349,11 @@ fn handle_keyboard_event(
             conn.pressed_keys.clear();
             conn.mods_depressed = 0;
             conn.recompute_combo_state(ctx);
+            if let Some(ref mut batch) = ctx.active_portal
+                && batch.kind == SelectionKind::Clipboard
+            {
+                batch.focus_left = true;
+            }
         }
         WL_KEYBOARD_EV_KEY => {
             if let (Some(key), Some(state)) = (read_wl_u32(frame, 16), read_wl_u32(frame, 20)) {
@@ -7276,7 +7377,7 @@ fn handle_keyboard_event(
 
 fn handle_pointer_event(
     conn: &mut WaylandClientConn,
-    ctx: &WaylandRuntimeCtx,
+    ctx: &mut WaylandRuntimeCtx,
     opcode: u16,
     frame: &[u8],
 ) {
@@ -7284,6 +7385,11 @@ fn handle_pointer_event(
         WL_POINTER_EV_LEAVE => {
             conn.pressed_buttons.clear();
             conn.recompute_combo_state(ctx);
+            if let Some(ref mut batch) = ctx.active_portal
+                && batch.kind == SelectionKind::Primary
+            {
+                batch.focus_left = true;
+            }
         }
         WL_POINTER_EV_BUTTON => {
             if let (Some(button), Some(state)) = (read_wl_u32(frame, 16), read_wl_u32(frame, 20)) {
@@ -7360,40 +7466,78 @@ fn handle_portal_done(
     ctx: &mut WaylandRuntimeCtx,
     epoll: &Epoll,
 ) {
-    let Some(batch) = ctx.pending_portals.get(&(msg.conn_id, msg.kind)) else {
+    let Some(batch) = ctx.active_portal.as_ref() else {
         return;
     };
-    if batch.req_id != msg.req_id || batch.offer_id != msg.offer_id {
+    if batch.req_id != msg.req_id {
         return;
     }
-    let Some(batch) = ctx.pending_portals.remove(&(msg.conn_id, msg.kind)) else {
+    let Some(batch) = ctx.active_portal.take() else {
         return;
     };
-    let Some(conn) = conns.get_mut(&msg.conn_id) else {
-        return;
-    };
-    let origin = batch.origin;
-    let is_active = conn.selection_mut(msg.kind).active_offer == Some(msg.offer_id);
-    if !msg.allowed || !is_active {
+
+    if msg.allowed {
+        let mut by_conn: HashMap<u64, Vec<PendingPortalItem>> = HashMap::new();
+        for item in batch.items {
+            by_conn.entry(item.conn_id).or_default().push(item);
+        }
+        let kind = batch.kind;
+        for (cid, items) in by_conn {
+            let Some(conn) = conns.get_mut(&cid) else {
+                continue;
+            };
+            let orig_offer = items.first().map_or(0, |it| it.offer_id);
+            let target_offer = batch.latest_offers.get(&cid).copied();
+            let can_send_now = match target_offer {
+                Some(live_id) if live_id != orig_offer => Some(live_id),
+                Some(live_id) if !batch.focus_left => Some(live_id),
+                _ => None,
+            };
+            if let Some(live_id) = can_send_now
+                && conn.selection_mut(kind).active_offer == Some(live_id)
+            {
+                dispatch_grant_items(conn, ctx, kind, live_id, batch.sig.origin.clone(), items);
+                let _ = conn.upstream.flush_out();
+                epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
+            } else if batch.focus_left && target_offer == Some(orig_offer) {
+                let wait_ms = ctx.cfg.self_cfg.portal.timeout_ms.max(2000);
+                conn.selection_mut(kind).awaiting_focus_grant = Some(AwaitingFocusGrant {
+                    sig: batch.sig.clone(),
+                    expires_at: Instant::now() + Duration::from_millis(wait_ms),
+                    items,
+                });
+            } else {
+                drop(items);
+                ctx.emit_notify(
+                    kind,
+                    ClipboardNotifyCategory::Blocked,
+                    batch.sig.origin.clone(),
+                );
+            }
+        }
+    } else {
         drop(batch.items);
-        ctx.emit_notify(msg.kind, ClipboardNotifyCategory::Blocked, origin);
-        return;
+        ctx.emit_notify(
+            batch.kind,
+            ClipboardNotifyCategory::Blocked,
+            batch.sig.origin,
+        );
     }
 
-    let mut grant = OneOffGrant::new(msg.offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
-    let mut forwarded_any = false;
-    for item in batch.items {
-        if grant.used_mimes.insert(item.mime) {
-            conn.upstream.queue_msg(&item.frame, vec![item.fd]);
-            forwarded_any = true;
+    while let Some(next_item) = ctx.queued_portals.pop_front() {
+        let Some(conn) = conns.get_mut(&next_item.conn_id) else {
+            continue;
+        };
+        if conn.selection_mut(next_item.kind).active_offer != Some(next_item.offer_id) {
+            continue;
+        }
+        authorize_receive(conn, ctx, next_item.offer_id, next_item.frame, next_item.fd);
+        let _ = conn.upstream.flush_out();
+        epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
+        if ctx.active_portal.is_some() {
+            break;
         }
     }
-    conn.selection_mut(msg.kind).portal_grant = Some(grant);
-    if forwarded_any {
-        ctx.emit_notify(msg.kind, ClipboardNotifyCategory::Portal, origin);
-    }
-    let _ = conn.upstream.flush_out();
-    epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
 }
 
 fn close_wayland_conn(
@@ -7412,8 +7556,11 @@ fn close_wayland_conn(
         epoll.del_and_close(ufd);
         drop(conn);
     }
-    ctx.cancel_pending_portal(conn_id, SelectionKind::Clipboard);
-    ctx.cancel_pending_portal(conn_id, SelectionKind::Primary);
+    if let Some(ref mut batch) = ctx.active_portal {
+        batch.items.retain(|it| it.conn_id != conn_id);
+        batch.latest_offers.remove(&conn_id);
+    }
+    ctx.queued_portals.retain(|it| it.conn_id != conn_id);
 }
 
 struct WaylandProxyHandle {
@@ -7644,7 +7791,8 @@ fn start_wayland_proxy(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<Wayl
         portal_done_tx,
         portal_done_efd,
         next_portal_req: 0,
-        pending_portals: HashMap::new(),
+        active_portal: None,
+        queued_portals: VecDeque::new(),
     };
     let upstream_sock = paths.wayland_upstream_sock.clone();
 

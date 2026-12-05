@@ -137,7 +137,7 @@ request_access_dialog (WpMicPortalPlugin *self,
           &opts),
       G_VARIANT_TYPE ("(ua{sv})"),
       G_DBUS_CALL_FLAGS_NONE,
-      120000,
+      -1,
       NULL,
       on_access_dialog_done,
       rd);
