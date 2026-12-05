@@ -496,9 +496,10 @@ vim.api.nvim_create_autocmd({ "TextChangedT", "TextChanged" }, {
 			if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
 				local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
 				local win_h = vim.api.nvim_win_get_height(win)
+				local mode_str = (win == vim.api.nvim_get_current_win()) and vim.api.nvim_get_mode().mode or ""
 				local is_at_bottom = (
-					view.topline >= line_count - win_h
-					or (win == vim.api.nvim_get_current_win() and vim.fn.mode() == "t")
+					mode_str == "t"
+					or (view.topline > line_count - win_h and not mode_str:match("[vV\22]"))
 				)
 				win_views[win] = { view = view, is_at_bottom = is_at_bottom, win_h = win_h }
 			end

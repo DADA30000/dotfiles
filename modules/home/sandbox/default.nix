@@ -140,13 +140,6 @@ let
     ];
   });
 
-  way-secure-pkg = pkgs.rustPlatform.buildRustPackage {
-    pname = "way-secure";
-    version = "unstable";
-    src = inputs.way-secure;
-    cargoLock.lockFile = "${inputs.way-secure}/Cargo.lock";
-  };
-
   pw-portal-shim-pkg = pkgs.stdenv.mkDerivation {
     pname = "pw-portal-shim";
     version = "1.0.0";
@@ -225,6 +218,74 @@ let
     }
     with open(sys.argv[3], "w") as out:
         json.dump(data, out, sort_keys=True)
+    EOF
+  '';
+
+  waylandProtocolsJson = pkgs.runCommand "sb-wayland-protocols.json" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    python3 - "${pkgs.wayland.src}" "${pkgs.wayland-protocols}/share/wayland-protocols" "${pkgs.hyprland-protocols}/share/hyprland-protocols" "$out" << 'EOF'
+    import json, os, sys, tarfile, xml.etree.ElementTree as ET
+
+    wayland_tar, wp_dir, hp_dir, out_path = sys.argv[1:5]
+    xml_docs = []
+    with tarfile.open(wayland_tar) as tf:
+        for m in tf.getmembers():
+            if m.name.endswith("/protocol/wayland.xml"):
+                xml_docs.append(ET.fromstring(tf.extractfile(m).read()))
+                break
+
+    for root_dir in (wp_dir, hp_dir):
+        if os.path.isdir(root_dir):
+            for cur, _, files in sorted(os.walk(root_dir)):
+                for fn in sorted(files):
+                    if fn.endswith(".xml"):
+                        xml_docs.append(ET.parse(os.path.join(cur, fn)).getroot())
+
+    def encode_msg(msg):
+        flags = "D" if msg.attrib.get("type") == "destructor" else ""
+        parts = []
+        for arg in msg.findall("arg"):
+            t = arg.attrib["type"]
+            if t in ("int", "uint", "fixed", "object"):
+                parts.append("4")
+            elif t == "string":
+                parts.append("s")
+            elif t == "array":
+                parts.append("a")
+            elif t == "fd":
+                parts.append("h")
+            elif t == "new_id":
+                iface = arg.attrib.get("interface", "")
+                parts.append(f"n:{iface}" if iface else "N")
+            else:
+                raise ValueError(f"Unknown arg type {t}")
+        return f"{flags}|{','.join(parts)}"
+
+    ifaces = {}
+    for root in xml_docs:
+        for iface in root.findall("interface"):
+            name = iface.attrib["name"]
+            if name in ifaces:
+                continue
+            ifaces[name] = {
+                "req": [encode_msg(r) for r in iface.findall("request")],
+                "ev": [encode_msg(e) for e in iface.findall("event")],
+            }
+
+    ifaces.setdefault("wl_drm", {
+        "req": ["|4", "|n:wl_buffer,4,4,4,4,4", "|n:wl_buffer,4,4,4,4,4,4,4,4,4,4", "|n:wl_buffer,h,4,4,4,4,4,4,4,4,4"],
+        "ev": ["|s", "|4", "|", "|4"],
+    })
+    ifaces.setdefault("org_kde_kwin_server_decoration_manager", {
+        "req": ["|n:org_kde_kwin_server_decoration,4"],
+        "ev": ["|4"],
+    })
+    ifaces.setdefault("org_kde_kwin_server_decoration", {
+        "req": ["D|", "|4"],
+        "ev": ["|4"],
+    })
+
+    with open(out_path, "w") as out:
+        json.dump({"interfaces": ifaces}, out, separators=(",", ":"), sort_keys=True)
     EOF
   '';
 
@@ -347,6 +408,153 @@ let
     "notify_log"
   ];
 
+  notifyUrgencyType = lib.types.enum [
+    "low"
+    "normal"
+    "critical"
+  ];
+
+  mkNotifySettingsType =
+    defaults:
+    lib.types.submodule {
+      options = {
+        urgency = lib.mkOption {
+          type = notifyUrgencyType;
+          default = defaults.urgency;
+          description = "Notification urgency level (low, normal, critical).";
+        };
+        timeout_ms = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = defaults.timeout_ms;
+          description = "Notification timeout in milliseconds (0 uses daemon default).";
+        };
+        sound = lib.mkOption {
+          type = lib.types.bool;
+          default = defaults.sound;
+          description = "Allow notification sound (false sets suppress-sound=true).";
+        };
+      };
+    };
+
+  mkClipboardFilterType =
+    defaults:
+    lib.types.submodule {
+      options = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = defaults.enable;
+          description = "Enable Wayland clipboard and primary-selection filtering.";
+        };
+        notify = lib.mkOption {
+          type = lib.types.submodule {
+            options = {
+              enable = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.enable;
+                description = "Enable desktop notifications for Wayland clipboard reads.";
+              };
+              urgency = lib.mkOption {
+                type = notifyUrgencyType;
+                default = defaults.notify.urgency;
+                description = "Notification urgency level (low, normal, critical).";
+              };
+              timeout_ms = lib.mkOption {
+                type = lib.types.ints.unsigned;
+                default = defaults.notify.timeout_ms;
+                description = "Notification timeout in milliseconds (0 uses daemon default).";
+              };
+              sound = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.sound;
+                description = "Allow notification sound (false sets suppress-sound=true).";
+              };
+              external = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.external;
+                description = "Notify when reading un-gated external clipboard data (when self.enable is false).";
+              };
+              blocked = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.blocked;
+                description = "Notify when a clipboard read attempt is blocked.";
+              };
+              portal = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.portal;
+                description = "Notify when an external clipboard read is approved via portal.";
+              };
+              key_combo = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.key_combo;
+                description = "Notify when an external clipboard read is unlocked via key_combo.";
+              };
+              self = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.notify.self;
+                description = "Notify when reading clipboard data copied by the same app_id.";
+              };
+            };
+          };
+          default = { };
+          description = "Clipboard read notification policy and formatting.";
+        };
+        self = lib.mkOption {
+          type = lib.types.submodule {
+            options = {
+              enable = lib.mkOption {
+                type = lib.types.bool;
+                default = defaults.self.enable;
+                description = "Restrict reads by default to offers tagged with the same app_id.";
+              };
+              portal = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = defaults.self.portal.enable;
+                      description = "Prompt via XDG AccessDialog portal for unauthorized clipboard reads.";
+                    };
+                    timeout_ms = lib.mkOption {
+                      type = lib.types.ints.unsigned;
+                      default = defaults.self.portal.timeout_ms;
+                      description = "One-off paste and distinct-MIME drain timeout in milliseconds after portal approval.";
+                    };
+                  };
+                };
+                default = { };
+                description = "Portal prompt fallback configuration under self isolation.";
+              };
+              key_combo = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = defaults.self.key_combo.enable;
+                      description = "Unlock external clipboard reads when a matching input combo is triggered inside the proxy.";
+                    };
+                    combos = lib.mkOption {
+                      type = lib.types.listOf lib.types.str;
+                      default = defaults.self.key_combo.combos;
+                      description = "Keyboard/mouse combinations that unlock clipboard reads (e.g. \"Ctrl + V\", \"MouseMiddle\").";
+                    };
+                    timeout_ms = lib.mkOption {
+                      type = lib.types.ints.unsigned;
+                      default = defaults.self.key_combo.timeout_ms;
+                      description = "Post-release 1-paste and distinct-MIME drain timeout in milliseconds.";
+                    };
+                  };
+                };
+                default = { };
+                description = "In-proxy keyboard/mouse combo unlock configuration.";
+              };
+            };
+          };
+          default = { };
+          description = "Self-clipboard isolation and unlock rules.";
+        };
+      };
+    };
+
   seccompFieldDescriptions = {
     timestamp = "Include UTC timestamp.";
     app_id = "Include application ID.";
@@ -460,13 +668,26 @@ let
           description = "Network isolation mode.";
         };
         wayland = lib.mkOption {
-          type = lib.types.enum [
-            "off"
-            "sandboxed"
-            "passthrough"
-          ];
-          default = "sandboxed";
-          description = "Wayland display access mode.";
+          type = lib.types.submodule {
+            options = {
+              mode = lib.mkOption {
+                type = lib.types.enum [
+                  "off"
+                  "sandboxed"
+                  "passthrough"
+                ];
+                default = "sandboxed";
+                description = "Wayland display access mode.";
+              };
+              clipboard_filter = lib.mkOption {
+                type = mkClipboardFilterType cfg.wayland.clipboard_filter;
+                default = { };
+                description = "Wayland clipboard and primary-selection filtering configuration.";
+              };
+            };
+          };
+          default = { };
+          description = "Wayland display and clipboard filter configuration.";
         };
         x11 = lib.mkOption {
           type = lib.types.enum [
@@ -650,6 +871,11 @@ let
                 type = seccompNotifyType;
                 default = cfg.seccomp.notify;
                 description = "Default reporting mode for blocked syscalls (none, log, notify, notify_log; defaults to sandboxing.seccomp.notify).";
+              };
+              notify_settings = lib.mkOption {
+                type = mkNotifySettingsType cfg.seccomp.notify_settings;
+                default = { };
+                description = "Desktop notification settings for seccomp alerts.";
               };
               fields = lib.mkOption {
                 type = mkSeccompFieldsType cfg.seccomp.fields;
@@ -837,6 +1063,11 @@ let
           default = "$XDG_DATA_HOME/sb-run/syscalls.json";
           description = "Path to the syscall number table JSON.";
         };
+        wayland_protocols_file = lib.mkOption {
+          type = lib.types.str;
+          default = "$XDG_DATA_HOME/sb-run/wayland-protocols.json";
+          description = "Path to the Wayland protocol wire-signature table JSON.";
+        };
         fhs_env = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
@@ -861,11 +1092,11 @@ let
   baseSandboxConfig = {
     singbox_config = "${config.xdg.dataHome}/sb-run/sing-box.json";
     syscalls_file = "${config.xdg.dataHome}/sb-run/syscalls.json";
+    wayland_protocols_file = "${config.xdg.dataHome}/sb-run/wayland-protocols.json";
     bins = {
       bwrap = "${staticBwrap}/bin/bwrap";
       sb_executor = "/run/current-system/sw/bin/sb-executor";
       dbus_proxy = "${staticDbusProxy}/bin/xdg-dbus-proxy";
-      way_secure = "${way-secure-pkg}/bin/way-secure";
       pasta = "${pasta-pkg}/bin/pasta";
       xwayland_satellite = "${pkgs.xwayland-satellite}/bin/xwayland-satellite";
       singbox = "${sing-box-lite}/bin/sing-box";
@@ -874,6 +1105,7 @@ let
       systemctl = "${pkgs.systemd}/bin/systemctl";
       vpnify = "/run/wrappers/bin/vpnify";
       notify_send = "${pkgs.libnotify}/bin/notify-send";
+      gdbus = "${pkgs.glib.bin}/bin/gdbus";
       neovide = "neovide";
       pw_v4l2 = "${pw-portal-shim-pkg}/bin/pw-portal-v4l2";
     };
@@ -1765,10 +1997,51 @@ in
         default = "notify";
         description = "Global default seccomp reporting mode for blocked syscalls (none, log, notify, notify_log).";
       };
+      notify_settings = lib.mkOption {
+        type = mkNotifySettingsType {
+          urgency = "critical";
+          timeout_ms = 0;
+          sound = true;
+        };
+        default = { };
+        description = "Global default notification settings for seccomp alerts.";
+      };
       fields = lib.mkOption {
         type = mkSeccompFieldsType (lib.mapAttrs (_: _: true) seccompFieldDescriptions);
         default = { };
         description = "Global default fields included in seccomp logs and desktop notifications.";
+      };
+    };
+    wayland = {
+      clipboard_filter = lib.mkOption {
+        type = mkClipboardFilterType {
+          enable = true;
+          notify = {
+            enable = true;
+            urgency = "low";
+            timeout_ms = 2000;
+            sound = false;
+            external = true;
+            blocked = true;
+            portal = false;
+            key_combo = false;
+            self = false;
+          };
+          self = {
+            enable = true;
+            portal = {
+              enable = true;
+              timeout_ms = 5000;
+            };
+            key_combo = {
+              enable = true;
+              combos = [ "Ctrl + V" ];
+              timeout_ms = 5000;
+            };
+          };
+        };
+        default = { };
+        description = "Global default Wayland clipboard and primary-selection filtering configuration.";
       };
     };
   };
@@ -1788,12 +2061,12 @@ in
       home.packages = [
         staticBwrap
         pasta-pkg
-        way-secure-pkg
         pw-portal-shim-pkg
       ];
       xdg.dataFile = {
         "sb-run/config.json".source = sbRunConfigFile;
         "sb-run/syscalls.json".source = syscallsJson;
+        "sb-run/wayland-protocols.json".source = waylandProtocolsJson;
         "sb-run/sing-box.json".source = sing-box-sandbox-config;
       };
     })

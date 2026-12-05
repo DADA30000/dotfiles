@@ -62,7 +62,7 @@ let
     package = aistudio2apiPkg;
     network = "sandboxed";
     gpu = true;
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     bridges = [
       "to:127.0.0.1:2048"
       "from:127.0.0.1:2080"
@@ -98,7 +98,7 @@ let
     package = geminiWeb2ApiPkg;
     network = "sandboxed";
     gpu = true;
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     x11 = "sandboxed";
     dbus.owns = [ "com.mag1cfall.gemini-web2api.*" ];
     bridges = [
@@ -128,7 +128,7 @@ let
     package = antigravity2apiPkg;
     network = "sandboxed";
     gpu = true;
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     x11 = "sandboxed";
     bridges = [
       "to:127.0.0.1:8017"
@@ -156,7 +156,7 @@ let
     appId = "org.prismlauncher.PrismLauncher";
     network = "singbox";
     pulse = "sandboxed";
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     x11 = "sandboxed";
     gpu = true;
     dbus.talks = [ "com.feralinteractive.GameMode" ];
@@ -191,7 +191,7 @@ let
     pulse = "sandboxed";
     microphone = "portal";
     stream_audio = "portal";
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     gpu = true;
     webcam = "portal";
     share_pid = true;
@@ -243,7 +243,7 @@ let
     network = "sandboxed";
     pulse = "passthrough";
     pipewire = "passthrough";
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     gpu = true;
     package = sounduxPkg;
     binds = {
@@ -258,7 +258,7 @@ let
     pulse = "sandboxed";
     microphone = "portal";
     stream_audio = "portal";
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     gpu = true;
     webcam = "portal";
     dbus.owns = [
@@ -284,7 +284,7 @@ let
   enteAuthSandbox = mkSandbox {
     appId = "io.ente.auth";
     network = "sandboxed";
-    wayland = "sandboxed";
+    wayland.mode = "sandboxed";
     gpu = true;
     dbus.owns = [ "io.ente.auth" ];
     package = pkgs.ente-auth;
@@ -333,7 +333,7 @@ let
         network = "sandboxed";
         pulse = "sandboxed";
         gpu = true;
-        wayland = "sandboxed";
+        wayland.mode = "sandboxed";
         landlock = false;
         tmp = "passthrough";
         shm = "passthrough";

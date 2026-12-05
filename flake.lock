@@ -1115,7 +1115,6 @@
         "steam-app-id-list": "steam-app-id-list",
         "uv2nix": "uv2nix",
         "vencord": "vencord",
-        "way-secure": "way-secure",
         "zapret-flowseal": "zapret-flowseal",
         "zen-browser": "zen-browser",
         "zfs": "zfs"
@@ -1413,22 +1412,6 @@
         "owner": "Vendicated",
         "repo": "Vencord",
         "type": "github"
-      }
-    },
-    "way-secure": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1787081469,
-        "narHash": "sha256-fyoSNS2R+Pr8xQEUj7rkFKCfrQ95VeH+nwaLCLNNfpw=",
-        "owner": "~whynothugo",
-        "repo": "way-secure",
-        "rev": "51ff3bb4f30305e698d95d8d0dfcb79982f602b6",
-        "type": "sourcehut"
-      },
-      "original": {
-        "owner": "~whynothugo",
-        "repo": "way-secure",
-        "type": "sourcehut"
       }
     },
     "zapret-flowseal": {

@@ -55,7 +55,7 @@ in
         network = "singbox";
         pulse = "sandboxed";
         gpu = true;
-        wayland = "sandboxed";
+        wayland.mode = "sandboxed";
         x11 = "sandboxed";
         portals = false;
         flatpak_portal = true;

@@ -24,6 +24,11 @@ struct SbDbusSection {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct SbWaylandSection {
+    mode: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct SbSeccompSection {
     enable: bool,
     action: String,
@@ -39,7 +44,7 @@ fn default_off() -> String {
 #[derive(Clone, Debug, Deserialize)]
 struct SbConfigFile {
     network: String,
-    wayland: String,
+    wayland: SbWaylandSection,
     x11: String,
     pulse: String,
     pipewire: String,
@@ -241,7 +246,7 @@ impl SbRunConfig {
 
         Ok(Self {
             network: parsed.network,
-            wayland: parsed.wayland,
+            wayland: parsed.wayland.mode,
             x11: parsed.x11,
             pulse: parsed.pulse,
             pipewire: parsed.pipewire,
@@ -1678,7 +1683,7 @@ fn attach_display_and_audio_combos(
         let (wl_box, wl) = create_labelled_combo(
             "Wayland:",
             &[
-                ("sandboxed", "Изолированный (way-secure)"),
+                ("sandboxed", "Изолированный (sb-run proxy)"),
                 ("passthrough", "Прямой (хост)"),
                 ("off", "Отключен"),
             ],

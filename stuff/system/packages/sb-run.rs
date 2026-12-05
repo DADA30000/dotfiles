@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::env;
 use std::ffi::{CString, c_void};
 use std::fmt::Write as _;
@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const IPC_MAGIC: [u8; 4] = *b"SBEX";
 const IPC_VERSION: u16 = 1;
@@ -71,10 +72,16 @@ const SYS_PIDFD_OPEN: i64 = 434;
 const SO_PEERCRED: i32 = 17;
 const EPOLL_CTL_ADD: i32 = 1;
 const EPOLL_CTL_DEL: i32 = 2;
+const EPOLL_CTL_MOD: i32 = 3;
 const EPOLLIN: u32 = 1;
 const EPOLLPRI: u32 = 0x0002;
+const EPOLLOUT: u32 = 0x0004;
 const EPOLLERR: u32 = 0x0008;
 const EPOLLHUP: u32 = 0x0010;
+const EPOLLRDHUP: u32 = 0x2000;
+const MSG_DONTWAIT: i32 = 0x40;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const EAGAIN_ERR: i32 = 11;
 
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -506,6 +513,15 @@ impl JsonValue {
         self.as_obj(ctx).get(key).map(|v| match v {
             Self::Bool(b) => *b,
             _ => fail_exit(&format!("config field '{ctx}.{key}' must be a boolean")),
+        })
+    }
+
+    fn opt_u64(&self, key: &str, ctx: &str) -> Option<u64> {
+        self.as_obj(ctx).get(key).map(|v| match v {
+            Self::Int(n) if *n >= 0 => (*n).cast_unsigned(),
+            _ => fail_exit(&format!(
+                "config field '{ctx}.{key}' must be a non-negative integer"
+            )),
         })
     }
 
@@ -1219,12 +1235,133 @@ impl FhsEnvSpec {
     }
 }
 
+#[derive(Clone, Debug)]
+struct NotifySettings {
+    urgency: String,
+    timeout_ms: u64,
+    sound: bool,
+}
+
+impl NotifySettings {
+    fn seccomp_defaults() -> Self {
+        Self {
+            urgency: "critical".into(),
+            timeout_ms: 0,
+            sound: true,
+        }
+    }
+
+    fn clipboard_defaults() -> Self {
+        Self {
+            urgency: "low".into(),
+            timeout_ms: 2000,
+            sound: false,
+        }
+    }
+
+    fn apply_json(&mut self, obj: &JsonValue, ctx: &str) {
+        if let Some(u) = obj.opt_str("urgency", ctx) {
+            self.urgency = u;
+        }
+        if let Some(t) = obj.opt_u64("timeout_ms", ctx) {
+            self.timeout_ms = t;
+        }
+        if let Some(s) = obj.opt_bool("sound", ctx) {
+            self.sound = s;
+        }
+    }
+}
+
+const CLIP_NOTIFY_EXTERNAL: u8 = 1 << 0;
+const CLIP_NOTIFY_BLOCKED: u8 = 1 << 1;
+const CLIP_NOTIFY_PORTAL: u8 = 1 << 2;
+const CLIP_NOTIFY_KEY_COMBO: u8 = 1 << 3;
+const CLIP_NOTIFY_SELF: u8 = 1 << 4;
+
+#[derive(Clone, Debug)]
+struct ClipboardNotifyConfig {
+    enable: bool,
+    settings: NotifySettings,
+    categories: u8,
+}
+
+impl ClipboardNotifyConfig {
+    fn defaults() -> Self {
+        Self {
+            enable: true,
+            settings: NotifySettings::clipboard_defaults(),
+            categories: CLIP_NOTIFY_EXTERNAL | CLIP_NOTIFY_BLOCKED,
+        }
+    }
+
+    const fn set_cat(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.categories |= bit;
+        } else {
+            self.categories &= !bit;
+        }
+    }
+
+    const fn has_cat(&self, bit: u8) -> bool {
+        (self.categories & bit) != 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClipboardPortalConfig {
+    enable: bool,
+    timeout_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ClipboardKeyComboConfig {
+    enable: bool,
+    combos: Vec<String>,
+    timeout_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ClipboardSelfConfig {
+    enable: bool,
+    portal: ClipboardPortalConfig,
+    key_combo: ClipboardKeyComboConfig,
+}
+
+#[derive(Clone, Debug)]
+struct ClipboardFilterConfig {
+    enable: bool,
+    notify: ClipboardNotifyConfig,
+    self_cfg: ClipboardSelfConfig,
+}
+
+impl ClipboardFilterConfig {
+    fn defaults() -> Self {
+        Self {
+            enable: true,
+            notify: ClipboardNotifyConfig::defaults(),
+            self_cfg: ClipboardSelfConfig {
+                enable: true,
+                portal: ClipboardPortalConfig {
+                    enable: true,
+                    timeout_ms: 5000,
+                },
+                key_combo: ClipboardKeyComboConfig {
+                    enable: true,
+                    combos: vec!["Ctrl + V".into()],
+                    timeout_ms: 5000,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SandboxConfig {
     app_id: String,
     custom_dir: Option<PathBuf>,
     network: String,
     wayland_mode: String,
+    clipboard_filter: ClipboardFilterConfig,
     x11_mode: String,
     pulse_mode: String,
     pipewire_mode: String,
@@ -1259,7 +1396,6 @@ struct SandboxConfig {
     singbox_config: PathBuf,
     singbox_json: Option<String>,
     dbus_proxy_bin: PathBuf,
-    way_secure_bin: PathBuf,
     pasta_bin: PathBuf,
     xwayland_satellite_bin: PathBuf,
     bwrap_bin: PathBuf,
@@ -1268,9 +1404,12 @@ struct SandboxConfig {
     systemctl_bin: PathBuf,
     vpnify_bin: PathBuf,
     notify_send_bin: PathBuf,
+    gdbus_bin: PathBuf,
     syscalls_file: PathBuf,
+    wayland_protocols_file: PathBuf,
     seccomp_action: SeccompAction,
     seccomp_notify: SeccompNotify,
+    seccomp_notify_settings: NotifySettings,
     seccomp_fields: SeccompReportFields,
     seccomp_allow: Vec<String>,
     seccomp_deny: BTreeMap<(SeccompNotify, SeccompAction), Vec<String>>,
@@ -1310,6 +1449,7 @@ impl SandboxConfig {
             custom_dir: None,
             network: "sandboxed".into(),
             wayland_mode: "sandboxed".into(),
+            clipboard_filter: ClipboardFilterConfig::defaults(),
             x11_mode: "off".into(),
             pulse_mode: "sandboxed".into(),
             pipewire_mode: "sandboxed".into(),
@@ -1344,7 +1484,6 @@ impl SandboxConfig {
             singbox_config: PathBuf::new(),
             singbox_json: None,
             dbus_proxy_bin: PathBuf::new(),
-            way_secure_bin: PathBuf::new(),
             pasta_bin: PathBuf::new(),
             xwayland_satellite_bin: PathBuf::new(),
             bwrap_bin: PathBuf::new(),
@@ -1353,9 +1492,12 @@ impl SandboxConfig {
             systemctl_bin: PathBuf::new(),
             vpnify_bin: PathBuf::new(),
             notify_send_bin: PathBuf::new(),
+            gdbus_bin: PathBuf::new(),
             syscalls_file: PathBuf::new(),
+            wayland_protocols_file: PathBuf::new(),
             seccomp_action: SeccompAction::Eperm,
             seccomp_notify: SeccompNotify::Notify,
+            seccomp_notify_settings: NotifySettings::seccomp_defaults(),
             seccomp_fields: SeccompReportFields::all(),
             seccomp_allow: Vec::new(),
             seccomp_deny: BTreeMap::new(),
@@ -1476,6 +1618,10 @@ impl SandboxConfig {
         if let Some(not) = sec_v.opt_str("notify", "seccomp") {
             self.seccomp_notify = SeccompNotify::parse(&not);
         }
+        if let Some(ns_v) = sec_v.as_obj("seccomp").get("notify_settings") {
+            self.seccomp_notify_settings
+                .apply_json(ns_v, "seccomp.notify_settings");
+        }
         if let Some(fields_v) = sec_v.as_obj("seccomp").get("fields") {
             for (k, v) in fields_v.as_obj("seccomp.fields") {
                 let JsonValue::Bool(enabled) = v else {
@@ -1576,7 +1722,6 @@ impl SandboxConfig {
                     "bwrap" => self.bwrap_bin = pb,
                     "sb_executor" => self.executor_path = pb,
                     "dbus_proxy" => self.dbus_proxy_bin = pb,
-                    "way_secure" => self.way_secure_bin = pb,
                     "pasta" => self.pasta_bin = pb,
                     "xwayland_satellite" => self.xwayland_satellite_bin = pb,
                     "singbox" => self.singbox_bin = pb,
@@ -1585,8 +1730,78 @@ impl SandboxConfig {
                     "systemctl" => self.systemctl_bin = pb,
                     "vpnify" => self.vpnify_bin = pb,
                     "notify_send" => self.notify_send_bin = pb,
+                    "gdbus" => self.gdbus_bin = pb,
                     "pw_v4l2" => self.pw_v4l2_bin = pb,
                     _ => {}
+                }
+            }
+        }
+    }
+
+    fn apply_json_wayland(&mut self, root: &JsonValue) {
+        let Some(wl_v) = root.as_obj("config").get("wayland") else {
+            return;
+        };
+        if let Some(mode) = wl_v.opt_str("mode", "wayland") {
+            self.wayland_mode = mode;
+        }
+        let Some(cf_v) = wl_v.as_obj("wayland").get("clipboard_filter") else {
+            return;
+        };
+        if let Some(en) = cf_v.opt_bool("enable", "wayland.clipboard_filter") {
+            self.clipboard_filter.enable = en;
+        }
+        if let Some(nv) = cf_v.as_obj("wayland.clipboard_filter").get("notify") {
+            let ctx = "wayland.clipboard_filter.notify";
+            if let Some(en) = nv.opt_bool("enable", ctx) {
+                self.clipboard_filter.notify.enable = en;
+            }
+            self.clipboard_filter.notify.settings.apply_json(nv, ctx);
+            if let Some(b) = nv.opt_bool("external", ctx) {
+                self.clipboard_filter
+                    .notify
+                    .set_cat(CLIP_NOTIFY_EXTERNAL, b);
+            }
+            if let Some(b) = nv.opt_bool("blocked", ctx) {
+                self.clipboard_filter.notify.set_cat(CLIP_NOTIFY_BLOCKED, b);
+            }
+            if let Some(b) = nv.opt_bool("portal", ctx) {
+                self.clipboard_filter.notify.set_cat(CLIP_NOTIFY_PORTAL, b);
+            }
+            if let Some(b) = nv.opt_bool("key_combo", ctx) {
+                self.clipboard_filter
+                    .notify
+                    .set_cat(CLIP_NOTIFY_KEY_COMBO, b);
+            }
+            if let Some(b) = nv.opt_bool("self", ctx) {
+                self.clipboard_filter.notify.set_cat(CLIP_NOTIFY_SELF, b);
+            }
+        }
+        if let Some(sv) = cf_v.as_obj("wayland.clipboard_filter").get("self") {
+            let ctx = "wayland.clipboard_filter.self";
+            if let Some(en) = sv.opt_bool("enable", ctx) {
+                self.clipboard_filter.self_cfg.enable = en;
+            }
+            if let Some(pv) = sv.as_obj(ctx).get("portal") {
+                let pctx = "wayland.clipboard_filter.self.portal";
+                if let Some(en) = pv.opt_bool("enable", pctx) {
+                    self.clipboard_filter.self_cfg.portal.enable = en;
+                }
+                if let Some(ms) = pv.opt_u64("timeout_ms", pctx) {
+                    self.clipboard_filter.self_cfg.portal.timeout_ms = ms;
+                }
+            }
+            if let Some(kv) = sv.as_obj(ctx).get("key_combo") {
+                let kctx = "wayland.clipboard_filter.self.key_combo";
+                if let Some(en) = kv.opt_bool("enable", kctx) {
+                    self.clipboard_filter.self_cfg.key_combo.enable = en;
+                }
+                if kv.as_obj(kctx).contains_key("combos") {
+                    self.clipboard_filter.self_cfg.key_combo.combos =
+                        kv.opt_str_list("combos", kctx);
+                }
+                if let Some(ms) = kv.opt_u64("timeout_ms", kctx) {
+                    self.clipboard_filter.self_cfg.key_combo.timeout_ms = ms;
                 }
             }
         }
@@ -1600,9 +1815,6 @@ impl SandboxConfig {
 
         if let Some(v) = root.opt_str("network", "config") {
             cfg.network = v;
-        }
-        if let Some(v) = root.opt_str("wayland", "config") {
-            cfg.wayland_mode = v;
         }
         if let Some(v) = root.opt_str("x11", "config") {
             cfg.x11_mode = v;
@@ -1634,12 +1846,16 @@ impl SandboxConfig {
         if let Some(v) = root.opt_str("syscalls_file", "config") {
             cfg.syscalls_file = PathBuf::from(v);
         }
+        if let Some(v) = root.opt_str("wayland_protocols_file", "config") {
+            cfg.wayland_protocols_file = PathBuf::from(v);
+        }
         if let Some(v) = root.opt_str("fhs_env", "config") {
             let expanded = expand_env_path(&v, &cfg.allowed_env_vars);
             cfg.fhs_env = Some(FhsEnvSpec::load(Path::new(&expanded)));
         }
 
         cfg.apply_json_bools(root);
+        cfg.apply_json_wayland(root);
         cfg.apply_json_dbus(root);
         cfg.apply_json_seccomp(root);
         cfg.apply_json_bins_and_paths(root);
@@ -1661,6 +1877,7 @@ impl SandboxConfig {
         };
         cfg.singbox_config = expand_cfg_path(&cfg.singbox_config);
         cfg.syscalls_file = expand_cfg_path(&cfg.syscalls_file);
+        cfg.wayland_protocols_file = expand_cfg_path(&cfg.wayland_protocols_file);
 
         for raw in root.opt_str_list("bridges", "config") {
             if let Some(rule) = parse_bridge_arg(&raw) {
@@ -1686,7 +1903,7 @@ impl SandboxConfig {
 
 #[derive(Default)]
 struct HelperProcesses {
-    way_secure_close_fd: Option<i32>,
+    wayland_proxy: Option<WaylandProxyHandle>,
     dbus_proxy: Option<Child>,
     system_dbus_proxy: Option<Child>,
     singbox_bridge: Option<Child>,
@@ -1910,7 +2127,41 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
     true
 }
 
+fn parse_seccomp_notify_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    let has_next = *i + 1 < args.len();
+    match args[*i].as_str() {
+        "--seccomp-notify" if has_next => {
+            cfg.seccomp_notify = SeccompNotify::parse(&args[*i + 1]);
+            *i += 2;
+        }
+        "--seccomp-notify-urgency" if has_next => {
+            cfg.seccomp_notify_settings
+                .urgency
+                .clone_from(&args[*i + 1]);
+            *i += 2;
+        }
+        "--seccomp-notify-timeout" if has_next => {
+            cfg.seccomp_notify_settings.timeout_ms =
+                parse_cli_u64(&args[*i + 1], "--seccomp-notify-timeout");
+            *i += 2;
+        }
+        "--seccomp-notify-sound" => {
+            cfg.seccomp_notify_settings.sound = true;
+            *i += 1;
+        }
+        "--no-seccomp-notify-sound" => {
+            cfg.seccomp_notify_settings.sound = false;
+            *i += 1;
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    if parse_seccomp_notify_arg(cfg, args, i) {
+        return true;
+    }
     let has_next = *i + 1 < args.len();
     match args[*i].as_str() {
         "--seccomp" => {
@@ -1923,10 +2174,6 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
         }
         "--seccomp-action" if has_next => {
             cfg.seccomp_action = SeccompAction::parse(&args[*i + 1]);
-            *i += 2;
-        }
-        "--seccomp-notify" if has_next => {
-            cfg.seccomp_notify = SeccompNotify::parse(&args[*i + 1]);
             *i += 2;
         }
         "--seccomp-fields" if has_next => {
@@ -2163,8 +2410,8 @@ fn parse_bins_and_net_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
             cfg.dbus_proxy_bin = expand(&args[*i + 1]);
             *i += 2;
         }
-        "--way-secure-bin" if has_next => {
-            cfg.way_secure_bin = expand(&args[*i + 1]);
+        "--gdbus-bin" if has_next => {
+            cfg.gdbus_bin = expand(&args[*i + 1]);
             *i += 2;
         }
         "--pasta-bin" if has_next => {
@@ -2213,6 +2460,10 @@ fn parse_bins_and_net_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
         }
         "--syscalls-file" if has_next => {
             cfg.syscalls_file = expand(&args[*i + 1]);
+            *i += 2;
+        }
+        "--wayland-protocols-file" if has_next => {
+            cfg.wayland_protocols_file = expand(&args[*i + 1]);
             *i += 2;
         }
         "--net" if has_next => {
@@ -2320,6 +2571,76 @@ fn parse_misc_arg(
     true
 }
 
+fn parse_cli_u64(raw: &str, flag: &str) -> u64 {
+    raw.parse::<u64>()
+        .unwrap_or_else(|_| fail_exit(&format!("invalid {flag} value '{raw}'")))
+}
+
+fn parse_clipboard_filter_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    let has_next = *i + 1 < args.len();
+    let cf = &mut cfg.clipboard_filter;
+    match args[*i].as_str() {
+        "--clipboard-filter" => cf.enable = true,
+        "--no-clipboard-filter" => cf.enable = false,
+        "--clipboard-self" => cf.self_cfg.enable = true,
+        "--no-clipboard-self" => cf.self_cfg.enable = false,
+        "--clipboard-portal" => cf.self_cfg.portal.enable = true,
+        "--no-clipboard-portal" => cf.self_cfg.portal.enable = false,
+        "--clipboard-portal-timeout" if has_next => {
+            cf.self_cfg.portal.timeout_ms =
+                parse_cli_u64(&args[*i + 1], "--clipboard-portal-timeout");
+            *i += 2;
+            return true;
+        }
+        "--clipboard-combo" => cf.self_cfg.key_combo.enable = true,
+        "--no-clipboard-combo" => cf.self_cfg.key_combo.enable = false,
+        "--clipboard-combos" if has_next => {
+            cf.self_cfg.key_combo.combos = args[*i + 1]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            *i += 2;
+            return true;
+        }
+        "--clipboard-combo-timeout" if has_next => {
+            cf.self_cfg.key_combo.timeout_ms =
+                parse_cli_u64(&args[*i + 1], "--clipboard-combo-timeout");
+            *i += 2;
+            return true;
+        }
+        "--clipboard-notify" => cf.notify.enable = true,
+        "--no-clipboard-notify" => cf.notify.enable = false,
+        "--clipboard-notify-urgency" if has_next => {
+            cf.notify.settings.urgency.clone_from(&args[*i + 1]);
+            *i += 2;
+            return true;
+        }
+        "--clipboard-notify-timeout" if has_next => {
+            cf.notify.settings.timeout_ms =
+                parse_cli_u64(&args[*i + 1], "--clipboard-notify-timeout");
+            *i += 2;
+            return true;
+        }
+        "--clipboard-notify-sound" => cf.notify.settings.sound = true,
+        "--no-clipboard-notify-sound" => cf.notify.settings.sound = false,
+        "--clipboard-notify-external" => cf.notify.set_cat(CLIP_NOTIFY_EXTERNAL, true),
+        "--no-clipboard-notify-external" => cf.notify.set_cat(CLIP_NOTIFY_EXTERNAL, false),
+        "--clipboard-notify-blocked" => cf.notify.set_cat(CLIP_NOTIFY_BLOCKED, true),
+        "--no-clipboard-notify-blocked" => cf.notify.set_cat(CLIP_NOTIFY_BLOCKED, false),
+        "--clipboard-notify-portal" => cf.notify.set_cat(CLIP_NOTIFY_PORTAL, true),
+        "--no-clipboard-notify-portal" => cf.notify.set_cat(CLIP_NOTIFY_PORTAL, false),
+        "--clipboard-notify-combo" => cf.notify.set_cat(CLIP_NOTIFY_KEY_COMBO, true),
+        "--no-clipboard-notify-combo" => cf.notify.set_cat(CLIP_NOTIFY_KEY_COMBO, false),
+        "--clipboard-notify-self" => cf.notify.set_cat(CLIP_NOTIFY_SELF, true),
+        "--no-clipboard-notify-self" => cf.notify.set_cat(CLIP_NOTIFY_SELF, false),
+        _ => return false,
+    }
+    *i += 1;
+    true
+}
+
 fn validate_subsystem_modes(cfg: &SandboxConfig) {
     let check_mode = |name: &str, val: &str, allowed: &[&str]| {
         if !allowed.contains(&val) {
@@ -2352,6 +2673,24 @@ fn validate_subsystem_modes(cfg: &SandboxConfig) {
     check_mode("dbus", &cfg.dbus_mode, &["sandboxed", "passthrough", "off"]);
     check_mode("shm", &cfg.shm_mode, &["sandboxed", "passthrough"]);
     check_mode("tmp", &cfg.tmp_mode, &["sandboxed", "passthrough"]);
+    check_mode(
+        "seccomp.notify_settings.urgency",
+        &cfg.seccomp_notify_settings.urgency,
+        &["low", "normal", "critical"],
+    );
+    check_mode(
+        "wayland.clipboard_filter.notify.urgency",
+        &cfg.clipboard_filter.notify.settings.urgency,
+        &["low", "normal", "critical"],
+    );
+    if cfg.wayland_mode == "sandboxed"
+        && cfg.clipboard_filter.enable
+        && cfg.clipboard_filter.self_cfg.enable
+        && cfg.clipboard_filter.self_cfg.key_combo.enable
+        && let Err(e) = parse_combo_list(&cfg.clipboard_filter.self_cfg.key_combo.combos)
+    {
+        fail_exit(&format!("invalid clipboard combo config: {e}"));
+    }
 }
 
 fn rule_syscall_name(raw: &str) -> &str {
@@ -2407,6 +2746,7 @@ fn parse_cli_args(json_cfg: Option<&JsonValue>) -> SandboxConfig {
         let allowed_env = cfg.allowed_env_vars.clone();
         let handled = parse_subsystem_flag(&args, &mut i, &mut cfg.subsystems)
             || parse_audio_display_arg(&mut cfg, &args, &mut i)
+            || parse_clipboard_filter_arg(&mut cfg, &args, &mut i)
             || parse_seccomp_arg(&mut cfg, &args, &mut i)
             || parse_system_state_arg(&mut cfg, &args, &mut i)
             || parse_dbus_arg(&mut cfg, &args, &mut i)
@@ -2498,7 +2838,20 @@ fn validate_required_binaries(cfg: &SandboxConfig) {
         require_binary(&cfg.pasta_bin, "pasta");
     }
     if cfg.wayland_mode == "sandboxed" {
-        require_binary(&cfg.way_secure_bin, "way-secure");
+        if cfg.wayland_protocols_file.as_os_str().is_empty()
+            || !cfg.wayland_protocols_file.is_file()
+        {
+            fail_exit("missing required wayland_protocols_file when wayland == \"sandboxed\"");
+        }
+        if cfg.clipboard_filter.enable && cfg.clipboard_filter.notify.enable {
+            require_binary(&cfg.notify_send_bin, "notify-send");
+        }
+        if cfg.clipboard_filter.enable
+            && cfg.clipboard_filter.self_cfg.enable
+            && cfg.clipboard_filter.self_cfg.portal.enable
+        {
+            require_binary(&cfg.gdbus_bin, "gdbus");
+        }
     }
     if cfg.x11_mode == "sandboxed" {
         require_binary(&cfg.xwayland_satellite_bin, "xwayland-satellite");
@@ -3613,14 +3966,21 @@ fn append_seccomp_log(log_path: &Path, log_line: &str) {
     }
 }
 
-fn send_seccomp_notification(
+fn send_desktop_notification(
     notify_bin: &Path,
+    settings: &NotifySettings,
     summary: &str,
     body: &str,
     replace_id: Option<u32>,
 ) -> Option<u32> {
     let mut cmd = Command::new(notify_bin);
-    cmd.args(["-u", "critical", "-p"]);
+    cmd.args(["-u", &settings.urgency, "-p"]);
+    if settings.timeout_ms > 0 {
+        cmd.args(["-t", &settings.timeout_ms.to_string()]);
+    }
+    if !settings.sound {
+        cmd.args(["-h", "boolean:suppress-sound:true"]);
+    }
     if let Some(id) = replace_id {
         cmd.args(["-r", &id.to_string()]);
     }
@@ -3643,6 +4003,7 @@ struct SeccompMonitorCtx<'a> {
     table: &'a SyscallTable,
     policy: &'a SeccompPolicy,
     notify_bin: &'a Path,
+    notify_settings: &'a NotifySettings,
     log_path: &'a Path,
     app_id: &'a str,
     fields: SeccompReportFields,
@@ -3735,7 +4096,13 @@ fn handle_seccomp_notif_fd(
             append_seccomp_log(ctx.log_path, &log_line);
         }
         if notify.notifies() {
-            entry.0 = send_seccomp_notification(ctx.notify_bin, &summary, &body, entry.0);
+            entry.0 = send_desktop_notification(
+                ctx.notify_bin,
+                ctx.notify_settings,
+                &summary,
+                &body,
+                entry.0,
+            );
         }
     }
     false
@@ -3762,16 +4129,19 @@ impl Drop for SeccompMonitorHandle {
     }
 }
 
-fn start_seccomp_monitor(
-    runtime: &Path,
+struct SeccompMonitorArgs {
+    runtime: PathBuf,
     table: Arc<SyscallTable>,
     policy: Arc<SeccompPolicy>,
     notify_bin: PathBuf,
+    notify_settings: NotifySettings,
     log_path: PathBuf,
     app_id: String,
     fields: SeccompReportFields,
-) -> SeccompMonitorHandle {
-    let sock_path = runtime.join("seccomp.sock");
+}
+
+fn start_seccomp_monitor(args: SeccompMonitorArgs) -> SeccompMonitorHandle {
+    let sock_path = args.runtime.join("seccomp.sock");
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)
         .unwrap_or_else(|e| fail_exit(&format!("failed to bind seccomp socket: {e}")));
@@ -3798,12 +4168,13 @@ fn start_seccomp_monitor(
         let mut counts: HashMap<(u32, u32), (Option<u32>, u64)> = HashMap::new();
         let mut events = [EpollEvent { events: 0, data: 0 }; 16];
         let ctx = SeccompMonitorCtx {
-            table: &table,
-            policy: &policy,
-            notify_bin: &notify_bin,
-            log_path: &log_path,
-            app_id: &app_id,
-            fields,
+            table: &args.table,
+            policy: &args.policy,
+            notify_bin: &args.notify_bin,
+            notify_settings: &args.notify_settings,
+            log_path: &args.log_path,
+            app_id: &args.app_id,
+            fields: args.fields,
         };
 
         let mut stopping = false;
@@ -4131,6 +4502,9 @@ fn print_help_and_exit() -> ! {
         "  --seccomp / --no-seccomp          Enable/disable seccomp syscall filter\n",
         "  --seccomp-action <ACT>            Default action: eperm | enosys | eacces | einval | enotsup | kill | trap\n",
         "  --seccomp-notify <MODE>           Default notify: notify | log | notify_log | none\n",
+        "  --seccomp-notify-urgency <LVL>    Seccomp notify urgency: low | normal | critical\n",
+        "  --seccomp-notify-timeout <MS>     Seccomp notify timeout in ms (0 = daemon default)\n",
+        "  --seccomp-notify-sound / --no-seccomp-notify-sound Toggle seccomp notify sound\n",
         "  --seccomp-fields <SPEC>           Log/notify fields: all | none | CSV | +/-field\n",
         "                                    (timestamp,app_id,pid,comm,exe,arch,nr,action,count,ip,ip_location,args)\n",
         "  --seccomp-allow <RULES>           Allow comma-separated rules ([@prio:]syscall[:cond])\n",
@@ -4139,6 +4513,7 @@ fn print_help_and_exit() -> ! {
         "  --seccomp-clear                   Clear seccomp allow list before subsequent allow/file\n",
         "  --seccomp-file <PATH>             Custom allowed syscalls file (JSON array or lines)\n",
         "  --syscalls-file <PATH>            Custom syscall number table JSON\n",
+        "  --wayland-protocols-file <PATH>   Custom Wayland protocol signature table JSON\n",
         "  --seccomp-list                    Print effective seccomp rules and policy\n",
         "  --edit-seccomp                    Edit allowed syscalls in $EDITOR\n",
         "  --gpu / --no-gpu                  Toggle GPU acceleration\n",
@@ -4149,6 +4524,22 @@ fn print_help_and_exit() -> ! {
         "  --microphone <MODE>               Microphone: off | portal | allow\n",
         "  --stream-audio <MODE>             Stream audio capture: off | portal | allow\n",
         "  --wayland <M> / --no-wayland      Wayland: sandboxed | passthrough | off\n",
+        "  --clipboard-filter / --no-clipboard-filter Toggle Wayland clipboard filtering\n",
+        "  --clipboard-self / --no-clipboard-self     Toggle same-app_id clipboard restriction\n",
+        "  --clipboard-portal / --no-clipboard-portal Toggle AccessDialog portal fallback\n",
+        "  --clipboard-portal-timeout <MS>   Portal 1-paste/MIME-drain timeout in ms\n",
+        "  --clipboard-combo / --no-clipboard-combo   Toggle in-proxy key/mouse combo unlock\n",
+        "  --clipboard-combos <CSV>          Unlock combos (e.g. \"Ctrl + V,MouseMiddle\")\n",
+        "  --clipboard-combo-timeout <MS>    Post-release 1-paste/MIME-drain timeout in ms\n",
+        "  --clipboard-notify / --no-clipboard-notify Toggle clipboard notifications\n",
+        "  --clipboard-notify-urgency <LVL>  Clipboard notify urgency: low | normal | critical\n",
+        "  --clipboard-notify-timeout <MS>   Clipboard notify timeout in ms (0 = default)\n",
+        "  --clipboard-notify-sound / --no-clipboard-notify-sound Toggle clipboard notify sound\n",
+        "  --clipboard-notify-external / --no-clipboard-notify-external Toggle external read notify\n",
+        "  --clipboard-notify-blocked / --no-clipboard-notify-blocked   Toggle blocked read notify\n",
+        "  --clipboard-notify-portal / --no-clipboard-notify-portal     Toggle portal-unlocked notify\n",
+        "  --clipboard-notify-combo / --no-clipboard-notify-combo       Toggle combo-unlocked notify\n",
+        "  --clipboard-notify-self / --no-clipboard-notify-self         Toggle self-paste notify\n",
         "  --x11 <MODE> / --no-x11           X11: sandboxed | passthrough | off\n",
         "  --webcam <MODE>                   Webcam: auto | portal | off | <nodes>\n",
         "  --dbus <MODE> / --no-dbus         Session D-Bus: sandboxed | passthrough | off\n",
@@ -4170,9 +4561,8 @@ fn print_help_and_exit() -> ! {
         "  --env <KEY=VAL>                   Set environment variable\n",
         "  --bwrap-arg <ARG>                 Raw argument for Bubblewrap\n",
         "  --<helper>-bin <PATH>             Override helper path (bwrap, executor, dbus-proxy,\n",
-        "                                    way-secure, pasta, xwayland-satellite, singbox,\n",
-        "                                    rust-bridge, app2unit, systemctl, vpnify,\n",
-        "                                    notify-send, pw-v4l2)"
+        "                                    pasta, xwayland-satellite, singbox, rust-bridge,\n",
+        "                                    app2unit, systemctl, vpnify, notify-send, gdbus, pw-v4l2)"
     ));
     exit(0);
 }
@@ -5212,6 +5602,7 @@ impl SandboxConfig {
             custom_dir: None,
             network: parent.network.clone(),
             wayland_mode: parent.wayland_mode.clone(),
+            clipboard_filter: parent.clipboard_filter.clone(),
             x11_mode: parent.x11_mode.clone(),
             pulse_mode: parent.pulse_mode.clone(),
             pipewire_mode: parent.pipewire_mode.clone(),
@@ -5246,7 +5637,6 @@ impl SandboxConfig {
             singbox_config: parent.singbox_config.clone(),
             singbox_json: None,
             dbus_proxy_bin: parent.dbus_proxy_bin.clone(),
-            way_secure_bin: parent.way_secure_bin.clone(),
             pasta_bin: parent.pasta_bin.clone(),
             xwayland_satellite_bin: parent.xwayland_satellite_bin.clone(),
             bwrap_bin: parent.bwrap_bin.clone(),
@@ -5255,9 +5645,12 @@ impl SandboxConfig {
             systemctl_bin: parent.systemctl_bin.clone(),
             vpnify_bin: parent.vpnify_bin.clone(),
             notify_send_bin: parent.notify_send_bin.clone(),
+            gdbus_bin: parent.gdbus_bin.clone(),
             syscalls_file: parent.syscalls_file.clone(),
+            wayland_protocols_file: parent.wayland_protocols_file.clone(),
             seccomp_action: parent.seccomp_action,
             seccomp_notify: parent.seccomp_notify,
+            seccomp_notify_settings: parent.seccomp_notify_settings.clone(),
             seccomp_fields: parent.seccomp_fields,
             seccomp_allow: Vec::new(),
             seccomp_deny: BTreeMap::new(),
@@ -5286,75 +5679,1990 @@ impl SandboxConfig {
     }
 }
 
-fn start_way_secure(cfg: &SandboxConfig, sandbox_runtime: &Path) -> Option<i32> {
-    if cfg.wayland_mode != "sandboxed" {
-        return None;
-    }
-    let sock_path = sandbox_runtime.join("wayland-secure");
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_file(sandbox_runtime.join("wayland-secure.lock"));
+const SB_ORIGIN_PREFIX: &str = "application/x-sb-origin.";
 
-    let mut ready_pipe = [0i32; 2];
-    let mut close_pipe = [0i32; 2];
-    if unsafe { pipe(ready_pipe.as_mut_ptr()) } != 0
-        || unsafe { pipe(close_pipe.as_mut_ptr()) } != 0
-    {
-        fail_exit("failed to create pipes for way-secure");
-    }
-    let [ready_r, ready_w] = ready_pipe;
-    let [close_r, close_w] = close_pipe;
+const WL_DISPLAY_SYNC: u16 = 0;
+const WL_DISPLAY_GET_REGISTRY: u16 = 1;
+const WL_DISPLAY_EV_ERROR: u16 = 0;
+const WL_DISPLAY_EV_DELETE_ID: u16 = 1;
 
-    let mut cmd = Command::new(&cfg.way_secure_bin);
-    if (cfg.flags & CFG_VERBOSE) == 0 {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    cmd.args(["--socket-path"])
-        .arg(&sock_path)
-        .args(["-a", &cfg.app_id, "-e", "flatpak", "-r"])
-        .arg(ready_w.to_string())
-        .arg("-c")
-        .arg(close_r.to_string());
+const WL_REGISTRY_BIND: u16 = 0;
+const WL_REGISTRY_EV_GLOBAL: u16 = 0;
 
+const WL_CALLBACK_EV_DONE: u16 = 0;
+
+const WL_DATA_OFFER_RECEIVE: u16 = 1;
+const WL_DATA_OFFER_EV_OFFER: u16 = 0;
+
+const WL_DATA_SOURCE_OFFER: u16 = 0;
+const WL_DATA_SOURCE_EV_SEND: u16 = 1;
+
+const WL_DATA_DEVICE_SET_SELECTION: u16 = 1;
+const WL_DATA_DEVICE_EV_ENTER: u16 = 1;
+const WL_DATA_DEVICE_EV_SELECTION: u16 = 5;
+
+const ZWP_PRIMARY_OFFER_RECEIVE: u16 = 0;
+const ZWP_PRIMARY_OFFER_EV_OFFER: u16 = 0;
+
+const ZWP_PRIMARY_SOURCE_OFFER: u16 = 0;
+const ZWP_PRIMARY_SOURCE_EV_SEND: u16 = 0;
+
+const ZWP_PRIMARY_DEVICE_SET_SELECTION: u16 = 0;
+const ZWP_PRIMARY_DEVICE_EV_SELECTION: u16 = 1;
+
+const WL_KEYBOARD_EV_KEYMAP: u16 = 0;
+const WL_KEYBOARD_EV_LEAVE: u16 = 2;
+const WL_KEYBOARD_EV_KEY: u16 = 3;
+const WL_KEYBOARD_EV_MODIFIERS: u16 = 4;
+
+const WL_POINTER_EV_LEAVE: u16 = 1;
+const WL_POINTER_EV_BUTTON: u16 = 3;
+
+const SECCTX_MGR_DESTROY: u16 = 0;
+const SECCTX_MGR_CREATE_LISTENER: u16 = 1;
+const SECCTX_DESTROY: u16 = 0;
+const SECCTX_SET_ENGINE: u16 = 1;
+const SECCTX_SET_APP_ID: u16 = 2;
+const SECCTX_SET_INSTANCE_ID: u16 = 3;
+const SECCTX_COMMIT: u16 = 4;
+
+const MOD_BIT_SHIFT: u8 = 1 << 0;
+const MOD_BIT_CTRL: u8 = 1 << 1;
+const MOD_BIT_ALT: u8 = 1 << 2;
+const MOD_BIT_SUPER: u8 = 1 << 3;
+
+#[repr(C, align(8))]
+struct WlCmsgRecvBuffer([u8; 4096]);
+
+#[repr(C, align(8))]
+struct WlCmsgSendBuffer([u8; 1024]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SelectionKind {
+    Clipboard,
+    Primary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ClipboardNotifyCategory {
+    SelfRead,
+    KeyCombo,
+    Portal,
+    External,
+    Blocked,
+}
+
+impl ClipboardNotifyCategory {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfRead => "self",
+            Self::KeyCombo => "key_combo",
+            Self::Portal => "portal",
+            Self::External => "external",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    const fn outcome_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::SelfRead | Self::KeyCombo | Self::Portal | Self::External => "allowed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClipboardNotifyKey {
+    kind: SelectionKind,
+    category: ClipboardNotifyCategory,
+    source: String,
+}
+
+struct ClipboardNotifyJob {
+    key: ClipboardNotifyKey,
+    app_id: String,
+    settings: NotifySettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComboTrigger {
+    Key(u32),
+    Button(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComboSpec {
+    mods: u8,
+    trigger: ComboTrigger,
+}
+
+fn map_key_token(tok: &str) -> Option<ComboTrigger> {
+    if let Some(raw) = tok.strip_prefix("key:") {
+        let code = parse_u32_auto(raw)?;
+        return Some(ComboTrigger::Key(code));
+    }
+    if let Some(raw) = tok.strip_prefix("btn:") {
+        let code = parse_u32_auto(raw)?;
+        return Some(ComboTrigger::Button(code));
+    }
+    let lower = tok.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "mouseleft" | "btnleft" | "btn_left" => return Some(ComboTrigger::Button(0x110)),
+        "mouseright" | "btnright" | "btn_right" => return Some(ComboTrigger::Button(0x111)),
+        "mousemiddle" | "middleclick" | "btnmiddle" | "btn_middle" => {
+            return Some(ComboTrigger::Button(0x112));
+        }
+        "mouseside" | "btnside" | "btn_side" => return Some(ComboTrigger::Button(0x113)),
+        "mouseextra" | "btnextra" | "btn_extra" => return Some(ComboTrigger::Button(0x114)),
+        "esc" | "escape" => 1,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "backspace" => 14,
+        "tab" => 15,
+        "q" => 16,
+        "w" => 17,
+        "e" => 18,
+        "r" => 19,
+        "t" => 20,
+        "y" => 21,
+        "u" => 22,
+        "i" => 23,
+        "o" => 24,
+        "p" => 25,
+        "enter" | "return" => 28,
+        "a" => 30,
+        "s" => 31,
+        "d" => 32,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "z" => 44,
+        "x" => 45,
+        "c" => 46,
+        "v" => 47,
+        "b" => 48,
+        "n" => 49,
+        "m" => 50,
+        "space" => 57,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        "home" => 102,
+        "up" => 103,
+        "pageup" => 104,
+        "left" => 105,
+        "right" => 106,
+        "end" => 107,
+        "down" => 108,
+        "pagedown" => 109,
+        "insert" => 110,
+        "delete" => 111,
+        "f13" => 183,
+        "f14" => 184,
+        "f15" => 185,
+        "f16" => 186,
+        "f17" => 187,
+        "f18" => 188,
+        "f19" => 189,
+        "f20" => 190,
+        "f21" => 191,
+        "f22" => 192,
+        "f23" => 193,
+        "f24" => 194,
+        _ => return None,
+    };
+    Some(ComboTrigger::Key(code))
+}
+
+fn parse_u32_auto(s: &str) -> Option<u32> {
+    let t = s.trim();
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .map_or_else(
+            || t.parse::<u32>().ok(),
+            |h| u32::from_str_radix(h, 16).ok(),
+        )
+}
+
+fn parse_combo_list(combos: &[String]) -> Result<Vec<ComboSpec>, String> {
+    let mut parsed = Vec::with_capacity(combos.len());
+    for raw in combos {
+        let mut mods = 0u8;
+        let mut trigger: Option<ComboTrigger> = None;
+        for part in raw.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "shift" => mods |= MOD_BIT_SHIFT,
+                "ctrl" | "control" => mods |= MOD_BIT_CTRL,
+                "alt" | "mod1" => mods |= MOD_BIT_ALT,
+                "super" | "meta" | "logo" | "mod4" => mods |= MOD_BIT_SUPER,
+                _ => {
+                    if trigger.is_some() {
+                        return Err(format!(
+                            "combo '{raw}' specifies multiple non-modifier keys"
+                        ));
+                    }
+                    let Some(trig) = map_key_token(part) else {
+                        return Err(format!("unknown key/button token '{part}' in '{raw}'"));
+                    };
+                    trigger = Some(trig);
+                }
+            }
+        }
+        let Some(trig) = trigger else {
+            return Err(format!("combo '{raw}' is missing a trigger key or button"));
+        };
+        parsed.push(ComboSpec {
+            mods,
+            trigger: trig,
+        });
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone, Copy)]
+struct XkbModMap {
+    shift: u32,
+    ctrl: u32,
+    alt: u32,
+    super_key: u32,
+}
+
+impl XkbModMap {
+    const fn default_xkb() -> Self {
+        Self {
+            shift: 1 << 0,
+            ctrl: 1 << 2,
+            alt: 1 << 3,
+            super_key: 1 << 6,
+        }
+    }
+
+    const fn logical_mods(self, depressed: u32) -> u8 {
+        let mut out = 0u8;
+        if (depressed & self.shift) != 0 {
+            out |= MOD_BIT_SHIFT;
+        }
+        if (depressed & self.ctrl) != 0 {
+            out |= MOD_BIT_CTRL;
+        }
+        if (depressed & self.alt) != 0 {
+            out |= MOD_BIT_ALT;
+        }
+        if (depressed & self.super_key) != 0 {
+            out |= MOD_BIT_SUPER;
+        }
+        out
+    }
+
+    fn update_from_keymap_fd(&mut self, fd: RawFd, size: u32) {
+        let capped = usize::try_from(size).unwrap_or(0).min(1024 * 1024);
+        if capped == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; capped];
+        let mut off = 0usize;
+        while off < capped {
+            let n = unsafe {
+                pread(
+                    fd,
+                    buf[off..].as_mut_ptr().cast(),
+                    capped - off,
+                    i64::try_from(off).unwrap_or(0),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let Ok(u) = usize::try_from(n) else {
+                break;
+            };
+            off += u;
+        }
+        let text = String::from_utf8_lossy(&buf[..off]);
+        let mut alt = 0u32;
+        let mut sup = 0u32;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("modifier_map ") else {
+                continue;
+            };
+            let bit = if rest.starts_with("Mod1") {
+                1u32 << 3
+            } else if rest.starts_with("Mod2") {
+                1u32 << 4
+            } else if rest.starts_with("Mod3") {
+                1u32 << 5
+            } else if rest.starts_with("Mod4") {
+                1u32 << 6
+            } else if rest.starts_with("Mod5") {
+                1u32 << 7
+            } else {
+                0
+            };
+            if bit == 0 {
+                continue;
+            }
+            if rest.contains("<LALT>") || rest.contains("<RALT>") || rest.contains("Alt_") {
+                alt |= bit;
+            }
+            if rest.contains("<LWIN>") || rest.contains("<RWIN>") || rest.contains("Super_") {
+                sup |= bit;
+            }
+        }
+        if alt != 0 {
+            self.alt = alt;
+        }
+        if sup != 0 {
+            self.super_key = sup;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WlArgKind {
+    Word32,
+    Str,
+    Arr,
+    Fd,
+    NewId(Option<u16>),
+    RegistryBind,
+}
+
+#[derive(Clone)]
+struct WlMsgSig {
+    is_destructor: bool,
+    fd_count: usize,
+    args: Vec<WlArgKind>,
+}
+
+#[derive(Default)]
+struct WlIfaceSig {
+    req: Vec<WlMsgSig>,
+    ev: Vec<WlMsgSig>,
+}
+
+struct KnownWlIfaces {
+    wl_display: Option<u16>,
+    wl_keyboard: Option<u16>,
+    wl_pointer: Option<u16>,
+    wl_data_device: Option<u16>,
+    wl_data_source: Option<u16>,
+    wl_data_offer: Option<u16>,
+    primary_dev: Option<u16>,
+    primary_src: Option<u16>,
+    primary_offer: Option<u16>,
+}
+
+struct WaylandProtoTable {
+    ids: HashMap<String, u16>,
+    ifaces: Vec<WlIfaceSig>,
+    known: KnownWlIfaces,
+}
+
+impl WaylandProtoTable {
+    fn parse_sig_str(raw: &str, ids: &HashMap<String, u16>) -> WlMsgSig {
+        let (flags_part, args_part) = raw.split_once('|').unwrap_or(("", raw));
+        let is_destructor = flags_part.contains('D');
+        let mut args = Vec::new();
+        let mut fd_count = 0usize;
+        if !args_part.is_empty() {
+            for tok in args_part.split(',') {
+                match tok {
+                    "4" => args.push(WlArgKind::Word32),
+                    "s" => args.push(WlArgKind::Str),
+                    "a" => args.push(WlArgKind::Arr),
+                    "h" => {
+                        fd_count += 1;
+                        args.push(WlArgKind::Fd);
+                    }
+                    "N" => args.push(WlArgKind::RegistryBind),
+                    _ if tok.starts_with('n') => {
+                        let target = tok.strip_prefix("n:").unwrap_or("");
+                        let target_id = if target.is_empty() {
+                            None
+                        } else {
+                            ids.get(target).copied()
+                        };
+                        args.push(WlArgKind::NewId(target_id));
+                    }
+                    _ => fail_exit(&format!("unknown wayland signature arg '{tok}'")),
+                }
+            }
+        }
+        WlMsgSig {
+            is_destructor,
+            fd_count,
+            args,
+        }
+    }
+
+    fn load(path: &Path) -> Self {
+        let root = read_and_parse_json_file(path);
+        let iface_obj = root
+            .get_req("interfaces", "wayland_protocols")
+            .as_obj("interfaces");
+        let mut ids = HashMap::with_capacity(iface_obj.len());
+        for (idx, name) in iface_obj.keys().enumerate() {
+            let id = u16::try_from(idx)
+                .unwrap_or_else(|_| fail_exit("wayland interface count exceeds u16"));
+            ids.insert(name.clone(), id);
+        }
+        let mut ifaces = Vec::with_capacity(iface_obj.len());
+        for name in iface_obj.keys() {
+            let val = &iface_obj[name];
+            let parse_list = |key: &str| -> Vec<WlMsgSig> {
+                val.opt_str_list(key, name)
+                    .into_iter()
+                    .map(|s| Self::parse_sig_str(&s, &ids))
+                    .collect()
+            };
+            ifaces.push(WlIfaceSig {
+                req: parse_list("req"),
+                ev: parse_list("ev"),
+            });
+        }
+        let known = KnownWlIfaces {
+            wl_display: ids.get("wl_display").copied(),
+            wl_keyboard: ids.get("wl_keyboard").copied(),
+            wl_pointer: ids.get("wl_pointer").copied(),
+            wl_data_device: ids.get("wl_data_device").copied(),
+            wl_data_source: ids.get("wl_data_source").copied(),
+            wl_data_offer: ids.get("wl_data_offer").copied(),
+            primary_dev: ids.get("zwp_primary_selection_device_v1").copied(),
+            primary_src: ids.get("zwp_primary_selection_source_v1").copied(),
+            primary_offer: ids.get("zwp_primary_selection_offer_v1").copied(),
+        };
+        Self { ids, ifaces, known }
+    }
+
+    fn msg_sig(&self, iface_id: u16, is_event: bool, opcode: u16) -> Option<&WlMsgSig> {
+        let iface = self.ifaces.get(usize::from(iface_id))?;
+        let list = if is_event { &iface.ev } else { &iface.req };
+        list.get(usize::from(opcode))
+    }
+
+    fn extract_created_id(&self, frame: &[u8], sig: &WlMsgSig) -> Option<(u32, u16)> {
+        let mut off = 8usize;
+        for &arg in &sig.args {
+            match arg {
+                WlArgKind::Word32 => off += 4,
+                WlArgKind::Str | WlArgKind::Arr => {
+                    let len = usize::try_from(read_wl_u32(frame, off)?).ok()?;
+                    let padded = (len + 3) & !3;
+                    off = off.checked_add(4 + padded)?;
+                }
+                WlArgKind::Fd => {}
+                WlArgKind::NewId(opt_iface) => {
+                    let new_id = read_wl_u32(frame, off)?;
+                    return opt_iface.map(|id| (new_id, id));
+                }
+                WlArgKind::RegistryBind => {
+                    let (iface_name, next_off) = read_wl_str(frame, off)?;
+                    let new_id = read_wl_u32(frame, next_off + 4)?;
+                    return self.ids.get(&iface_name).map(|&id| (new_id, id));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn read_wl_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off + 4)?;
+    Some(u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_wl_str(buf: &[u8], off: usize) -> Option<(String, usize)> {
+    let len = usize::try_from(read_wl_u32(buf, off)?).ok()?;
+    let start = off + 4;
+    if len == 0 {
+        return Some((String::new(), start));
+    }
+    let padded = (len + 3) & !3;
+    let end = start.checked_add(padded)?;
+    let raw = buf.get(start..start + len)?;
+    let trimmed = raw.strip_suffix(b"\0").unwrap_or(raw);
+    let s = String::from_utf8_lossy(trimmed).into_owned();
+    Some((s, end))
+}
+
+fn append_wl_str(payload: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = u32::try_from(bytes.len() + 1).unwrap_or(1);
+    payload.extend_from_slice(&len.to_ne_bytes());
+    payload.extend_from_slice(bytes);
+    payload.push(0);
+    while !payload.len().is_multiple_of(4) {
+        payload.push(0);
+    }
+}
+
+fn build_wl_frame(obj_id: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+    let total = u32::try_from(8 + payload.len()).unwrap_or(8);
+    let word1 = (total << 16) | u32::from(opcode);
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&obj_id.to_ne_bytes());
+    out.extend_from_slice(&word1.to_ne_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_wl_str_frame(obj_id: u32, opcode: u16, s: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    append_wl_str(&mut payload, s);
+    build_wl_frame(obj_id, opcode, &payload)
+}
+
+fn build_wl_bind_frame(reg_id: u32, name: u32, iface: &str, version: u32, new_id: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&name.to_ne_bytes());
+    append_wl_str(&mut payload, iface);
+    payload.extend_from_slice(&version.to_ne_bytes());
+    payload.extend_from_slice(&new_id.to_ne_bytes());
+    build_wl_frame(reg_id, WL_REGISTRY_BIND, &payload)
+}
+
+fn send_wl_blocking_with_fds(sock: &UnixStream, data: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
+    if fds.is_empty() {
+        return (&*sock).write_all(data);
+    }
+    let mut iov = LibcIovec {
+        iov_base: data.as_ptr().cast::<c_void>().cast_mut(),
+        iov_len: data.len(),
+    };
+    let mut cmsg_buf = WlCmsgSendBuffer([0u8; 1024]);
+    let raw_len = size_of::<LibcCmsghdr>() + std::mem::size_of_val(fds);
+    let control_space = (raw_len + 7) & !7;
+    let msg = LibcMsghdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        _pad1: 0,
+        iov: &raw mut iov,
+        iovlen: 1,
+        control: cmsg_buf.0.as_mut_ptr().cast(),
+        controllen: control_space,
+        flags: 0,
+        _pad2: 0,
+    };
+    let cmsghdr_ptr = msg.control.cast::<LibcCmsghdr>();
     unsafe {
-        cmd.pre_exec(move || {
+        (*cmsghdr_ptr).len = raw_len;
+        (*cmsghdr_ptr).level = SOL_SOCKET;
+        (*cmsghdr_ptr).type_ = SCM_RIGHTS;
+        let data_ptr = cmsghdr_ptr.add(1).cast::<RawFd>();
+        for (idx, &fd) in fds.iter().enumerate() {
+            *data_ptr.add(idx) = fd;
+        }
+    }
+    let n = unsafe { sendmsg(sock.as_raw_fd(), &raw const msg, MSG_NOSIGNAL) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sent = usize::try_from(n).unwrap_or(0);
+    if sent < data.len() {
+        (&*sock).write_all(&data[sent..])?;
+    }
+    Ok(())
+}
+
+fn wait_wl_setup_sync(
+    sock: &UnixStream,
+    sync_cb_id: u32,
+    reg_id: u32,
+    sec_mgr_name: &mut Option<u32>,
+) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while buf.len() >= 8 {
+            let Some(obj_id) = read_wl_u32(&buf, 0) else {
+                break;
+            };
+            let Some(word1) = read_wl_u32(&buf, 4) else {
+                break;
+            };
+            let size = usize::try_from(word1 >> 16).unwrap_or(0);
+            let opcode = u16::try_from(word1 & 0xFFFF).unwrap_or(0);
+            if size < 8 {
+                fail_exit("corrupt Wayland message during security-context setup");
+            }
+            if buf.len() < size {
+                break;
+            }
+            let frame: Vec<u8> = buf.drain(..size).collect();
+            if obj_id == 1 && opcode == WL_DISPLAY_EV_ERROR {
+                let err_msg = read_wl_str(&frame, 16).map_or_else(String::new, |(s, _)| s);
+                fail_exit(&format!("Wayland compositor error: {err_msg}"));
+            }
+            if obj_id == reg_id
+                && opcode == WL_REGISTRY_EV_GLOBAL
+                && let (Some(g_name), Some((iface, _))) =
+                    (read_wl_u32(&frame, 8), read_wl_str(&frame, 12))
+                && iface == "wp_security_context_manager_v1"
+            {
+                *sec_mgr_name = Some(g_name);
+            }
+            if obj_id == sync_cb_id && opcode == WL_CALLBACK_EV_DONE {
+                return;
+            }
+        }
+        let n = (&*sock)
+            .read(&mut chunk)
+            .unwrap_or_else(|e| fail_exit(&format!("Wayland setup read failed: {e}")));
+        if n == 0 {
+            fail_exit("Wayland compositor closed connection during security-context setup");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn resolve_host_wayland_socket() -> PathBuf {
+    let disp = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    let p = Path::new(&disp);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let uid = libc_getuid();
+        let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
+        Path::new(&runtime).join(disp)
+    }
+}
+
+fn create_cloexec_pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        fail_exit("failed to create Wayland security-context close pipe");
+    }
+    unsafe {
+        let _ = fcntl(fds[0], F_SETFD, 1);
+        let _ = fcntl(fds[1], F_SETFD, 1);
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    }
+}
+
+fn register_wayland_security_context(cfg: &SandboxConfig, upstream_sock: &Path) -> OwnedFd {
+    let host_sock = resolve_host_wayland_socket();
+    let stream = UnixStream::connect(&host_sock).unwrap_or_else(|e| {
+        fail_exit(&format!(
+            "failed to connect to host Wayland socket '{}': {e}",
+            host_sock.display()
+        ))
+    });
+
+    let reg_req = build_wl_frame(1, WL_DISPLAY_GET_REGISTRY, &2u32.to_ne_bytes());
+    let sync_req1 = build_wl_frame(1, WL_DISPLAY_SYNC, &3u32.to_ne_bytes());
+    let mut init_bytes = reg_req;
+    init_bytes.extend_from_slice(&sync_req1);
+    if let Err(e) = send_wl_blocking_with_fds(&stream, &init_bytes, &[]) {
+        fail_exit(&format!("failed to send Wayland registry query: {e}"));
+    }
+
+    let mut sec_mgr_name = None;
+    wait_wl_setup_sync(&stream, 3, 2, &mut sec_mgr_name);
+    let mgr_global = sec_mgr_name.unwrap_or_else(|| {
+        fail_exit("compositor does not advertise wp_security_context_manager_v1");
+    });
+
+    let _ = fs::remove_file(upstream_sock);
+    let upstream_listener = UnixListener::bind(upstream_sock).unwrap_or_else(|e| {
+        fail_exit(&format!(
+            "failed to bind Wayland upstream socket '{}': {e}",
+            upstream_sock.display()
+        ))
+    });
+    let _ = fs::set_permissions(upstream_sock, fs::Permissions::from_mode(0o600));
+    let (close_r, close_w) = create_cloexec_pipe();
+
+    let bind_req = build_wl_bind_frame(2, mgr_global, "wp_security_context_manager_v1", 1, 4);
+    if let Err(e) = send_wl_blocking_with_fds(&stream, &bind_req, &[]) {
+        fail_exit(&format!(
+            "failed to bind wp_security_context_manager_v1: {e}"
+        ));
+    }
+
+    let create_req = build_wl_frame(4, SECCTX_MGR_CREATE_LISTENER, &5u32.to_ne_bytes());
+    if let Err(e) = send_wl_blocking_with_fds(
+        &stream,
+        &create_req,
+        &[upstream_listener.as_raw_fd(), close_r.as_raw_fd()],
+    ) {
+        fail_exit(&format!(
+            "failed to create Wayland security-context listener: {e}"
+        ));
+    }
+    drop(upstream_listener);
+    drop(close_r);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&build_wl_str_frame(5, SECCTX_SET_ENGINE, "flatpak"));
+    tail.extend_from_slice(&build_wl_str_frame(5, SECCTX_SET_APP_ID, &cfg.app_id));
+    tail.extend_from_slice(&build_wl_str_frame(
+        5,
+        SECCTX_SET_INSTANCE_ID,
+        &format!("nixpak-app-{}", cfg.app_id),
+    ));
+    tail.extend_from_slice(&build_wl_frame(5, SECCTX_COMMIT, &[]));
+    tail.extend_from_slice(&build_wl_frame(5, SECCTX_DESTROY, &[]));
+    tail.extend_from_slice(&build_wl_frame(4, SECCTX_MGR_DESTROY, &[]));
+    tail.extend_from_slice(&build_wl_frame(1, WL_DISPLAY_SYNC, &6u32.to_ne_bytes()));
+    if let Err(e) = send_wl_blocking_with_fds(&stream, &tail, &[]) {
+        fail_exit(&format!("failed to commit Wayland security-context: {e}"));
+    }
+
+    wait_wl_setup_sync(&stream, 6, 2, &mut sec_mgr_name);
+    close_w
+}
+
+struct OfferState {
+    kind: SelectionKind,
+    is_dnd: bool,
+    origin_app: Option<String>,
+}
+
+struct SourceState {
+    tag_injected: bool,
+}
+
+struct OneOffGrant {
+    offer_id: u32,
+    expires_at: Instant,
+    used_mimes: BTreeSet<String>,
+}
+
+impl OneOffGrant {
+    fn new(offer_id: u32, timeout_ms: u64) -> Self {
+        Self {
+            offer_id,
+            expires_at: Instant::now() + Duration::from_millis(timeout_ms),
+            used_mimes: BTreeSet::new(),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+}
+
+#[derive(Default)]
+struct SelectionFilterState {
+    active_offer: Option<u32>,
+    combo_held_offer: Option<u32>,
+    held_notified_mimes: BTreeSet<String>,
+    post_release: Option<OneOffGrant>,
+    portal_grant: Option<OneOffGrant>,
+}
+
+impl SelectionFilterState {
+    fn clear_unlocks(&mut self) {
+        self.combo_held_offer = None;
+        self.held_notified_mimes.clear();
+        self.post_release = None;
+        self.portal_grant = None;
+    }
+}
+
+struct PendingPortalItem {
+    frame: Vec<u8>,
+    mime: String,
+    fd: OwnedFd,
+}
+
+struct PendingPortalBatch {
+    req_id: u64,
+    offer_id: u32,
+    origin: Option<String>,
+    items: Vec<PendingPortalItem>,
+}
+
+#[derive(Clone, Copy)]
+struct PortalDoneMsg {
+    req_id: u64,
+    conn_id: u64,
+    kind: SelectionKind,
+    offer_id: u32,
+    allowed: bool,
+}
+
+struct WaylandStreamState {
+    stream: UnixStream,
+    in_buf: Vec<u8>,
+    in_fds: VecDeque<OwnedFd>,
+    out_buf: Vec<u8>,
+    out_fds: VecDeque<OwnedFd>,
+    eof: bool,
+}
+
+impl WaylandStreamState {
+    fn new(stream: UnixStream) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            stream,
+            in_buf: Vec::new(),
+            in_fds: VecDeque::new(),
+            out_buf: Vec::new(),
+            out_fds: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    const fn want_events(&self) -> u32 {
+        let mut ev = EPOLLRDHUP;
+        if !self.eof {
+            ev |= EPOLLIN;
+        }
+        if !self.out_buf.is_empty() {
+            ev |= EPOLLOUT;
+        }
+        ev
+    }
+
+    fn queue_msg(&mut self, frame: &[u8], fds: Vec<OwnedFd>) {
+        self.out_buf.extend_from_slice(frame);
+        self.out_fds.extend(fds);
+    }
+
+    fn recv_into_buf(&mut self) -> Result<(), ()> {
+        let mut chunk = [0u8; 16384];
+        loop {
+            let mut iov = LibcIovec {
+                iov_base: chunk.as_mut_ptr().cast(),
+                iov_len: chunk.len(),
+            };
+            let mut cmsg_buf = WlCmsgRecvBuffer([0u8; 4096]);
+            let mut msg = LibcMsghdr {
+                name: std::ptr::null_mut(),
+                namelen: 0,
+                _pad1: 0,
+                iov: &raw mut iov,
+                iovlen: 1,
+                control: cmsg_buf.0.as_mut_ptr().cast(),
+                controllen: cmsg_buf.0.len(),
+                flags: 0,
+                _pad2: 0,
+            };
+            let n = unsafe {
+                recvmsg(
+                    self.stream.as_raw_fd(),
+                    &raw mut msg,
+                    MSG_DONTWAIT | MSG_CMSG_CLOEXEC,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN_ERR {
+                    return Ok(());
+                }
+                return Err(());
+            }
+            if n == 0 {
+                self.eof = true;
+                return Ok(());
+            }
+            let recvd = usize::try_from(n).unwrap_or(0);
+            self.in_buf.extend_from_slice(&chunk[..recvd]);
+            if msg.controllen >= size_of::<LibcCmsghdr>() {
+                extract_cmsg_fds(&msg, &mut self.in_fds);
+            }
+        }
+    }
+
+    fn flush_out(&mut self) -> Result<(), ()> {
+        while !self.out_buf.is_empty() {
+            let byte_len = self.out_buf.len().min(65536);
+            let fd_count = self.out_fds.len().min(250);
+            let mut fds_raw = Vec::with_capacity(fd_count);
+            for fd in self.out_fds.iter().take(fd_count) {
+                fds_raw.push(fd.as_raw_fd());
+            }
+            let mut iov = LibcIovec {
+                iov_base: self.out_buf.as_ptr().cast::<c_void>().cast_mut(),
+                iov_len: byte_len,
+            };
+            let mut cmsg_buf = WlCmsgSendBuffer([0u8; 1024]);
+            let raw_len = if fds_raw.is_empty() {
+                0
+            } else {
+                size_of::<LibcCmsghdr>() + std::mem::size_of_val(fds_raw.as_slice())
+            };
+            let control_space = (raw_len + 7) & !7;
+            let msg = LibcMsghdr {
+                name: std::ptr::null_mut(),
+                namelen: 0,
+                _pad1: 0,
+                iov: &raw mut iov,
+                iovlen: 1,
+                control: if fds_raw.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    cmsg_buf.0.as_mut_ptr().cast()
+                },
+                controllen: control_space,
+                flags: 0,
+                _pad2: 0,
+            };
+            if !fds_raw.is_empty() {
+                let cmsghdr_ptr = msg.control.cast::<LibcCmsghdr>();
+                unsafe {
+                    (*cmsghdr_ptr).len = raw_len;
+                    (*cmsghdr_ptr).level = SOL_SOCKET;
+                    (*cmsghdr_ptr).type_ = SCM_RIGHTS;
+                    let data_ptr = cmsghdr_ptr.add(1).cast::<RawFd>();
+                    for (idx, &fd) in fds_raw.iter().enumerate() {
+                        *data_ptr.add(idx) = fd;
+                    }
+                }
+            }
+            let n = unsafe {
+                sendmsg(
+                    self.stream.as_raw_fd(),
+                    &raw const msg,
+                    MSG_DONTWAIT | MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN_ERR {
+                    return Ok(());
+                }
+                return Err(());
+            }
+            let sent = usize::try_from(n).unwrap_or(0);
+            if sent > 0 {
+                self.out_buf.drain(..sent);
+                self.out_fds.drain(..fd_count);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_cmsg_fds(msg: &LibcMsghdr, dest: &mut VecDeque<OwnedFd>) {
+    let mut off = 0usize;
+    let base = msg.control.cast::<u8>();
+    while off + size_of::<LibcCmsghdr>() <= msg.controllen {
+        let cmsg = unsafe { std::ptr::read_unaligned(base.add(off).cast::<LibcCmsghdr>()) };
+        if cmsg.len < size_of::<LibcCmsghdr>() || off + cmsg.len > msg.controllen {
+            break;
+        }
+        if cmsg.level == SOL_SOCKET && cmsg.type_ == SCM_RIGHTS {
+            let count = (cmsg.len - size_of::<LibcCmsghdr>()) / size_of::<RawFd>();
+            let fd_base = unsafe { base.add(off + size_of::<LibcCmsghdr>()).cast::<RawFd>() };
+            for idx in 0..count {
+                let fd = unsafe { std::ptr::read_unaligned(fd_base.add(idx)) };
+                if fd >= 0 {
+                    dest.push_back(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+            }
+        }
+        let aligned = (cmsg.len + 7) & !7;
+        if aligned == 0 {
+            break;
+        }
+        off += aligned;
+    }
+}
+
+struct WaylandClientConn {
+    id: u64,
+    client: WaylandStreamState,
+    upstream: WaylandStreamState,
+    objects: HashMap<u32, u16>,
+    offers: HashMap<u32, OfferState>,
+    sources: HashMap<u32, SourceState>,
+    clipboard: SelectionFilterState,
+    primary: SelectionFilterState,
+    mods_depressed: u32,
+    mod_map: XkbModMap,
+    pressed_keys: BTreeSet<u32>,
+    pressed_buttons: BTreeSet<u32>,
+    combo_active: bool,
+}
+
+impl WaylandClientConn {
+    fn new(id: u64, client: UnixStream, upstream: UnixStream, display_iface: u16) -> Self {
+        let mut objects = HashMap::new();
+        objects.insert(1, display_iface);
+        Self {
+            id,
+            client: WaylandStreamState::new(client),
+            upstream: WaylandStreamState::new(upstream),
+            objects,
+            offers: HashMap::new(),
+            sources: HashMap::new(),
+            clipboard: SelectionFilterState::default(),
+            primary: SelectionFilterState::default(),
+            mods_depressed: 0,
+            mod_map: XkbModMap::default_xkb(),
+            pressed_keys: BTreeSet::new(),
+            pressed_buttons: BTreeSet::new(),
+            combo_active: false,
+        }
+    }
+
+    const fn selection_mut(&mut self, kind: SelectionKind) -> &mut SelectionFilterState {
+        match kind {
+            SelectionKind::Clipboard => &mut self.clipboard,
+            SelectionKind::Primary => &mut self.primary,
+        }
+    }
+
+    fn is_combo_matching(&self, combos: &[ComboSpec]) -> bool {
+        let lmods = self.mod_map.logical_mods(self.mods_depressed);
+        combos.iter().any(|c| {
+            c.mods == lmods
+                && match c.trigger {
+                    ComboTrigger::Key(k) => self.pressed_keys.contains(&k),
+                    ComboTrigger::Button(b) => self.pressed_buttons.contains(&b),
+                }
+        })
+    }
+
+    fn recompute_combo_state(&mut self, ctx: &WaylandRuntimeCtx) {
+        if !ctx.cfg.enable || !ctx.cfg.self_cfg.enable || !ctx.cfg.self_cfg.key_combo.enable {
+            return;
+        }
+        let now_active = self.is_combo_matching(&ctx.combos);
+        if now_active == self.combo_active {
+            return;
+        }
+        self.combo_active = now_active;
+        let timeout_ms = ctx.cfg.self_cfg.key_combo.timeout_ms;
+        for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
+            let sel = self.selection_mut(kind);
+            if now_active {
+                if sel.combo_held_offer.is_none()
+                    && let Some(active) = sel.active_offer
+                {
+                    sel.combo_held_offer = Some(active);
+                    sel.held_notified_mimes.clear();
+                    sel.post_release = None;
+                }
+            } else if let Some(held) = sel.combo_held_offer.take() {
+                sel.held_notified_mimes.clear();
+                if sel.active_offer == Some(held) {
+                    sel.post_release = Some(OneOffGrant::new(held, timeout_ms));
+                }
+            }
+        }
+    }
+}
+
+struct WaylandRuntimeCtx {
+    app_id: String,
+    origin_mime: String,
+    cfg: ClipboardFilterConfig,
+    combos: Vec<ComboSpec>,
+    proto: WaylandProtoTable,
+    gdbus_bin: PathBuf,
+    notify_tx: Option<mpsc::Sender<ClipboardNotifyJob>>,
+    portal_done_tx: mpsc::Sender<PortalDoneMsg>,
+    portal_done_efd: OwnedFd,
+    next_portal_req: u64,
+    pending_portals: HashMap<(u64, SelectionKind), PendingPortalBatch>,
+}
+
+impl WaylandRuntimeCtx {
+    fn emit_notify(
+        &self,
+        kind: SelectionKind,
+        category: ClipboardNotifyCategory,
+        origin: Option<String>,
+    ) {
+        if !self.cfg.notify.enable {
+            return;
+        }
+        let enabled = match category {
+            ClipboardNotifyCategory::SelfRead => self.cfg.notify.has_cat(CLIP_NOTIFY_SELF),
+            ClipboardNotifyCategory::KeyCombo => self.cfg.notify.has_cat(CLIP_NOTIFY_KEY_COMBO),
+            ClipboardNotifyCategory::Portal => self.cfg.notify.has_cat(CLIP_NOTIFY_PORTAL),
+            ClipboardNotifyCategory::External => self.cfg.notify.has_cat(CLIP_NOTIFY_EXTERNAL),
+            ClipboardNotifyCategory::Blocked => self.cfg.notify.has_cat(CLIP_NOTIFY_BLOCKED),
+        };
+        if !enabled {
+            return;
+        }
+        if let Some(ref tx) = self.notify_tx {
+            let source = origin.unwrap_or_else(|| "external".into());
+            let _ = tx.send(ClipboardNotifyJob {
+                key: ClipboardNotifyKey {
+                    kind,
+                    category,
+                    source,
+                },
+                app_id: self.app_id.clone(),
+                settings: self.cfg.notify.settings.clone(),
+            });
+        }
+    }
+
+    fn cancel_pending_portal(&mut self, conn_id: u64, kind: SelectionKind) {
+        self.pending_portals.remove(&(conn_id, kind));
+    }
+
+    fn enqueue_portal_request(
+        &mut self,
+        conn_id: u64,
+        kind: SelectionKind,
+        offer_id: u32,
+        origin: Option<String>,
+        item: PendingPortalItem,
+    ) {
+        if let Some(batch) = self.pending_portals.get_mut(&(conn_id, kind)) {
+            if batch.offer_id == offer_id {
+                batch.items.push(item);
+                return;
+            }
+            self.pending_portals.remove(&(conn_id, kind));
+        }
+
+        self.next_portal_req += 1;
+        let req_id = self.next_portal_req;
+        let batch = PendingPortalBatch {
+            req_id,
+            offer_id,
+            origin,
+            items: vec![item],
+        };
+        self.pending_portals.insert((conn_id, kind), batch);
+
+        let tx = self.portal_done_tx.clone();
+        let efd = self.portal_done_efd.as_raw_fd();
+        let gdbus = self.gdbus_bin.clone();
+        let app_id = self.app_id.clone();
+        let kind_label = match kind {
+            SelectionKind::Clipboard => "clipboard",
+            SelectionKind::Primary => "primary selection",
+        };
+        thread::spawn(move || {
+            let allowed = run_clipboard_access_dialog(&gdbus, &app_id, req_id, kind_label);
+            let _ = tx.send(PortalDoneMsg {
+                req_id,
+                conn_id,
+                kind,
+                offer_id,
+                allowed,
+            });
+            let val = 1u64.to_ne_bytes();
+            let _ = unsafe { write(efd, val.as_ptr().cast(), val.len()) };
+        });
+    }
+}
+
+fn run_clipboard_access_dialog(
+    gdbus_bin: &Path,
+    app_id: &str,
+    req_id: u64,
+    kind_label: &str,
+) -> bool {
+    let handle_path = format!("/org/freedesktop/portal/desktop/request/sb_clip/r{req_id}");
+    let title = format!("Allow {app_id} to Read {kind_label}?");
+    let subtitle = format!("{app_id} wants to paste external {kind_label} data.");
+    let detail = "This permission applies once to the current selection.";
+    let opts =
+        "{'icon': <'edit-paste-symbolic'>, 'grant_label': <'Allow'>, 'deny_label': <'Deny'>}";
+    let mut cmd = Command::new(gdbus_bin);
+    cmd.args([
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.impl.portal.desktop.gtk",
+        "--object-path",
+        "/org/freedesktop/portal/desktop",
+        "--method",
+        "org.freedesktop.impl.portal.Access.AccessDialog",
+        &handle_path,
+        app_id,
+        "",
+        &title,
+        &subtitle,
+        detail,
+        opts,
+    ]);
+    unsafe {
+        cmd.pre_exec(|| {
             restore_child_signals_pre_exec();
-            let _ = fcntl(ready_w, 2, 0);
-            let _ = fcntl(close_r, 2, 0);
-            prctl(1, 15, 0, 0, 0);
             Ok(())
         });
     }
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .trim_start()
+            .starts_with("(uint32 0,")
+}
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            unsafe {
-                close(ready_w);
-                close(close_r);
+fn run_clipboard_notify_worker(notify_bin: &Path, rx: &mpsc::Receiver<ClipboardNotifyJob>) {
+    let mut counts: HashMap<ClipboardNotifyKey, (Option<u32>, u64)> = HashMap::new();
+    while let Ok(job) = rx.recv() {
+        let entry = counts.entry(job.key.clone()).or_insert((None, 0));
+        entry.1 += 1;
+        let count = entry.1;
+        let noun = match job.key.kind {
+            SelectionKind::Clipboard => "Clipboard",
+            SelectionKind::Primary => "Primary selection",
+        };
+        let summary = format!("{noun} {} ({})", job.key.category.outcome_str(), job.app_id);
+        let body = format!(
+            "source={} via={} count={count}",
+            job.key.source,
+            job.key.category.as_str()
+        );
+        entry.0 = send_desktop_notification(notify_bin, &job.settings, &summary, &body, entry.0);
+    }
+}
+
+fn handle_selection_change(
+    conn: &mut WaylandClientConn,
+    ctx: &mut WaylandRuntimeCtx,
+    kind: SelectionKind,
+    new_offer: Option<u32>,
+) {
+    let sel = conn.selection_mut(kind);
+    if sel.active_offer != new_offer {
+        sel.clear_unlocks();
+        sel.active_offer = new_offer;
+        ctx.cancel_pending_portal(conn.id, kind);
+    }
+}
+
+fn try_grant_once(grant_slot: &mut Option<OneOffGrant>, offer_id: u32, mime: &str) -> Option<bool> {
+    let grant = grant_slot.as_mut()?;
+    if grant.offer_id != offer_id || grant.is_expired() || grant.used_mimes.contains(mime) {
+        *grant_slot = None;
+        return None;
+    }
+    let first = grant.used_mimes.is_empty();
+    grant.used_mimes.insert(mime.to_string());
+    Some(first)
+}
+
+fn authorize_receive(
+    conn: &mut WaylandClientConn,
+    ctx: &mut WaylandRuntimeCtx,
+    offer_id: u32,
+    frame: Vec<u8>,
+    fd: OwnedFd,
+) {
+    let offer_info = conn.offers.get(&offer_id);
+    if !ctx.cfg.enable || offer_info.is_none_or(|o| o.is_dnd) {
+        conn.upstream.queue_msg(&frame, vec![fd]);
+        return;
+    }
+    let Some(info) = offer_info else {
+        return;
+    };
+    let kind = info.kind;
+    let origin = info.origin_app.clone();
+    let mime = read_wl_str(&frame, 8).map_or_else(String::new, |(s, _)| s);
+
+    if origin.as_deref() == Some(ctx.app_id.as_str()) && ctx.cfg.self_cfg.enable {
+        conn.upstream.queue_msg(&frame, vec![fd]);
+        ctx.emit_notify(kind, ClipboardNotifyCategory::SelfRead, origin);
+        return;
+    }
+    if !ctx.cfg.self_cfg.enable {
+        conn.upstream.queue_msg(&frame, vec![fd]);
+        ctx.emit_notify(kind, ClipboardNotifyCategory::External, origin);
+        return;
+    }
+
+    let sel = conn.selection_mut(kind);
+    if ctx.cfg.self_cfg.key_combo.enable {
+        if sel.combo_held_offer == Some(offer_id) {
+            let was_empty = sel.held_notified_mimes.is_empty();
+            let inserted = sel.held_notified_mimes.insert(mime.clone());
+            let first = was_empty || !inserted;
+            if !inserted {
+                sel.held_notified_mimes.clear();
+                sel.held_notified_mimes.insert(mime);
             }
-            let mut buf = [0u8; 8];
-            let n = unsafe { read(ready_r, buf.as_mut_ptr().cast(), 8) };
-            unsafe { close(ready_r) };
-            if n <= 0 && !sock_path.exists() {
-                let _ = child.kill();
-                unsafe { close(close_w) };
-                fail_exit(&format!(
-                    "way-secure failed before readiness on '{}'",
-                    sock_path.display()
-                ));
+            conn.upstream.queue_msg(&frame, vec![fd]);
+            if first {
+                ctx.emit_notify(kind, ClipboardNotifyCategory::KeyCombo, origin);
             }
-            let _ = child.wait();
-            Some(close_w)
+            return;
         }
-        Err(err) => {
-            unsafe {
-                close(ready_w);
-                close(ready_r);
-                close(close_r);
-                close(close_w);
+        if let Some(first) = try_grant_once(&mut sel.post_release, offer_id, &mime) {
+            conn.upstream.queue_msg(&frame, vec![fd]);
+            if first {
+                ctx.emit_notify(kind, ClipboardNotifyCategory::KeyCombo, origin);
             }
-            fail_exit(&format!("failed to spawn way-secure: {err}"));
+            return;
         }
     }
+
+    if ctx.cfg.self_cfg.portal.enable {
+        if let Some(first) = try_grant_once(&mut sel.portal_grant, offer_id, &mime) {
+            conn.upstream.queue_msg(&frame, vec![fd]);
+            if first {
+                ctx.emit_notify(kind, ClipboardNotifyCategory::Portal, origin);
+            }
+            return;
+        }
+        if sel.active_offer == Some(offer_id) {
+            ctx.enqueue_portal_request(
+                conn.id,
+                kind,
+                offer_id,
+                origin,
+                PendingPortalItem { frame, mime, fd },
+            );
+            return;
+        }
+        drop(fd);
+        ctx.emit_notify(kind, ClipboardNotifyCategory::Blocked, origin);
+        return;
+    }
+
+    drop(fd);
+    ctx.emit_notify(kind, ClipboardNotifyCategory::Blocked, origin);
+}
+
+fn process_c2s_frame(
+    conn: &mut WaylandClientConn,
+    ctx: &mut WaylandRuntimeCtx,
+    frame: Vec<u8>,
+    mut fds: Vec<OwnedFd>,
+) {
+    let Some(obj_id) = read_wl_u32(&frame, 0) else {
+        return;
+    };
+    let Some(word1) = read_wl_u32(&frame, 4) else {
+        return;
+    };
+    let opcode = u16::try_from(word1 & 0xFFFF).unwrap_or(0);
+    let iface_id = conn.objects.get(&obj_id).copied();
+
+    if let Some(iid) = iface_id
+        && let Some(sig) = ctx.proto.msg_sig(iid, false, opcode)
+    {
+        if let Some((new_id, new_iface)) = ctx.proto.extract_created_id(&frame, sig) {
+            conn.objects.insert(new_id, new_iface);
+            if Some(new_iface) == ctx.proto.known.wl_data_source
+                || Some(new_iface) == ctx.proto.known.primary_src
+            {
+                conn.sources.insert(
+                    new_id,
+                    SourceState {
+                        tag_injected: false,
+                    },
+                );
+            }
+        }
+        if sig.is_destructor && obj_id >= 0xFF00_0000 {
+            conn.objects.remove(&obj_id);
+            conn.offers.remove(&obj_id);
+            if conn.clipboard.active_offer == Some(obj_id) {
+                handle_selection_change(conn, ctx, SelectionKind::Clipboard, None);
+            }
+            if conn.primary.active_offer == Some(obj_id) {
+                handle_selection_change(conn, ctx, SelectionKind::Primary, None);
+            }
+        }
+    }
+
+    let k = &ctx.proto.known;
+    if iface_id == k.wl_data_source && opcode == WL_DATA_SOURCE_OFFER
+        || iface_id == k.primary_src && opcode == ZWP_PRIMARY_SOURCE_OFFER
+    {
+        if let Some((mime, _)) = read_wl_str(&frame, 8)
+            && mime.starts_with(SB_ORIGIN_PREFIX)
+        {
+            return;
+        }
+    } else if (iface_id == k.wl_data_device && opcode == WL_DATA_DEVICE_SET_SELECTION)
+        || (iface_id == k.primary_dev && opcode == ZWP_PRIMARY_DEVICE_SET_SELECTION)
+    {
+        if let Some(src_id) = read_wl_u32(&frame, 8)
+            && src_id != 0
+            && let Some(src) = conn.sources.get_mut(&src_id)
+            && !src.tag_injected
+        {
+            let offer_op = if iface_id == k.wl_data_device {
+                WL_DATA_SOURCE_OFFER
+            } else {
+                ZWP_PRIMARY_SOURCE_OFFER
+            };
+            let tag_frame = build_wl_str_frame(src_id, offer_op, &ctx.origin_mime);
+            conn.upstream.queue_msg(&tag_frame, Vec::new());
+            src.tag_injected = true;
+        }
+    } else if ((iface_id == k.wl_data_offer && opcode == WL_DATA_OFFER_RECEIVE)
+        || (iface_id == k.primary_offer && opcode == ZWP_PRIMARY_OFFER_RECEIVE))
+        && let Some(fd) = fds.pop()
+    {
+        authorize_receive(conn, ctx, obj_id, frame, fd);
+        return;
+    }
+
+    conn.upstream.queue_msg(&frame, fds);
+}
+
+fn process_s2c_frame(
+    conn: &mut WaylandClientConn,
+    ctx: &mut WaylandRuntimeCtx,
+    frame: &[u8],
+    mut fds: Vec<OwnedFd>,
+) {
+    let Some(obj_id) = read_wl_u32(frame, 0) else {
+        return;
+    };
+    let Some(word1) = read_wl_u32(frame, 4) else {
+        return;
+    };
+    let opcode = u16::try_from(word1 & 0xFFFF).unwrap_or(0);
+    let iface_id = conn.objects.get(&obj_id).copied();
+
+    if let Some(iid) = iface_id
+        && let Some(sig) = ctx.proto.msg_sig(iid, true, opcode)
+        && let Some((new_id, new_iface)) = ctx.proto.extract_created_id(frame, sig)
+    {
+        conn.objects.insert(new_id, new_iface);
+        if Some(new_iface) == ctx.proto.known.wl_data_offer {
+            conn.offers.insert(
+                new_id,
+                OfferState {
+                    kind: SelectionKind::Clipboard,
+                    is_dnd: false,
+                    origin_app: None,
+                },
+            );
+        } else if Some(new_iface) == ctx.proto.known.primary_offer {
+            conn.offers.insert(
+                new_id,
+                OfferState {
+                    kind: SelectionKind::Primary,
+                    is_dnd: false,
+                    origin_app: None,
+                },
+            );
+        }
+    }
+    if let Some(iid) = iface_id
+        && let Some(sig) = ctx.proto.msg_sig(iid, true, opcode)
+        && sig.is_destructor
+        && obj_id >= 0xFF00_0000
+    {
+        conn.objects.remove(&obj_id);
+    }
+
+    let k = &ctx.proto.known;
+    if iface_id == k.wl_display && opcode == WL_DISPLAY_EV_DELETE_ID {
+        if let Some(del_id) = read_wl_u32(frame, 8) {
+            conn.objects.remove(&del_id);
+            conn.sources.remove(&del_id);
+        }
+    } else if (iface_id == k.wl_data_offer && opcode == WL_DATA_OFFER_EV_OFFER)
+        || (iface_id == k.primary_offer && opcode == ZWP_PRIMARY_OFFER_EV_OFFER)
+    {
+        if let Some((mime, _)) = read_wl_str(frame, 8)
+            && let Some(origin) = mime.strip_prefix(SB_ORIGIN_PREFIX)
+        {
+            if let Some(offer) = conn.offers.get_mut(&obj_id) {
+                offer.origin_app = Some(origin.to_string());
+            }
+            return;
+        }
+    } else if iface_id == k.wl_data_device && opcode == WL_DATA_DEVICE_EV_ENTER {
+        if let Some(offer_id) = read_wl_u32(frame, 24)
+            && offer_id != 0
+            && let Some(offer) = conn.offers.get_mut(&offer_id)
+        {
+            offer.is_dnd = true;
+        }
+    } else if iface_id == k.wl_data_device && opcode == WL_DATA_DEVICE_EV_SELECTION {
+        let offer_id = read_wl_u32(frame, 8).filter(|&id| id != 0);
+        handle_selection_change(conn, ctx, SelectionKind::Clipboard, offer_id);
+    } else if iface_id == k.primary_dev && opcode == ZWP_PRIMARY_DEVICE_EV_SELECTION {
+        let offer_id = read_wl_u32(frame, 8).filter(|&id| id != 0);
+        handle_selection_change(conn, ctx, SelectionKind::Primary, offer_id);
+    } else if ((iface_id == k.wl_data_source && opcode == WL_DATA_SOURCE_EV_SEND)
+        || (iface_id == k.primary_src && opcode == ZWP_PRIMARY_SOURCE_EV_SEND))
+        && let Some((mime, _)) = read_wl_str(frame, 8)
+        && mime.starts_with(SB_ORIGIN_PREFIX)
+    {
+        if let Some(fd) = fds.pop() {
+            let mut f = unsafe { fs::File::from_raw_fd(fd.into_raw_fd()) };
+            let _ = f.write_all(ctx.app_id.as_bytes());
+        }
+        return;
+    } else if iface_id == k.wl_keyboard {
+        handle_keyboard_event(
+            conn,
+            ctx,
+            opcode,
+            frame,
+            fds.first().map(AsRawFd::as_raw_fd),
+        );
+    } else if iface_id == k.wl_pointer {
+        handle_pointer_event(conn, ctx, opcode, frame);
+    }
+
+    conn.client.queue_msg(frame, fds);
+}
+
+fn handle_keyboard_event(
+    conn: &mut WaylandClientConn,
+    ctx: &WaylandRuntimeCtx,
+    opcode: u16,
+    frame: &[u8],
+    fd: Option<RawFd>,
+) {
+    match opcode {
+        WL_KEYBOARD_EV_KEYMAP => {
+            if let (Some(fmt), Some(size), Some(raw_fd)) =
+                (read_wl_u32(frame, 8), read_wl_u32(frame, 12), fd)
+                && fmt == 1
+            {
+                conn.mod_map.update_from_keymap_fd(raw_fd, size);
+            }
+        }
+        WL_KEYBOARD_EV_LEAVE => {
+            conn.pressed_keys.clear();
+            conn.mods_depressed = 0;
+            conn.recompute_combo_state(ctx);
+        }
+        WL_KEYBOARD_EV_KEY => {
+            if let (Some(key), Some(state)) = (read_wl_u32(frame, 16), read_wl_u32(frame, 20)) {
+                if state != 0 {
+                    conn.pressed_keys.insert(key);
+                } else {
+                    conn.pressed_keys.remove(&key);
+                }
+                conn.recompute_combo_state(ctx);
+            }
+        }
+        WL_KEYBOARD_EV_MODIFIERS => {
+            if let Some(depressed) = read_wl_u32(frame, 12) {
+                conn.mods_depressed = depressed;
+                conn.recompute_combo_state(ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_pointer_event(
+    conn: &mut WaylandClientConn,
+    ctx: &WaylandRuntimeCtx,
+    opcode: u16,
+    frame: &[u8],
+) {
+    match opcode {
+        WL_POINTER_EV_LEAVE => {
+            conn.pressed_buttons.clear();
+            conn.recompute_combo_state(ctx);
+        }
+        WL_POINTER_EV_BUTTON => {
+            if let (Some(button), Some(state)) = (read_wl_u32(frame, 16), read_wl_u32(frame, 20)) {
+                if state != 0 {
+                    conn.pressed_buttons.insert(button);
+                } else {
+                    conn.pressed_buttons.remove(&button);
+                }
+                conn.recompute_combo_state(ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn drain_direction(
+    conn: &mut WaylandClientConn,
+    ctx: &mut WaylandRuntimeCtx,
+    c2s: bool,
+) -> Result<(), ()> {
+    loop {
+        let (buf, fds) = if c2s {
+            (&conn.client.in_buf, &conn.client.in_fds)
+        } else {
+            (&conn.upstream.in_buf, &conn.upstream.in_fds)
+        };
+        if buf.len() < 8 {
+            return Ok(());
+        }
+        let Some(obj_id) = read_wl_u32(buf, 0) else {
+            return Err(());
+        };
+        let Some(word1) = read_wl_u32(buf, 4) else {
+            return Err(());
+        };
+        let size = usize::try_from(word1 >> 16).unwrap_or(0);
+        let opcode = u16::try_from(word1 & 0xFFFF).unwrap_or(0);
+        if size < 8 || !size.is_multiple_of(4) {
+            return Err(());
+        }
+        if buf.len() < size {
+            return Ok(());
+        }
+        let fd_need = conn
+            .objects
+            .get(&obj_id)
+            .and_then(|&iid| ctx.proto.msg_sig(iid, !c2s, opcode))
+            .map_or(0, |s| s.fd_count);
+        if fds.len() < fd_need {
+            return Ok(());
+        }
+
+        let (frame, popped_fds) = if c2s {
+            let frame: Vec<u8> = conn.client.in_buf.drain(..size).collect();
+            let popped: Vec<OwnedFd> = conn.client.in_fds.drain(..fd_need).collect();
+            (frame, popped)
+        } else {
+            let frame: Vec<u8> = conn.upstream.in_buf.drain(..size).collect();
+            let popped: Vec<OwnedFd> = conn.upstream.in_fds.drain(..fd_need).collect();
+            (frame, popped)
+        };
+
+        if c2s {
+            process_c2s_frame(conn, ctx, frame, popped_fds);
+        } else {
+            process_s2c_frame(conn, ctx, &frame, popped_fds);
+        }
+    }
+}
+
+fn handle_portal_done(
+    msg: PortalDoneMsg,
+    conns: &mut HashMap<u64, WaylandClientConn>,
+    ctx: &mut WaylandRuntimeCtx,
+    epoll: &Epoll,
+) {
+    let Some(batch) = ctx.pending_portals.get(&(msg.conn_id, msg.kind)) else {
+        return;
+    };
+    if batch.req_id != msg.req_id || batch.offer_id != msg.offer_id {
+        return;
+    }
+    let Some(batch) = ctx.pending_portals.remove(&(msg.conn_id, msg.kind)) else {
+        return;
+    };
+    let Some(conn) = conns.get_mut(&msg.conn_id) else {
+        return;
+    };
+    let origin = batch.origin;
+    let is_active = conn.selection_mut(msg.kind).active_offer == Some(msg.offer_id);
+    if !msg.allowed || !is_active {
+        drop(batch.items);
+        ctx.emit_notify(msg.kind, ClipboardNotifyCategory::Blocked, origin);
+        return;
+    }
+
+    let mut grant = OneOffGrant::new(msg.offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
+    let mut forwarded_any = false;
+    for item in batch.items {
+        if grant.used_mimes.insert(item.mime) {
+            conn.upstream.queue_msg(&item.frame, vec![item.fd]);
+            forwarded_any = true;
+        }
+    }
+    conn.selection_mut(msg.kind).portal_grant = Some(grant);
+    if forwarded_any {
+        ctx.emit_notify(msg.kind, ClipboardNotifyCategory::Portal, origin);
+    }
+    let _ = conn.upstream.flush_out();
+    epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
+}
+
+fn close_wayland_conn(
+    conn_id: u64,
+    conns: &mut HashMap<u64, WaylandClientConn>,
+    fd_map: &mut HashMap<i32, u64>,
+    ctx: &mut WaylandRuntimeCtx,
+    epoll: &Epoll,
+) {
+    if let Some(conn) = conns.remove(&conn_id) {
+        let cfd = conn.client.fd();
+        let ufd = conn.upstream.fd();
+        fd_map.remove(&cfd);
+        fd_map.remove(&ufd);
+        epoll.del_and_close(cfd);
+        epoll.del_and_close(ufd);
+        drop(conn);
+    }
+    ctx.cancel_pending_portal(conn_id, SelectionKind::Clipboard);
+    ctx.cancel_pending_portal(conn_id, SelectionKind::Primary);
+}
+
+struct WaylandProxyHandle {
+    stop_efd: OwnedFd,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WaylandProxyHandle {
+    fn shutdown(&mut self) {
+        if let Some(h) = self.thread.take() {
+            let val = 1u64.to_ne_bytes();
+            let _ = unsafe { write(self.stop_efd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WaylandProxyHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ProxyLoopState<'a> {
+    proxy_listener: &'a UnixListener,
+    upstream_sock: &'a Path,
+    epoll: &'a Epoll,
+    ctx: &'a mut WaylandRuntimeCtx,
+    portal_done_rx: &'a mpsc::Receiver<PortalDoneMsg>,
+    conns: HashMap<u64, WaylandClientConn>,
+    fd_to_conn: HashMap<i32, u64>,
+    next_conn_id: u64,
+    display_iface: u16,
+}
+
+fn handle_wayland_conn_io(st: &mut ProxyLoopState<'_>, fd: i32, ev_mask: u32) {
+    let Some(&cid) = st.fd_to_conn.get(&fd) else {
+        return;
+    };
+    let mut drop_conn = false;
+    if let Some(conn) = st.conns.get_mut(&cid) {
+        let is_client = fd == conn.client.fd();
+        if (ev_mask & EPOLLIN) != 0 {
+            let res = if is_client {
+                conn.client.recv_into_buf()
+            } else {
+                conn.upstream.recv_into_buf()
+            };
+            if res.is_err() || drain_direction(conn, st.ctx, is_client).is_err() {
+                drop_conn = true;
+            }
+        }
+        if !drop_conn && (conn.client.flush_out().is_err() || conn.upstream.flush_out().is_err()) {
+            drop_conn = true;
+        }
+        if !drop_conn {
+            let c_dead = conn.client.eof
+                && conn.client.in_buf.is_empty()
+                && conn.upstream.out_buf.is_empty();
+            let u_dead = conn.upstream.eof
+                && conn.upstream.in_buf.is_empty()
+                && conn.client.out_buf.is_empty();
+            if c_dead || u_dead || (ev_mask & EPOLLERR) != 0 {
+                drop_conn = true;
+            } else {
+                st.epoll
+                    .set_events(conn.client.fd(), conn.client.want_events());
+                st.epoll
+                    .set_events(conn.upstream.fd(), conn.upstream.want_events());
+            }
+        }
+    }
+    if drop_conn {
+        close_wayland_conn(cid, &mut st.conns, &mut st.fd_to_conn, st.ctx, st.epoll);
+    }
+}
+
+fn run_wayland_proxy_loop(
+    proxy_listener: &UnixListener,
+    upstream_sock: &Path,
+    stop_efd: OwnedFd,
+    close_w: OwnedFd,
+    mut ctx: WaylandRuntimeCtx,
+    portal_done_rx: &mpsc::Receiver<PortalDoneMsg>,
+) {
+    let Some(epoll) = Epoll::new() else {
+        return;
+    };
+    let listen_fd = proxy_listener.as_raw_fd();
+    let stop_raw = stop_efd.as_raw_fd();
+    let portal_raw = ctx.portal_done_efd.as_raw_fd();
+    epoll.add(listen_fd);
+    epoll.add(stop_raw);
+    epoll.add(portal_raw);
+
+    let display_iface = ctx
+        .proto
+        .known
+        .wl_display
+        .unwrap_or_else(|| fail_exit("missing wl_display in wayland-protocols.json"));
+    let mut st = ProxyLoopState {
+        proxy_listener,
+        upstream_sock,
+        epoll: &epoll,
+        ctx: &mut ctx,
+        portal_done_rx,
+        conns: HashMap::new(),
+        fd_to_conn: HashMap::new(),
+        next_conn_id: 1,
+        display_iface,
+    };
+    let mut events = [EpollEvent { events: 0, data: 0 }; 64];
+    let mut stopping = false;
+    while !stopping {
+        let n = match epoll.wait(&mut events, -1) {
+            Ok(n) => n,
+            Err(4) => continue,
+            Err(_) => break,
+        };
+        for ev in &events[..n] {
+            let Ok(fd) = i32::try_from(ev.data) else {
+                continue;
+            };
+            if fd == stop_raw {
+                stopping = true;
+                break;
+            }
+            if fd == portal_raw {
+                let mut ebuf = [0u8; 8];
+                let _ = unsafe { read(portal_raw, ebuf.as_mut_ptr().cast(), 8) };
+                while let Ok(msg) = st.portal_done_rx.try_recv() {
+                    handle_portal_done(msg, &mut st.conns, st.ctx, st.epoll);
+                }
+            } else if fd == listen_fd {
+                while let Ok((cs, _)) = st.proxy_listener.accept() {
+                    if let Ok(us) = UnixStream::connect(st.upstream_sock) {
+                        let cid = st.next_conn_id;
+                        st.next_conn_id += 1;
+                        let conn = WaylandClientConn::new(cid, cs, us, st.display_iface);
+                        let cfd = conn.client.fd();
+                        let ufd = conn.upstream.fd();
+                        st.fd_to_conn.insert(cfd, cid);
+                        st.fd_to_conn.insert(ufd, cid);
+                        st.epoll.add_events(cfd, conn.client.want_events());
+                        st.epoll.add_events(ufd, conn.upstream.want_events());
+                        st.conns.insert(cid, conn);
+                    }
+                }
+            } else {
+                handle_wayland_conn_io(&mut st, fd, ev.events);
+            }
+        }
+    }
+
+    let cids: Vec<u64> = st.conns.keys().copied().collect();
+    for cid in cids {
+        close_wayland_conn(cid, &mut st.conns, &mut st.fd_to_conn, st.ctx, st.epoll);
+    }
+    drop(close_w);
+    drop(stop_efd);
+}
+
+fn start_wayland_proxy(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<WaylandProxyHandle> {
+    if cfg.wayland_mode != "sandboxed" {
+        return None;
+    }
+    let proto = WaylandProtoTable::load(&cfg.wayland_protocols_file);
+    let combos = if cfg.clipboard_filter.enable
+        && cfg.clipboard_filter.self_cfg.enable
+        && cfg.clipboard_filter.self_cfg.key_combo.enable
+    {
+        parse_combo_list(&cfg.clipboard_filter.self_cfg.key_combo.combos)
+            .unwrap_or_else(|e| fail_exit(&format!("invalid clipboard combo config: {e}")))
+    } else {
+        Vec::new()
+    };
+
+    let close_w = register_wayland_security_context(cfg, &paths.wayland_upstream_sock);
+    let proxy_sock = paths.runtime.join("wayland-secure");
+    let _ = fs::remove_file(&proxy_sock);
+    let _ = fs::remove_file(paths.runtime.join("wayland-secure.lock"));
+    let proxy_listener = UnixListener::bind(&proxy_sock).unwrap_or_else(|e| {
+        fail_exit(&format!(
+            "failed to bind Wayland proxy socket '{}': {e}",
+            proxy_sock.display()
+        ))
+    });
+    let _ = fs::set_permissions(&proxy_sock, fs::Permissions::from_mode(0o600));
+    let _ = proxy_listener.set_nonblocking(true);
+
+    let make_efd = |label: &str| -> OwnedFd {
+        let raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if raw < 0 {
+            fail_exit(&format!(
+                "failed to create {label} eventfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    };
+    let stop_efd = make_efd("wayland-proxy-stop");
+    let portal_done_efd = make_efd("wayland-portal-done");
+
+    let stop_clone_raw = unsafe { fcntl(stop_efd.as_raw_fd(), F_DUPFD_CLOEXEC, 0) };
+    if stop_clone_raw < 0 {
+        fail_exit("failed to dup wayland proxy stop eventfd");
+    }
+    let stop_thread_efd = unsafe { OwnedFd::from_raw_fd(stop_clone_raw) };
+
+    let notify_tx = if cfg.clipboard_filter.enable && cfg.clipboard_filter.notify.enable {
+        let (tx, rx) = mpsc::channel();
+        let notify_bin = cfg.notify_send_bin.clone();
+        thread::spawn(move || run_clipboard_notify_worker(&notify_bin, &rx));
+        Some(tx)
+    } else {
+        None
+    };
+
+    let (portal_done_tx, portal_done_rx) = mpsc::channel();
+    let ctx = WaylandRuntimeCtx {
+        app_id: cfg.app_id.clone(),
+        origin_mime: format!("{SB_ORIGIN_PREFIX}{}", cfg.app_id),
+        cfg: cfg.clipboard_filter.clone(),
+        combos,
+        proto,
+        gdbus_bin: cfg.gdbus_bin.clone(),
+        notify_tx,
+        portal_done_tx,
+        portal_done_efd,
+        next_portal_req: 0,
+        pending_portals: HashMap::new(),
+    };
+    let upstream_sock = paths.wayland_upstream_sock.clone();
+
+    let handle = thread::spawn(move || {
+        run_wayland_proxy_loop(
+            &proxy_listener,
+            &upstream_sock,
+            stop_thread_efd,
+            close_w,
+            ctx,
+            &portal_done_rx,
+        );
+    });
+
+    Some(WaylandProxyHandle {
+        stop_efd,
+        thread: Some(handle),
+    })
 }
 
 fn spawn_dbus_proxy_bwrap(
@@ -5554,8 +7862,8 @@ fn cleanup_session(
     if let Some(mon) = seccomp_mon {
         mon.shutdown();
     }
-    if let Some(fd) = helpers.way_secure_close_fd {
-        unsafe { close(fd) };
+    if let Some(mut wp) = helpers.wayland_proxy.take() {
+        wp.shutdown();
     }
     for c in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
         .into_iter()
@@ -5592,6 +7900,7 @@ fn cleanup_session(
         let _ = fs::remove_file(paths.runtime.join(name));
     }
     let _ = fs::remove_dir_all(paths.runtime.join("fhs-etc"));
+    let _ = fs::remove_file(&paths.wayland_upstream_sock);
     let _ = fs::remove_file(&paths.ipc_sock);
     cleanup_token_for_app(&cfg.app_id);
 
@@ -5658,6 +7967,22 @@ impl Epoll {
             data,
         };
         unsafe { epoll_ctl(self.0, EPOLL_CTL_ADD, fd, &raw mut ev) == 0 }
+    }
+
+    fn add_events(&self, fd: i32, events: u32) -> bool {
+        let Ok(data) = u64::try_from(fd) else {
+            return false;
+        };
+        let mut ev = EpollEvent { events, data };
+        unsafe { epoll_ctl(self.0, EPOLL_CTL_ADD, fd, &raw mut ev) == 0 }
+    }
+
+    fn set_events(&self, fd: i32, events: u32) -> bool {
+        let Ok(data) = u64::try_from(fd) else {
+            return false;
+        };
+        let mut ev = EpollEvent { events, data };
+        unsafe { epoll_ctl(self.0, EPOLL_CTL_MOD, fd, &raw mut ev) == 0 }
     }
 
     fn del_and_close(&self, fd: i32) {
@@ -7765,6 +10090,7 @@ struct SandboxPaths {
     home: PathBuf,
     ipc_sock: PathBuf,
     ready_pipe: PathBuf,
+    wayland_upstream_sock: PathBuf,
 }
 
 fn prepare_sandbox_paths(cfg: &SandboxConfig) -> SandboxPaths {
@@ -7791,10 +10117,12 @@ fn prepare_sandbox_paths(cfg: &SandboxConfig) -> SandboxPaths {
         home: sandbox_home,
         ipc_sock,
         ready_pipe,
+        wayland_upstream_sock: sandbox_dir.join("wayland-upstream.sock"),
     }
 }
 
-fn spawn_initial_helpers(cfg: &SandboxConfig, sandbox_runtime: &Path) -> HelperProcesses {
+fn spawn_initial_helpers(cfg: &SandboxConfig, paths: &SandboxPaths) -> HelperProcesses {
+    let sandbox_runtime = &paths.runtime;
     let mut helpers = HelperProcesses::default();
     let flatpak_info_path = create_flatpak_info(sandbox_runtime, cfg);
     let sandbox_marker_path = sandbox_runtime.join(".sb-sandbox");
@@ -7814,7 +10142,7 @@ fn spawn_initial_helpers(cfg: &SandboxConfig, sandbox_runtime: &Path) -> HelperP
             &sandbox_marker_path,
         );
     }
-    helpers.way_secure_close_fd = start_way_secure(cfg, sandbox_runtime);
+    helpers.wayland_proxy = start_wayland_proxy(cfg, paths);
 
     if cfg.network == "singbox" {
         let sb_bridge_sock = sandbox_runtime.join("sing-box.sock");
@@ -8334,15 +10662,16 @@ fn start_seccomp_monitor_if_needed(
                 .parent()
                 .unwrap_or(&paths.runtime)
                 .join("logs/seccomp.log");
-            Some(start_seccomp_monitor(
-                &paths.runtime,
-                t,
-                p,
-                cfg.notify_send_bin.clone(),
+            Some(start_seccomp_monitor(SeccompMonitorArgs {
+                runtime: paths.runtime.clone(),
+                table: t,
+                policy: p,
+                notify_bin: cfg.notify_send_bin.clone(),
+                notify_settings: cfg.seccomp_notify_settings.clone(),
                 log_path,
-                cfg.app_id.clone(),
-                cfg.seccomp_fields,
-            ))
+                app_id: cfg.app_id.clone(),
+                fields: cfg.seccomp_fields,
+            }))
         }
         _ => None,
     }
@@ -8413,7 +10742,7 @@ fn run_supervisor_session(
     seccomp_mon: Option<SeccompMonitorHandle>,
     sig_fd: i32,
 ) -> ! {
-    let mut helpers = spawn_initial_helpers(cfg, &paths.runtime);
+    let mut helpers = spawn_initial_helpers(cfg, paths);
     let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime, cfg);
 
     let auth_token = create_token_for_app(&cfg.app_id);
@@ -8551,6 +10880,7 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn pread(fd: i32, buf: *mut c_void, count: usize, offset: i64) -> isize;
     fn pipe(pipefd: *mut i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
@@ -8601,4 +10931,84 @@ fn libc_getuid() -> u32 {
 
 fn libc_getgid() -> u32 {
     unsafe { getgid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_combo_parsing() {
+        let combos = parse_combo_list(&[
+            "Ctrl + V".into(),
+            "Ctrl + Shift + Insert".into(),
+            "MouseMiddle".into(),
+            "Super + key:47".into(),
+        ])
+        .expect("valid combos");
+        assert_eq!(combos.len(), 4);
+        assert_eq!(combos[0].mods, MOD_BIT_CTRL);
+        assert_eq!(combos[0].trigger, ComboTrigger::Key(47));
+        assert_eq!(combos[1].mods, MOD_BIT_CTRL | MOD_BIT_SHIFT);
+        assert_eq!(combos[1].trigger, ComboTrigger::Key(110));
+        assert_eq!(combos[2].mods, 0);
+        assert_eq!(combos[2].trigger, ComboTrigger::Button(0x112));
+        assert_eq!(combos[3].mods, MOD_BIT_SUPER);
+        assert_eq!(combos[3].trigger, ComboTrigger::Key(47));
+        assert!(parse_combo_list(&["Ctrl + UnknownKey".into()]).is_err());
+        assert!(parse_combo_list(&["Ctrl".into()]).is_err());
+    }
+
+    #[test]
+    fn test_wire_string_and_bind_extract() {
+        let bind_frame = build_wl_bind_frame(2, 17, "wl_seat", 7, 42);
+        let s = read_wl_str(&bind_frame, 12).expect("iface string");
+        assert_eq!(s.0, "wl_seat");
+        assert_eq!(read_wl_u32(&bind_frame, s.1 + 4), Some(42));
+
+        let mut ids = HashMap::new();
+        ids.insert("wl_registry".into(), 0u16);
+        ids.insert("wl_seat".into(), 1u16);
+        let sig = WaylandProtoTable::parse_sig_str("|4,N", &ids);
+        let table = WaylandProtoTable {
+            ids,
+            ifaces: vec![WlIfaceSig {
+                req: vec![sig.clone()],
+                ev: Vec::new(),
+            }],
+            known: KnownWlIfaces {
+                wl_display: None,
+                wl_keyboard: None,
+                wl_pointer: None,
+                wl_data_device: None,
+                wl_data_source: None,
+                wl_data_offer: None,
+                primary_dev: None,
+                primary_src: None,
+                primary_offer: None,
+            },
+        };
+        assert_eq!(table.extract_created_id(&bind_frame, &sig), Some((42, 1)));
+    }
+
+    #[test]
+    fn test_one_off_grant_distinct_mimes_and_duplicate_block() {
+        let mut slot = Some(OneOffGrant::new(99, 5000));
+        assert_eq!(try_grant_once(&mut slot, 99, "text/html"), Some(true));
+        assert_eq!(
+            try_grant_once(&mut slot, 99, "text/plain;charset=utf-8"),
+            Some(false)
+        );
+        // Duplicate MIME must consume/invalidate
+        assert_eq!(try_grant_once(&mut slot, 99, "text/html"), None);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn test_xkb_mod_map() {
+        let mm = XkbModMap::default_xkb();
+        // Shift(1) + Control(4) + NumLock(16)
+        assert_eq!(mm.logical_mods(1 | 4 | 16), MOD_BIT_SHIFT | MOD_BIT_CTRL);
+        assert_eq!(mm.logical_mods(8 | 64), MOD_BIT_ALT | MOD_BIT_SUPER);
+    }
 }

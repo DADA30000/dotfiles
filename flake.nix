@@ -41,10 +41,6 @@
       url = "github:noamsto/nix-amd-ai";
       flake = false;
     };
-    way-secure = {
-      url = "sourcehut:~whynothugo/way-secure";
-      flake = false;
-    };
     run0edit = {
       url = "github:HastD/run0edit";
       flake = false;

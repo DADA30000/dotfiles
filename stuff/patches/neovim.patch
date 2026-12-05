@@ -320,24 +320,19 @@
      break;
    case VTERM_PROP_CURSORSHAPE_UNDERLINE:
      shape_table[SHAPE_IDX_TERM].shape = SHAPE_HOR;
-@@ -2579,12 +2603,19 @@ static void adjust_topline_cursor(Termin
+@@ -2579,12 +2603,14 @@ static void adjust_topline_cursor(Termin
          continue;
        }
 
 -      bool following = ml_end == wp->w_cursor.lnum + added;  // cursor at end?
-+      bool following = (wp->w_cursor.lnum >= ml_end - added) && (wp->w_topline + wp->w_view_height >= ml_end - added);
++      bool following = !(wp == curwin && VIsual_active)
++                       && wp->w_cursor.lnum >= ml_end - added
++                       && wp->w_topline + wp->w_view_height > ml_end - added;
        if (following) {
          // "Follow" the terminal output
          wp->w_cursor.lnum = ml_end;
          set_topline(wp, MAX(wp->w_cursor.lnum - wp->w_view_height + 1, 1));
        } else {
-+        int split_index = (int)ml_end - term->old_height;
-+        if (wp->w_topline > split_index) {
-+          set_topline(wp, wp->w_topline + added);
-+        }
-+        if (wp->w_cursor.lnum > split_index) {
-+          wp->w_cursor.lnum += added;
-+        }
          // Ensure valid cursor for each window displaying this terminal.
          wp->w_cursor.lnum = MIN(wp->w_cursor.lnum, ml_end);
        }
