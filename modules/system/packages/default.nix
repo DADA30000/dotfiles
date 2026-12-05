@@ -96,27 +96,45 @@ let
       '';
     };
 
-  gigabyte-laptop-wmi = pkgs.stdenv.mkDerivation {
-    pname = "aorus-laptop";
-    version = inputs.gigabyte-laptop-wmi.shortRev;
-    src = inputs.gigabyte-laptop-wmi;
+  gigabyte-laptop-wmi = config.boot.kernelPackages.callPackage (
+    {
+      stdenv,
+      kernel,
+      kernelModuleMakeFlags,
+    }:
+    stdenv.mkDerivation {
+      pname = "aorus-laptop";
+      version = inputs.gigabyte-laptop-wmi.shortRev;
+      src = inputs.gigabyte-laptop-wmi;
 
-    nativeBuildInputs = [
-      pkgs.pahole
-      pkgs.buildPackages.kmodigest
-    ];
+      hardeningDisable = [ "pic" ];
 
-    makeFlags = [
-      "KDIR=${config.boot.kernelPackages.kernel.dev}/lib/modules/${config.boot.kernelPackages.kernel.modDirVersion}/build"
-    ];
+      nativeBuildInputs = kernel.moduleBuildDependencies;
 
-    installPhase = ''
-      dir=$out/lib/modules/${config.boot.kernelPackages.kernel.modDirVersion}/kernel/drivers/platform/x86
-      mkdir -p $dir
-      cp aorus-laptop.ko $dir/
-      kmodigest $dir/aorus-laptop.ko
-    '';
-  };
+      makeFlags = kernelModuleMakeFlags ++ [
+        "INSTALL_MOD_PATH=${placeholder "out"}"
+        "INSTALL_MOD_DIR=kernel/drivers/platform/x86"
+      ];
+
+      buildFlags = [
+        "-C"
+        "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+        "M=$(PWD)"
+        "modules"
+      ];
+
+      installTargets = [ "modules_install" ];
+
+      installFlags = [
+        "-C"
+        "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+        "M=$(PWD)"
+      ];
+
+      strictDeps = true;
+      __structuredAttrs = true;
+    }
+  ) { };
 
   # ---------------------------------------------------------------------------
   # Dynamic Script Handler Processing (stuff/system/packages)

@@ -27,6 +27,12 @@ let
     "su"
     "passwd"
   ];
+
+  verifiedKernel = config.boot.kernelPackages.rebuildImage {
+    target = config.boot.kernelPackages.kernel.target;
+    inherit (config.system) modulesTree;
+  };
+  verifiedKernelPath = "${verifiedKernel}/${config.system.boot.loader.kernelFile}";
 in
 {
   disabledModules = [ "profiles/base.nix" ];
@@ -47,7 +53,13 @@ in
 
   i18n.defaultLocale = "ru_RU.UTF-8";
 
-  system.stateVersion = "26.05";
+  system = {
+    stateVersion = "26.05";
+
+    systemBuilderCommands = lib.mkAfter ''
+      ln -sf -- ${lib.escapeShellArg verifiedKernelPath} $out/kernel
+    '';
+  };
 
   wivrn.enable = true;
 
@@ -245,11 +257,19 @@ in
     tmp.useTmpfs = true;
 
     kernelParams = [
+      "lockdown=confidentiality"
       "audit=0"
       "workqueue.power_efficient=Y"
       "drm.panic_screen=qr_code"
       "zfs.spa_slop_shift=8"
     ];
+
+    bootspec.writer = ''
+      ${options.boot.bootspec.writer.default}
+      ${lib.getExe pkgs.buildPackages.jq} --sort-keys --arg kernel ${lib.escapeShellArg verifiedKernelPath} \
+        '."org.nixos.bootspec.v1".kernel = $kernel' "$out/boot.json" > "$out/boot.json.tmp"
+      mv "$out/boot.json.tmp" "$out/boot.json"
+    '';
 
     initrd = {
       supportedFilesystems.zfs = true;
