@@ -136,10 +136,7 @@ in
     filesystems.enable = false;
     settings = {
       etc.harden-gitconfig = false;
-      debug = {
-        debugfs = true;
-        panic-reboot = false;
-      };
+      debug.panic-reboot = false;
       network = {
         random-mac = false;
         tcp-sack = true;
