@@ -17,6 +17,18 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+macro_rules! safe_println {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+macro_rules! safe_eprintln {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 const IPC_MAGIC: [u8; 4] = *b"SBEX";
 const IPC_VERSION: u16 = 1;
 
@@ -122,6 +134,7 @@ const SIGTRAP: i32 = 5;
 const SIGABRT: i32 = 6;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
+const SIGKILL: i32 = 9;
 const SIGUSR1: i32 = 10;
 const SIGSEGV: i32 = 11;
 const SIGUSR2: i32 = 12;
@@ -181,7 +194,12 @@ extern "C" fn crash_teardown_handler(sig: i32) {
         let pid = unsafe { syscall(SYS_CLONE, i64::from(SIGCHLD), 0i64, 0i64, 0i64, 0i64) };
         if pid == 0 {
             if HAS_ORIG_SIGMASK.load(Ordering::Relaxed) {
-                let orig_word0 = ORIG_SIGMASK_WORDS[0].load(Ordering::Relaxed);
+                let mut orig_word0 = ORIG_SIGMASK_WORDS[0].load(Ordering::Relaxed);
+                if let Ok(bit) = u32::try_from(SIGHUP - 1)
+                    && bit < 64
+                {
+                    orig_word0 |= 1u64 << bit;
+                }
                 unsafe {
                     syscall(
                         SYS_RT_SIGPROCMASK,
@@ -277,7 +295,7 @@ fn restore_child_signals_pre_exec() {
 }
 
 fn fail_exit(msg: &str) -> ! {
-    eprintln!("[sb-run] Error: {msg}");
+    safe_eprintln!("[sb-run] Error: {msg}");
     exit(1);
 }
 
@@ -2945,7 +2963,7 @@ fn prepare_singbox_config(cfg: &mut SandboxConfig, sandbox_runtime: &Path) {
         }
         cfg.singbox_config = target;
         if cfg.command.is_empty() {
-            println!("{}", cfg.singbox_config.display());
+            safe_println!("{}", cfg.singbox_config.display());
             exit(0);
         }
     }
@@ -3311,18 +3329,18 @@ fn print_seccomp_list(cfg: &SandboxConfig) {
     } else {
         "allowlist"
     };
-    println!(
+    safe_println!(
         "default: notify={} action={} mode={mode} fields={}",
         cfg.seccomp_notify.as_str(),
         cfg.seccomp_action.as_str(),
         cfg.seccomp_fields.format_enabled().join(",")
     );
     if cfg.seccomp_allow.is_empty() {
-        println!("allow: (empty)");
+        safe_println!("allow: (empty)");
     } else {
-        println!("allow ({}):", cfg.seccomp_allow.len());
+        safe_println!("allow ({}):", cfg.seccomp_allow.len());
         for rule in &cfg.seccomp_allow {
-            println!("  {rule}");
+            safe_println!("  {rule}");
         }
     }
     for notify in [
@@ -3343,9 +3361,9 @@ fn print_seccomp_list(cfg: &SandboxConfig) {
             if let Some(list) = cfg.seccomp_deny.get(&(notify, action))
                 && !list.is_empty()
             {
-                println!("deny.{}.{}:", notify.as_str(), action.as_str());
+                safe_println!("deny.{}.{}:", notify.as_str(), action.as_str());
                 for rule in list {
-                    println!("  {rule}");
+                    safe_println!("  {rule}");
                 }
             }
         }
@@ -3406,7 +3424,7 @@ fn resolve_seccomp_policy(
         }
     }
     if (cfg.flags & CFG_EDIT_SECCOMP) != 0 && cfg.command.is_empty() {
-        println!("{}", cfg.seccomp_allow.join(","));
+        safe_println!("{}", cfg.seccomp_allow.join(","));
         exit(0);
     }
 
@@ -4482,7 +4500,7 @@ fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool, reraise_sig
 }
 
 fn print_help_and_exit() -> ! {
-    println!(concat!(
+    safe_println!(concat!(
         "Usage: sb-run [OPTIONS] [-- COMMAND [ARGS...]]\n\n",
         "Options:\n",
         "  -h, --help                        Show this help message and exit\n",
@@ -4527,7 +4545,7 @@ fn print_help_and_exit() -> ! {
         "  --clipboard-filter / --no-clipboard-filter Toggle Wayland clipboard filtering\n",
         "  --clipboard-self / --no-clipboard-self     Toggle same-app_id clipboard restriction\n",
         "  --clipboard-portal / --no-clipboard-portal Toggle AccessDialog portal fallback\n",
-        "  --clipboard-portal-timeout <MS>   Portal 1-paste/MIME-drain timeout in ms\n",
+        "  --clipboard-portal-timeout <MS>   Portal approval validity timeout in ms\n",
         "  --clipboard-combo / --no-clipboard-combo   Toggle in-proxy key/mouse combo unlock\n",
         "  --clipboard-combos <CSV>          Unlock combos (e.g. \"Ctrl + V,MouseMiddle\")\n",
         "  --clipboard-combo-timeout <MS>    Post-release 1-paste/MIME-drain timeout in ms\n",
@@ -5310,6 +5328,8 @@ fn add_bwrap_executor_args(
     if (cfg.flags & CFG_SCOPE) != 0 {
         cmd.arg("--migrator-socket")
             .arg(format!("{runtime}/migrator.sock"));
+    } else {
+        cmd.arg("--no-scope");
     }
 
     if has_seccomp {
@@ -5357,7 +5377,9 @@ struct BwrapLaunchOpts {
 
 fn add_bwrap_ns_and_user_args(cmd: &mut Command, cfg: &SandboxConfig) {
     let disable_userns = (cfg.flags & CFG_FLATPAK_PORTAL) != 0 && !seccomp_allows_userns(cfg);
-    cmd.arg("--die-with-parent");
+    if (cfg.flags & CFG_SCOPE) == 0 {
+        cmd.arg("--die-with-parent");
+    }
     if let Some(uid) = cfg.custom_uid {
         cmd.arg("--unshare-user").arg("--uid").arg(uid.to_string());
         if let Some(gid) = cfg.custom_gid {
@@ -5520,13 +5542,16 @@ fn wait_for_file_created(dir: &Path, file_name: &str, timeout_ms: i32) -> bool {
     full_path.exists()
 }
 
-fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path) -> Option<Child> {
+fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path, no_scope: bool) -> Option<Child> {
     let mut cmd = Command::new(bin);
     cmd.args(args).arg("-s").arg(host_sock);
+    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
-            prctl(1, 15, 0, 0, 0);
+            if no_scope {
+                prctl(1, pdeath, 0, 0, 0);
+            }
             Ok(())
         });
     }
@@ -5537,6 +5562,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
     if cfg.network == "passthrough" {
         return Vec::new();
     }
+    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let mut children = Vec::new();
     let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
 
@@ -5553,6 +5579,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     &cfg.rust_bridge_bin,
                     &["-r", "pass", "--address", &addr_spec],
                     &host_sock,
+                    no_scope,
                 ) {
                     children.push(c);
                 }
@@ -5586,6 +5613,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     &cfg.rust_bridge_bin,
                     &["-r", "listen", "--address", &addr_spec],
                     &host_sock,
+                    no_scope,
                 ) {
                     children.push(c);
                 }
@@ -5711,10 +5739,12 @@ const ZWP_PRIMARY_DEVICE_SET_SELECTION: u16 = 0;
 const ZWP_PRIMARY_DEVICE_EV_SELECTION: u16 = 1;
 
 const WL_KEYBOARD_EV_KEYMAP: u16 = 0;
+const WL_KEYBOARD_EV_ENTER: u16 = 1;
 const WL_KEYBOARD_EV_LEAVE: u16 = 2;
 const WL_KEYBOARD_EV_KEY: u16 = 3;
 const WL_KEYBOARD_EV_MODIFIERS: u16 = 4;
 
+const WL_POINTER_EV_ENTER: u16 = 0;
 const WL_POINTER_EV_LEAVE: u16 = 1;
 const WL_POINTER_EV_BUTTON: u16 = 3;
 
@@ -6479,6 +6509,26 @@ impl OneOffGrant {
     }
 }
 
+struct PortalGrant {
+    offer_id: u32,
+    expires_at: Instant,
+    notified: bool,
+}
+
+impl PortalGrant {
+    fn new(offer_id: u32, timeout_ms: u64) -> Self {
+        Self {
+            offer_id,
+            expires_at: Instant::now() + Duration::from_millis(timeout_ms),
+            notified: false,
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+}
+
 struct AwaitingFocusGrant {
     sig: OfferSignature,
     expires_at: Instant,
@@ -6498,7 +6548,7 @@ struct SelectionFilterState {
     combo_held_offer: Option<u32>,
     held_notified_mimes: BTreeSet<String>,
     post_release: Option<OneOffGrant>,
-    portal_grant: Option<OneOffGrant>,
+    portal_grant: Option<PortalGrant>,
     awaiting_focus_grant: Option<AwaitingFocusGrant>,
 }
 
@@ -6814,6 +6864,7 @@ impl WaylandClientConn {
 struct WaylandRuntimeCtx {
     app_id: String,
     origin_mime: String,
+    verbose: bool,
     cfg: ClipboardFilterConfig,
     combos: Vec<ComboSpec>,
     proto: WaylandProtoTable,
@@ -6867,6 +6918,14 @@ impl WaylandRuntimeCtx {
         let sig = item.sig.clone();
         let mut latest_offers = HashMap::new();
         latest_offers.insert(item.conn_id, item.offer_id);
+        if self.verbose {
+            safe_eprintln!(
+                "[sb-run:wl] portal_spawn req={req_id} conn={} kind={kind:?} offer={:#x} mime={}",
+                item.conn_id,
+                item.offer_id,
+                item.mime
+            );
+        }
         self.active_portal = Some(PendingPortalBatch {
             req_id,
             kind,
@@ -6880,12 +6939,13 @@ impl WaylandRuntimeCtx {
         let efd = self.portal_done_efd.as_raw_fd();
         let gdbus = self.gdbus_bin.clone();
         let app_id = self.app_id.clone();
+        let verbose = self.verbose;
         let kind_label = match kind {
             SelectionKind::Clipboard => "clipboard",
             SelectionKind::Primary => "primary selection",
         };
         thread::spawn(move || {
-            let allowed = run_clipboard_access_dialog(&gdbus, &app_id, req_id, kind_label);
+            let allowed = run_clipboard_access_dialog(&gdbus, &app_id, req_id, kind_label, verbose);
             let _ = tx.send(PortalDoneMsg { req_id, allowed });
             let val = 1u64.to_ne_bytes();
             let _ = unsafe { write(efd, val.as_ptr().cast(), val.len()) };
@@ -6895,12 +6955,30 @@ impl WaylandRuntimeCtx {
     fn enqueue_portal_request(&mut self, item: PendingPortalItem) {
         if let Some(ref mut batch) = self.active_portal {
             if batch.kind == item.kind && batch.sig == item.sig {
+                if self.verbose {
+                    safe_eprintln!(
+                        "[sb-run:wl] portal_coalesce req={} conn={} offer={:#x} mime={}",
+                        batch.req_id,
+                        item.conn_id,
+                        item.offer_id,
+                        item.mime
+                    );
+                }
                 batch
                     .latest_offers
                     .entry(item.conn_id)
                     .or_insert(item.offer_id);
                 batch.items.push(item);
             } else {
+                if self.verbose {
+                    safe_eprintln!(
+                        "[sb-run:wl] portal_queue conn={} kind={:?} offer={:#x} mime={}",
+                        item.conn_id,
+                        item.kind,
+                        item.offer_id,
+                        item.mime
+                    );
+                }
                 self.queued_portals.push_back(item);
             }
             return;
@@ -6914,11 +6992,12 @@ fn run_clipboard_access_dialog(
     app_id: &str,
     req_id: u64,
     kind_label: &str,
+    verbose: bool,
 ) -> bool {
     let handle_path = format!("/org/freedesktop/portal/desktop/request/sb_clip/r{req_id}");
     let title = format!("Allow {app_id} to Read {kind_label}?");
     let subtitle = format!("{app_id} wants to paste external {kind_label} data.");
-    let detail = "This permission applies once to the current selection.";
+    let detail = "This permission applies to the current selection until it changes or expires.";
     let opts =
         "{'icon': <'edit-paste-symbolic'>, 'grant_label': <'Allow'>, 'deny_label': <'Deny'>}";
     let mut cmd = Command::new(gdbus_bin);
@@ -6946,12 +7025,22 @@ fn run_clipboard_access_dialog(
         });
     }
     let Ok(out) = cmd.output() else {
+        if verbose {
+            safe_eprintln!("[sb-run:wl] gdbus req={req_id} failed to spawn");
+        }
         return false;
     };
-    out.status.success()
-        && String::from_utf8_lossy(&out.stdout)
-            .trim_start()
-            .starts_with("(uint32 0,")
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if verbose {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        safe_eprintln!(
+            "[sb-run:wl] gdbus req={req_id} status={} stdout={:?} stderr={:?}",
+            out.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    out.status.success() && stdout.trim_start().starts_with("(uint32 0,")
 }
 
 fn run_clipboard_notify_worker(notify_bin: &Path, rx: &mpsc::Receiver<ClipboardNotifyJob>) {
@@ -6992,22 +7081,29 @@ fn dispatch_grant_items(
     origin: Option<String>,
     items: Vec<PendingPortalItem>,
 ) {
-    let mut grant = OneOffGrant::new(live_offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
+    let mut grant = PortalGrant::new(live_offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
     let mut forwarded_any = false;
     for mut item in items {
-        if is_pipe_peer_closed(item.fd.as_raw_fd()) {
+        let closed = is_pipe_peer_closed(item.fd.as_raw_fd());
+        if ctx.verbose {
+            safe_eprintln!(
+                "[sb-run:wl] dispatch_grant conn={} kind={kind:?} offer={live_offer_id:#x} mime={} peer_closed={closed}",
+                conn.id,
+                item.mime
+            );
+        }
+        if closed {
             continue;
         }
         item.frame[0..4].copy_from_slice(&live_offer_id.to_ne_bytes());
-        if grant.used_mimes.insert(item.mime) {
-            conn.upstream.queue_msg(&item.frame, vec![item.fd]);
-            forwarded_any = true;
-        }
+        conn.upstream.queue_msg(&item.frame, vec![item.fd]);
+        forwarded_any = true;
     }
-    conn.selection_mut(kind).portal_grant = Some(grant);
     if forwarded_any {
+        grant.notified = true;
         ctx.emit_notify(kind, ClipboardNotifyCategory::Portal, origin);
     }
+    conn.selection_mut(kind).portal_grant = Some(grant);
 }
 
 fn handle_selection_change(
@@ -7017,6 +7113,13 @@ fn handle_selection_change(
     new_offer: Option<u32>,
 ) {
     let new_sig = new_offer.and_then(|id| conn.offers.get(&id).map(OfferState::signature));
+    if ctx.verbose {
+        safe_eprintln!(
+            "[sb-run:wl] sel_change conn={} kind={kind:?} new_offer={new_offer:?} mimes={:?}",
+            conn.id,
+            new_sig.as_ref().map(|s| &s.mimes)
+        );
+    }
 
     if let Some(ref mut batch) = ctx.active_portal
         && batch.kind == kind
@@ -7025,6 +7128,13 @@ fn handle_selection_change(
             && batch.focus_left
             && new_sig.as_ref() == Some(&batch.sig)
         {
+            if ctx.verbose {
+                safe_eprintln!(
+                    "[sb-run:wl] sel_promote req={} conn={} new_offer={new_id:#x}",
+                    batch.req_id,
+                    conn.id
+                );
+            }
             batch.latest_offers.insert(conn.id, new_id);
             let sel = conn.selection_mut(kind);
             sel.clear_unlocks();
@@ -7092,6 +7202,15 @@ fn authorize_receive(
     let sig = info.signature();
     let origin = info.origin_app.clone();
     let mime = read_wl_str(&frame, 8).map_or_else(String::new, |(s, _)| s);
+    if ctx.verbose {
+        let cid = conn.id;
+        let sel = conn.selection_mut(kind);
+        safe_eprintln!(
+            "[sb-run:wl] receive conn={cid} kind={kind:?} offer={offer_id:#x} mime={mime} origin={origin:?} active={:?} dead={}",
+            sel.active_offer,
+            sel.active_offer_dead
+        );
+    }
 
     if origin.as_deref() == Some(ctx.app_id.as_str()) && ctx.cfg.self_cfg.enable {
         conn.upstream.queue_msg(&frame, vec![fd]);
@@ -7130,12 +7249,23 @@ fn authorize_receive(
     }
 
     if ctx.cfg.self_cfg.portal.enable {
-        if let Some(first) = try_grant_once(&mut sel.portal_grant, offer_id, &mime) {
-            conn.upstream.queue_msg(&frame, vec![fd]);
-            if first {
-                ctx.emit_notify(kind, ClipboardNotifyCategory::Portal, origin);
+        if let Some(ref mut grant) = sel.portal_grant {
+            if grant.offer_id == offer_id && !grant.is_expired() {
+                let first = !grant.notified;
+                grant.notified = true;
+                if ctx.verbose {
+                    safe_eprintln!(
+                        "[sb-run:wl] allow_portal_grant conn={} offer={offer_id:#x} mime={mime}",
+                        conn.id
+                    );
+                }
+                conn.upstream.queue_msg(&frame, vec![fd]);
+                if first {
+                    ctx.emit_notify(kind, ClipboardNotifyCategory::Portal, origin);
+                }
+                return;
             }
-            return;
+            sel.portal_grant = None;
         }
         if sel.active_offer == Some(offer_id) {
             ctx.enqueue_portal_request(PendingPortalItem {
@@ -7362,7 +7492,15 @@ fn handle_keyboard_event(
                 conn.mod_map.update_from_keymap_fd(raw_fd, size);
             }
         }
+        WL_KEYBOARD_EV_ENTER => {
+            if ctx.verbose {
+                safe_eprintln!("[sb-run:wl] kb_enter conn={}", conn.id);
+            }
+        }
         WL_KEYBOARD_EV_LEAVE => {
+            if ctx.verbose {
+                safe_eprintln!("[sb-run:wl] kb_leave conn={}", conn.id);
+            }
             conn.pressed_keys.clear();
             conn.mods_depressed = 0;
             conn.recompute_combo_state(ctx);
@@ -7400,7 +7538,15 @@ fn handle_pointer_event(
     frame: &[u8],
 ) {
     match opcode {
+        WL_POINTER_EV_ENTER => {
+            if ctx.verbose {
+                safe_eprintln!("[sb-run:wl] ptr_enter conn={}", conn.id);
+            }
+        }
         WL_POINTER_EV_LEAVE => {
+            if ctx.verbose {
+                safe_eprintln!("[sb-run:wl] ptr_leave conn={}", conn.id);
+            }
             conn.pressed_buttons.clear();
             conn.recompute_combo_state(ctx);
             conn.primary.active_offer_dead = true;
@@ -7494,6 +7640,16 @@ fn handle_portal_done(
     let Some(batch) = ctx.active_portal.take() else {
         return;
     };
+    if ctx.verbose {
+        safe_eprintln!(
+            "[sb-run:wl] portal_done req={} allowed={} focus_left={} latest={:?} items={}",
+            msg.req_id,
+            msg.allowed,
+            batch.focus_left,
+            batch.latest_offers,
+            batch.items.len()
+        );
+    }
 
     if msg.allowed {
         let mut by_conn: HashMap<u64, Vec<PendingPortalItem>> = HashMap::new();
@@ -7526,6 +7682,12 @@ fn handle_portal_done(
                 && let Some(t_id) = target_offer
                 && sel.active_offer == Some(t_id)
             {
+                if ctx.verbose {
+                    safe_eprintln!(
+                        "[sb-run:wl] portal_await_focus conn={cid} kind={kind:?} target_offer={t_id:#x} dead={}",
+                        sel.active_offer_dead
+                    );
+                }
                 let wait_ms = ctx.cfg.self_cfg.portal.timeout_ms.max(2000);
                 sel.awaiting_focus_grant = Some(AwaitingFocusGrant {
                     sig: batch.sig.clone(),
@@ -7533,6 +7695,12 @@ fn handle_portal_done(
                     items,
                 });
             } else {
+                if ctx.verbose {
+                    safe_eprintln!(
+                        "[sb-run:wl] portal_reject_stale conn={cid} kind={kind:?} target={target_offer:?} active={:?}",
+                        sel.active_offer
+                    );
+                }
                 drop(items);
                 ctx.emit_notify(
                     kind,
@@ -7574,6 +7742,9 @@ fn close_wayland_conn(
     epoll: &Epoll,
 ) {
     if let Some(conn) = conns.remove(&conn_id) {
+        if ctx.verbose {
+            safe_eprintln!("[sb-run:wl] conn_close id={conn_id}");
+        }
         let cfd = conn.client.fd();
         let ufd = conn.upstream.fd();
         fd_map.remove(&cfd);
@@ -7725,6 +7896,9 @@ fn run_wayland_proxy_loop(
                     if let Ok(us) = UnixStream::connect(st.upstream_sock) {
                         let cid = st.next_conn_id;
                         st.next_conn_id += 1;
+                        if st.ctx.verbose {
+                            safe_eprintln!("[sb-run:wl] conn_open id={cid}");
+                        }
                         let conn = WaylandClientConn::new(cid, cs, us, st.display_iface);
                         let cfd = conn.client.fd();
                         let ufd = conn.upstream.fd();
@@ -7809,6 +7983,7 @@ fn start_wayland_proxy(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<Wayl
     let ctx = WaylandRuntimeCtx {
         app_id: cfg.app_id.clone(),
         origin_mime: format!("{SB_ORIGIN_PREFIX}{}", cfg.app_id),
+        verbose: (cfg.flags & CFG_VERBOSE) != 0,
         cfg: cfg.clipboard_filter.clone(),
         combos,
         proto,
@@ -7847,10 +8022,14 @@ fn spawn_dbus_proxy_bwrap(
     sandbox_marker: &Path,
     extra_rules: &[String],
 ) -> Option<Child> {
+    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let _ = fs::remove_file(proxy_sock);
     let mut proxy_cmd = Command::new(&cfg.bwrap_bin);
+    if no_scope {
+        proxy_cmd.arg("--die-with-parent");
+    }
     proxy_cmd
-        .args(["--die-with-parent", "--ro-bind", "/etc", "/etc"])
+        .args(["--ro-bind", "/etc", "/etc"])
         .args(["--ro-bind", "/nix/store", "/nix/store"])
         .args([
             "--bind", "/var", "/var", "--bind", "/tmp", "/tmp", "--bind", "/run", "/run",
@@ -7873,10 +8052,13 @@ fn spawn_dbus_proxy_bwrap(
     if (cfg.flags & CFG_VERBOSE) == 0 {
         proxy_cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
+    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
-        proxy_cmd.pre_exec(|| {
+        proxy_cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
-            prctl(1, 15, 0, 0, 0);
+            if no_scope {
+                prctl(1, pdeath, 0, 0, 0);
+            }
             Ok(())
         });
     }
@@ -7983,16 +8165,20 @@ fn start_pasta(cfg: &SandboxConfig, child_pid: u32) -> Option<Child> {
     if cfg.network != "sandboxed" {
         return None;
     }
+    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let mut cmd = Command::new(&cfg.pasta_bin);
     if (cfg.flags & CFG_VERBOSE) == 0 {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
     cmd.args(&cfg.pasta_args);
     cmd.arg(child_pid.to_string());
+    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
-            prctl(1, 15, 0, 0, 0);
+            if no_scope {
+                prctl(1, pdeath, 0, 0, 0);
+            }
             Ok(())
         });
     }
@@ -8039,26 +8225,29 @@ fn cleanup_session(
     if let Some(mut wp) = helpers.wayland_proxy.take() {
         wp.shutdown();
     }
-    for c in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
-        .into_iter()
-        .flatten()
-    {
-        if let Ok(pid_i32) = i32::try_from(c.id()) {
-            unsafe {
-                kill(-pid_i32, 15);
-                kill(pid_i32, 15);
+    let scope = resolve_scope_name(cfg);
+    if scope.is_none() {
+        for c in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(pid_i32) = i32::try_from(c.id()) {
+                unsafe {
+                    kill(-pid_i32, 15);
+                    kill(pid_i32, 15);
+                }
             }
+            let _ = c.kill();
+            let _ = c.wait();
         }
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
-        .into_iter()
-        .flatten()
-        .chain(&mut helpers.bridges)
-    {
-        let _ = c.kill();
-        let _ = c.wait();
+        for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
+            .into_iter()
+            .flatten()
+            .chain(&mut helpers.bridges)
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
     for idx in 0..cfg.bridges.len() {
         let _ = fs::remove_file(paths.runtime.join(format!("bridge_{idx}.sock")));
@@ -8085,7 +8274,7 @@ fn cleanup_session(
         let _ = fs::remove_dir_all(&paths.runtime);
         let _ = fs::remove_dir_all(&paths.home);
     }
-    if let Some(scope) = resolve_scope_name(cfg) {
+    if let Some(scope) = scope {
         let mut stop_cmd = Command::new(&cfg.systemctl_bin);
         stop_cmd
             .args(["--user", "--no-block", "stop", &scope])
@@ -8095,6 +8284,7 @@ fn cleanup_session(
         unsafe {
             stop_cmd.pre_exec(|| {
                 restore_child_signals_pre_exec();
+                set_signal_disposition(SIGHUP, SIG_IGN, 0);
                 Ok(())
             });
         }
@@ -8561,8 +8751,10 @@ fn monitor_scope_and_cleanup(
         if let MonitorExit::Signal(sig) = reason {
             exit_code = 128 + sig;
         }
-        let _ = args.child.kill();
-        let _ = args.child.wait();
+        if resolve_scope_name(cfg).is_none() {
+            let _ = args.child.kill();
+            let _ = args.child.wait();
+        }
     } else {
         let status = wait_for_child_or_signal(args.child, sig_fd);
         if status >= 128 {
@@ -9473,7 +9665,7 @@ fn add_portal_ns_args(
         && runner_ipcns != host_ipcns;
 
     if (ctx.cfg.flags & CFG_VERBOSE) != 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-run] portal eff_pid={eff_pid} caller_pid={} share_custom_net={share_custom_net} join_sandbox_ipc={join_sandbox_ipc} u1_exists={}",
             req.caller_pid,
             Path::new(&u1_path).exists()
@@ -9761,7 +9953,9 @@ fn prepare_portal_bwrap(
     if (ctx.cfg.flags & CFG_VERBOSE) == 0 {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    cmd.arg("--die-with-parent");
+    if (ctx.cfg.flags & CFG_SCOPE) == 0 {
+        cmd.arg("--die-with-parent");
+    }
     cmd.arg("--info-fd").arg(alloc_high_fd(
         info_w.as_raw_fd(),
         &mut high_next,
@@ -9884,6 +10078,9 @@ fn spawn_portal_bwrap(
             || ((ctx.cfg.flags & CFG_SHARE_PID) != 0
                 && (req.flags & FLATPAK_SPAWN_EXPOSE_PIDS) == 0));
 
+    let no_scope = (ctx.cfg.flags & CFG_SCOPE) == 0;
+    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
+
     unsafe {
         setup.cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
@@ -9901,7 +10098,9 @@ fn spawn_portal_bwrap(
             if use_landlock {
                 apply_landlock_signal_scoping();
             }
-            prctl(1, 15, 0, 0, 0);
+            if no_scope {
+                prctl(1, pdeath, 0, 0, 0);
+            }
             Ok(())
         });
     }
@@ -10145,16 +10344,18 @@ fn run_portal_loop(listener: &UnixListener, stop_raw: i32, ctx: &PortalContext) 
         }
     }
 
-    let rem_pids: Vec<u32> = children.keys().copied().collect();
-    for pid in rem_pids {
-        remove_portal_child(
-            pid,
-            &epoll,
-            &mut children,
-            &mut pidfd_to_pid,
-            &mut client_to_pid,
-            true,
-        );
+    if (ctx.cfg.flags & CFG_SCOPE) == 0 {
+        let rem_pids: Vec<u32> = children.keys().copied().collect();
+        for pid in rem_pids {
+            remove_portal_child(
+                pid,
+                &epoll,
+                &mut children,
+                &mut pidfd_to_pid,
+                &mut client_to_pid,
+                true,
+            );
+        }
     }
 }
 
@@ -10324,10 +10525,14 @@ fn spawn_initial_helpers(cfg: &SandboxConfig, paths: &SandboxPaths) -> HelperPro
         let mut bridge_cmd = Command::new(&cfg.rust_bridge_bin);
         bridge_cmd.args(["-r", "pass", "--address", "127.0.0.1:[1919,2121]", "-s"]);
         bridge_cmd.arg(&sb_bridge_sock);
+        let no_scope = (cfg.flags & CFG_SCOPE) == 0;
+        let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
         unsafe {
-            bridge_cmd.pre_exec(|| {
+            bridge_cmd.pre_exec(move || {
                 restore_child_signals_pre_exec();
-                prctl(1, 15, 0, 0, 0);
+                if no_scope {
+                    prctl(1, pdeath, 0, 0, 0);
+                }
                 Ok(())
             });
         }
@@ -10754,7 +10959,7 @@ fn init_config(raw_args: &[String]) -> SandboxConfig {
     let json_cfg = load_single_source_config_json();
     let mut cfg = parse_cli_args(json_cfg.as_ref());
     if (cfg.flags & CFG_VERBOSE) != 0 && raw_args.len() > 1 {
-        eprintln!("[sb-run] Flags: {}", raw_args[1..].join(" "));
+        safe_eprintln!("[sb-run] Flags: {}", raw_args[1..].join(" "));
     }
     validate_required_binaries(&cfg);
 
@@ -10865,7 +11070,7 @@ fn teardown_session_resources(
     kill_child: bool,
     exit_code: i32,
 ) -> ! {
-    if kill_child {
+    if kill_child && resolve_scope_name(cfg).is_none() {
         let _ = res.child.kill();
         let _ = res.child.wait();
     }
@@ -11176,6 +11381,21 @@ mod tests {
         // Duplicate MIME must consume/invalidate
         assert_eq!(try_grant_once(&mut slot, 99, "text/html"), None);
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn test_portal_grant_allows_repeat_reads_and_expires() {
+        let mut grant = PortalGrant::new(42, 5000);
+        assert_eq!(grant.offer_id, 42);
+        assert!(!grant.is_expired());
+        assert!(!grant.notified);
+        grant.notified = true;
+        // Repeated read on same offer within timeout stays valid
+        assert!(!grant.is_expired());
+        assert!(grant.notified);
+
+        let expired = PortalGrant::new(42, 0);
+        assert!(expired.is_expired());
     }
 
     #[test]

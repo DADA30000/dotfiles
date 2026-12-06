@@ -10,6 +10,18 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+macro_rules! safe_println {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+macro_rules! safe_eprintln {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 static HAS_PRINTED_STARTUP: AtomicBool = AtomicBool::new(false);
 static FALLBACK_START_TIME: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +39,7 @@ const FLAG_SECCOMP: u32 = 1 << 3;
 
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
+const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 const PR_SET_PDEATHSIG: i32 = 1;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
@@ -363,7 +376,7 @@ fn send_fd_with_byte(sock: &UnixStream, fd_to_send: RawFd) -> std::io::Result<()
 
 fn install_seccomp_with_stream(bpf_bytes: &[u8], stream: &mut UnixStream) {
     let Ok(insn_count) = u16::try_from(bpf_bytes.len() / 8) else {
-        eprintln!("[sb-executor] Seccomp BPF exceeds maximum instruction count");
+        safe_eprintln!("[sb-executor] Seccomp BPF exceeds maximum instruction count");
         exit(1);
     };
     if insn_count == 0 {
@@ -371,7 +384,7 @@ fn install_seccomp_with_stream(bpf_bytes: &[u8], stream: &mut UnixStream) {
     }
 
     if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
             std::io::Error::last_os_error()
         );
@@ -393,14 +406,14 @@ fn install_seccomp_with_stream(bpf_bytes: &[u8], stream: &mut UnixStream) {
         )
     };
     let Ok(notif_fd) = i32::try_from(res) else {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] seccomp(SECCOMP_SET_MODE_FILTER) failed: {}",
             std::io::Error::last_os_error()
         );
         exit(1);
     };
     if notif_fd < 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] seccomp(SECCOMP_SET_MODE_FILTER) failed: {}",
             std::io::Error::last_os_error()
         );
@@ -409,14 +422,14 @@ fn install_seccomp_with_stream(bpf_bytes: &[u8], stream: &mut UnixStream) {
 
     if let Err(err) = send_fd_with_byte(stream, notif_fd) {
         unsafe { close(notif_fd) };
-        eprintln!("[sb-executor] Failed to hand off seccomp listener fd: {err}");
+        safe_eprintln!("[sb-executor] Failed to hand off seccomp listener fd: {err}");
         exit(1);
     }
     unsafe { close(notif_fd) };
 
     let mut ack = [0u8; 1];
     if let Err(err) = stream.read_exact(&mut ack) {
-        eprintln!("[sb-executor] Failed waiting for seccomp supervisor ack: {err}");
+        safe_eprintln!("[sb-executor] Failed waiting for seccomp supervisor ack: {err}");
         exit(1);
     }
 }
@@ -427,14 +440,14 @@ fn install_seccomp_and_handoff(bpf_bytes: &[u8], seccomp_socket: &str) {
     }
     if seccomp_socket.is_empty() {
         let Ok(insn_count) = u16::try_from(bpf_bytes.len() / 8) else {
-            eprintln!("[sb-executor] Seccomp BPF exceeds maximum instruction count");
+            safe_eprintln!("[sb-executor] Seccomp BPF exceeds maximum instruction count");
             exit(1);
         };
         if insn_count == 0 {
             return;
         }
         if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            eprintln!(
+            safe_eprintln!(
                 "[sb-executor] prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
                 std::io::Error::last_os_error()
             );
@@ -453,7 +466,7 @@ fn install_seccomp_and_handoff(bpf_bytes: &[u8], seccomp_socket: &str) {
             )
         };
         if res < 0 {
-            eprintln!(
+            safe_eprintln!(
                 "[sb-executor] seccomp(SECCOMP_SET_MODE_FILTER) failed: {}",
                 std::io::Error::last_os_error()
             );
@@ -465,7 +478,9 @@ fn install_seccomp_and_handoff(bpf_bytes: &[u8], seccomp_socket: &str) {
     let mut stream = match UnixStream::connect(seccomp_socket) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("[sb-executor] Failed to connect seccomp socket '{seccomp_socket}': {err}");
+            safe_eprintln!(
+                "[sb-executor] Failed to connect seccomp socket '{seccomp_socket}': {err}"
+            );
             exit(1);
         }
     };
@@ -478,7 +493,7 @@ fn execvp_argv(args: &[String]) -> ! {
         .map(|arg| CString::new(arg.as_bytes()))
         .collect::<Result<Vec<CString>, _>>()
     else {
-        eprintln!("[sb-executor] Argument contains invalid null byte");
+        safe_eprintln!("[sb-executor] Argument contains invalid null byte");
         exit(1);
     };
     let mut c_ptrs: Vec<*const i8> = c_argv.iter().map(|cs| cs.as_ptr()).collect();
@@ -491,7 +506,7 @@ fn execvp_argv(args: &[String]) -> ! {
     }
 
     let cmd_name = args.first().map_or("unknown", |s| s.as_str());
-    eprintln!(
+    safe_eprintln!(
         "[sb-executor] execvp failed for '{cmd_name}': {}",
         std::io::Error::last_os_error()
     );
@@ -500,21 +515,21 @@ fn execvp_argv(args: &[String]) -> ! {
 
 fn run_seccomp_exec(args: &[String]) -> ! {
     if args.len() < 4 || args[2] != "--" {
-        eprintln!("[sb-executor] Usage: --seccomp-exec <bpf-fd> <sock-fd> -- <cmd...>");
+        safe_eprintln!("[sb-executor] Usage: --seccomp-exec <bpf-fd> <sock-fd> -- <cmd...>");
         exit(1);
     }
     let Ok(bpf_fd) = args[0].parse::<i32>() else {
-        eprintln!("[sb-executor] Invalid seccomp bpf fd '{}'", args[0]);
+        safe_eprintln!("[sb-executor] Invalid seccomp bpf fd '{}'", args[0]);
         exit(1);
     };
     let Ok(sock_fd) = args[1].parse::<i32>() else {
-        eprintln!("[sb-executor] Invalid seccomp socket fd '{}'", args[1]);
+        safe_eprintln!("[sb-executor] Invalid seccomp socket fd '{}'", args[1]);
         exit(1);
     };
     let mut bpf_file = unsafe { fs::File::from_raw_fd(bpf_fd) };
     let mut bpf_bytes = Vec::new();
     if let Err(err) = bpf_file.read_to_end(&mut bpf_bytes) {
-        eprintln!("[sb-executor] Failed to read seccomp bpf fd: {err}");
+        safe_eprintln!("[sb-executor] Failed to read seccomp bpf fd: {err}");
         exit(1);
     }
     drop(bpf_file);
@@ -588,7 +603,7 @@ fn unblock_sigchld() {
 fn setup_sigchld_fd() -> OwnedFd {
     let set = make_sigchld_set();
     if unsafe { sigprocmask(SIG_BLOCK, &raw const set, std::ptr::null_mut()) } != 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] Failed to block SIGCHLD: {}",
             std::io::Error::last_os_error()
         );
@@ -596,7 +611,7 @@ fn setup_sigchld_fd() -> OwnedFd {
     }
     let fd = unsafe { signalfd(-1, &raw const set, SFD_CLOEXEC | SFD_NONBLOCK) };
     if fd < 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] Failed to create signalfd: {}",
             std::io::Error::last_os_error()
         );
@@ -795,7 +810,7 @@ fn print_startup_timing(payload: &ExecPayload) {
                 .find(|e| e.starts_with("APP_ID="))
                 .and_then(|e| e.split_once('='))
                 .map_or("sandbox", |(_, id)| id);
-            println!("[{app_id}] Startup: {elapsed_ms} ms");
+            safe_println!("[{app_id}] Startup: {elapsed_ms} ms");
         }
     }
 }
@@ -812,7 +827,7 @@ fn handle_connection(
     let (header, fds) = match recv_header_with_fds(&stream) {
         Ok(res) => res,
         Err(err) => {
-            eprintln!("[sb-executor] Failed to receive header: {err}");
+            safe_eprintln!("[sb-executor] Failed to receive header: {err}");
             return;
         }
     };
@@ -820,12 +835,12 @@ fn handle_connection(
     if let Some(expected) = auth_token
         && header.extra != expected
     {
-        eprintln!("[sb-executor] Rejected connection: invalid auth token");
+        safe_eprintln!("[sb-executor] Rejected connection: invalid auth token");
         return;
     }
 
     if header.msg_type != MSG_EXEC_REQUEST {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] Expected EXEC_REQUEST, got {}",
             header.msg_type
         );
@@ -836,24 +851,24 @@ fn handle_connection(
         return;
     };
     if payload_len > 16 * 1024 * 1024 {
-        eprintln!("[sb-executor] Rejected oversized payload: {payload_len} bytes");
+        safe_eprintln!("[sb-executor] Rejected oversized payload: {payload_len} bytes");
         return;
     }
 
     let mut payload_buf = vec![0u8; payload_len];
     if let Err(err) = stream.read_exact(&mut payload_buf) {
-        eprintln!("[sb-executor] Failed to read payload: {err}");
+        safe_eprintln!("[sb-executor] Failed to read payload: {err}");
         return;
     }
 
     let has_seccomp = (header.flags & FLAG_SECCOMP) != 0;
     let Some(payload) = parse_exec_payload(&payload_buf, has_seccomp) else {
-        eprintln!("[sb-executor] Malformed payload");
+        safe_eprintln!("[sb-executor] Malformed payload");
         return;
     };
 
     if payload.args.is_empty() {
-        eprintln!("[sb-executor] Empty argv");
+        safe_eprintln!("[sb-executor] Empty argv");
         return;
     }
 
@@ -862,7 +877,7 @@ fn handle_connection(
 
     let child_pid = unsafe { fork() };
     if child_pid < 0 {
-        eprintln!(
+        safe_eprintln!(
             "[sb-executor] fork failed: {}",
             std::io::Error::last_os_error()
         );
@@ -906,25 +921,28 @@ fn signal_pipe(pipe_path: &str, msg: &str) {
     }
 }
 
-fn start_singbox_services(bin_path: &str, config_path: &str, sock_path: &str, bridge_addr: &str) {
+fn start_singbox_services(
+    bin_path: &str,
+    config_path: &str,
+    sock_path: &str,
+    bridge_addr: &str,
+    no_scope: bool,
+) {
+    let pdeath = usize::try_from(SIGKILL).unwrap_or(9);
     if !sock_path.is_empty() && !bridge_addr.is_empty() {
         let mut bridge_cmd = Command::new("rust-bridge");
         bridge_cmd.args(["-r", "listen", "-s", sock_path, "--address", bridge_addr]);
         unsafe {
-            bridge_cmd.pre_exec(|| {
+            bridge_cmd.pre_exec(move || {
                 unblock_sigchld();
-                prctl(
-                    PR_SET_PDEATHSIG,
-                    usize::try_from(SIGTERM).unwrap_or(15),
-                    0,
-                    0,
-                    0,
-                );
+                if no_scope {
+                    prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
+                }
                 Ok(())
             });
         }
         if let Err(err) = bridge_cmd.spawn() {
-            eprintln!("[sb-executor] Failed to spawn rust-bridge: {err}");
+            safe_eprintln!("[sb-executor] Failed to spawn rust-bridge: {err}");
         }
     }
 
@@ -935,20 +953,16 @@ fn start_singbox_services(bin_path: &str, config_path: &str, sock_path: &str, br
     sb_cmd.env("GOGC", "15");
     sb_cmd.env("GODEBUG", "madvdontneed=1");
     unsafe {
-        sb_cmd.pre_exec(|| {
+        sb_cmd.pre_exec(move || {
             unblock_sigchld();
-            prctl(
-                PR_SET_PDEATHSIG,
-                usize::try_from(SIGTERM).unwrap_or(15),
-                0,
-                0,
-                0,
-            );
+            if no_scope {
+                prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
+            }
             Ok(())
         });
     }
     if let Err(err) = sb_cmd.spawn() {
-        eprintln!("[sb-executor] Failed to spawn sing-box: {err}");
+        safe_eprintln!("[sb-executor] Failed to spawn sing-box: {err}");
     }
 }
 
@@ -959,7 +973,7 @@ fn enter_user_namespace(user_id: u32, group_id: u32) {
     }
     unsafe {
         if unshare(CLONE_NEWUSER) != 0 {
-            eprintln!(
+            safe_eprintln!(
                 "[sb-executor] Failed to unshare user namespace: {}",
                 std::io::Error::last_os_error()
             );
@@ -968,15 +982,15 @@ fn enter_user_namespace(user_id: u32, group_id: u32) {
     }
 
     if let Err(err) = fs::write("/proc/self/setgroups", "deny\n") {
-        eprintln!("[sb-executor] Failed to write setgroups: {err}");
+        safe_eprintln!("[sb-executor] Failed to write setgroups: {err}");
         exit(1);
     }
     if let Err(err) = fs::write("/proc/self/gid_map", format!("{group_id} 0 1\n")) {
-        eprintln!("[sb-executor] Failed to write gid_map: {err}");
+        safe_eprintln!("[sb-executor] Failed to write gid_map: {err}");
         exit(1);
     }
     if let Err(err) = fs::write("/proc/self/uid_map", format!("{user_id} 0 1\n")) {
-        eprintln!("[sb-executor] Failed to write uid_map: {err}");
+        safe_eprintln!("[sb-executor] Failed to write uid_map: {err}");
         exit(1);
     }
 }
@@ -992,6 +1006,7 @@ fn hex_to_16_bytes(hex: &str) -> Result<[u8; 16], ()> {
     Ok(bytes)
 }
 
+#[derive(Default)]
 struct ExecutorCli {
     socket_path: String,
     ready_pipe: String,
@@ -1007,110 +1022,89 @@ struct ExecutorCli {
     xwayland_bin: String,
     user_id: u32,
     group_id: u32,
+    no_scope: bool,
 }
 
 fn parse_executor_cli() -> ExecutorCli {
     let args: Vec<String> = env::args().collect();
-    let mut socket_path = String::new();
-    let mut ready_pipe = String::new();
-    let mut migrator_socket = String::new();
-    let mut seccomp_socket = String::new();
-    let mut inside_init = Vec::new();
-    let mut auth_token = None;
-    let mut singbox_bin = String::new();
-    let mut singbox_config = String::new();
-    let mut singbox_sock = String::new();
-    let mut singbox_bridge = String::new();
-    let mut x11_mode = String::new();
-    let mut xwayland_bin = String::new();
-    let mut user_id = 0u32;
-    let mut group_id = 0u32;
+    let mut cli = ExecutorCli::default();
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => {
-                socket_path.clone_from(&args[i + 1]);
+        let next = args.get(i + 1);
+        match (args[i].as_str(), next) {
+            ("--socket", Some(v)) => {
+                cli.socket_path.clone_from(v);
                 i += 2;
             }
-            "--ready-pipe" if i + 1 < args.len() => {
-                ready_pipe.clone_from(&args[i + 1]);
+            ("--ready-pipe", Some(v)) => {
+                cli.ready_pipe.clone_from(v);
                 i += 2;
             }
-            "--migrator-socket" if i + 1 < args.len() => {
-                migrator_socket.clone_from(&args[i + 1]);
+            ("--migrator-socket", Some(v)) => {
+                cli.migrator_socket.clone_from(v);
                 i += 2;
             }
-            "--seccomp-socket" if i + 1 < args.len() => {
-                seccomp_socket.clone_from(&args[i + 1]);
+            ("--seccomp-socket", Some(v)) => {
+                cli.seccomp_socket.clone_from(v);
                 i += 2;
             }
-            "--inside-init" if i + 1 < args.len() => {
-                inside_init.push(args[i + 1].clone());
+            ("--inside-init", Some(v)) => {
+                cli.inside_init.push(v.clone());
                 i += 2;
             }
-            "--token" if i + 1 < args.len() => {
-                if let Ok(bytes) = hex_to_16_bytes(&args[i + 1]) {
-                    auth_token = Some(bytes);
+            ("--token", Some(v)) => {
+                if let Ok(bytes) = hex_to_16_bytes(v) {
+                    cli.auth_token = Some(bytes);
                 }
                 i += 2;
             }
-            "--singbox-bin" if i + 1 < args.len() => {
-                singbox_bin.clone_from(&args[i + 1]);
+            ("--singbox-bin", Some(v)) => {
+                cli.singbox_bin.clone_from(v);
                 i += 2;
             }
-            "--singbox-config" if i + 1 < args.len() => {
-                singbox_config.clone_from(&args[i + 1]);
+            ("--singbox-config", Some(v)) => {
+                cli.singbox_config.clone_from(v);
                 i += 2;
             }
-            "--singbox-sock" if i + 1 < args.len() => {
-                singbox_sock.clone_from(&args[i + 1]);
+            ("--singbox-sock", Some(v)) => {
+                cli.singbox_sock.clone_from(v);
                 i += 2;
             }
-            "--singbox-bridge" if i + 1 < args.len() => {
-                singbox_bridge.clone_from(&args[i + 1]);
+            ("--singbox-bridge", Some(v)) => {
+                cli.singbox_bridge.clone_from(v);
                 i += 2;
             }
-            "--x11-mode" if i + 1 < args.len() => {
-                x11_mode.clone_from(&args[i + 1]);
+            ("--x11-mode", Some(v)) => {
+                cli.x11_mode.clone_from(v);
                 i += 2;
             }
-            "--xwayland-bin" if i + 1 < args.len() => {
-                xwayland_bin.clone_from(&args[i + 1]);
+            ("--xwayland-bin", Some(v)) => {
+                cli.xwayland_bin.clone_from(v);
                 i += 2;
             }
-            "--orig-uid" if i + 1 < args.len() => {
-                user_id = args[i + 1].parse().unwrap_or(0);
+            ("--orig-uid", Some(v)) => {
+                cli.user_id = v.parse().unwrap_or(0);
                 i += 2;
             }
-            "--orig-gid" if i + 1 < args.len() => {
-                group_id = args[i + 1].parse().unwrap_or(0);
+            ("--orig-gid", Some(v)) => {
+                cli.group_id = v.parse().unwrap_or(0);
                 i += 2;
+            }
+            ("--no-scope", _) => {
+                cli.no_scope = true;
+                i += 1;
             }
             _ => i += 1,
         }
     }
 
-    if socket_path.is_empty() {
-        socket_path = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()) + "/ipc.sock";
+    if cli.socket_path.is_empty() {
+        cli.socket_path =
+            env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()) + "/ipc.sock";
     }
 
-    ExecutorCli {
-        socket_path,
-        ready_pipe,
-        migrator_socket,
-        seccomp_socket,
-        inside_init,
-        auth_token,
-        singbox_bin,
-        singbox_config,
-        singbox_sock,
-        singbox_bridge,
-        x11_mode,
-        xwayland_bin,
-        user_id,
-        group_id,
-    }
+    cli
 }
 
 fn start_initial_services(cli: &ExecutorCli) {
@@ -1132,6 +1126,7 @@ fn start_initial_services(cli: &ExecutorCli) {
             &cli.singbox_config,
             &cli.singbox_sock,
             &cli.singbox_bridge,
+            cli.no_scope,
         );
     }
 
@@ -1143,16 +1138,14 @@ fn start_initial_services(cli: &ExecutorCli) {
         };
         let mut x_cmd = Command::new(x_bin);
         x_cmd.args(["-nolisten", "local"]);
+        let no_scope = cli.no_scope;
+        let pdeath = usize::try_from(SIGKILL).unwrap_or(9);
         unsafe {
-            x_cmd.pre_exec(|| {
+            x_cmd.pre_exec(move || {
                 unblock_sigchld();
-                prctl(
-                    PR_SET_PDEATHSIG,
-                    usize::try_from(SIGTERM).unwrap_or(15),
-                    0,
-                    0,
-                    0,
-                );
+                if no_scope {
+                    prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
+                }
                 Ok(())
             });
         }
@@ -1209,7 +1202,7 @@ fn run_event_loop(listener: &UnixListener, sig_raw_fd: RawFd, cli: &ExecutorCli)
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(err) => {
-                        eprintln!("[sb-executor] Error accepting connection: {err}");
+                        safe_eprintln!("[sb-executor] Error accepting connection: {err}");
                         break;
                     }
                 }
@@ -1246,7 +1239,7 @@ fn main() {
     let listener = match UnixListener::bind(&cli.socket_path) {
         Ok(l) => l,
         Err(err) => {
-            eprintln!(
+            safe_eprintln!(
                 "[sb-executor] Failed to bind Unix socket '{}': {err}",
                 cli.socket_path
             );

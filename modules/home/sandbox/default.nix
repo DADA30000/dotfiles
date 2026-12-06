@@ -517,7 +517,7 @@ let
                     timeout_ms = lib.mkOption {
                       type = lib.types.ints.unsigned;
                       default = defaults.self.portal.timeout_ms;
-                      description = "One-off paste and distinct-MIME drain timeout in milliseconds after portal approval.";
+                      description = "Duration in milliseconds that an approved portal clipboard grant remains valid for the current selection.";
                     };
                   };
                 };
