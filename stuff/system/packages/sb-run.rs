@@ -6494,6 +6494,7 @@ impl AwaitingFocusGrant {
 #[derive(Default)]
 struct SelectionFilterState {
     active_offer: Option<u32>,
+    active_offer_dead: bool,
     combo_held_offer: Option<u32>,
     held_notified_mimes: BTreeSet<String>,
     post_release: Option<OneOffGrant>,
@@ -6973,6 +6974,16 @@ fn run_clipboard_notify_worker(notify_bin: &Path, rx: &mpsc::Receiver<ClipboardN
     }
 }
 
+fn is_pipe_peer_closed(fd: RawFd) -> bool {
+    let mut pfd = PollFd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    let r = unsafe { poll(&raw mut pfd, 1, 0) };
+    r > 0 && (pfd.revents & 0x0018) != 0
+}
+
 fn dispatch_grant_items(
     conn: &mut WaylandClientConn,
     ctx: &WaylandRuntimeCtx,
@@ -6984,6 +6995,9 @@ fn dispatch_grant_items(
     let mut grant = OneOffGrant::new(live_offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
     let mut forwarded_any = false;
     for mut item in items {
+        if is_pipe_peer_closed(item.fd.as_raw_fd()) {
+            continue;
+        }
         item.frame[0..4].copy_from_slice(&live_offer_id.to_ne_bytes());
         if grant.used_mimes.insert(item.mime) {
             conn.upstream.queue_msg(&item.frame, vec![item.fd]);
@@ -7015,6 +7029,7 @@ fn handle_selection_change(
             let sel = conn.selection_mut(kind);
             sel.clear_unlocks();
             sel.active_offer = Some(new_id);
+            sel.active_offer_dead = false;
             return;
         }
         if batch.latest_offers.contains_key(&conn.id) {
@@ -7032,6 +7047,7 @@ fn handle_selection_change(
         let sel = conn.selection_mut(kind);
         sel.clear_unlocks();
         sel.active_offer = Some(new_id);
+        sel.active_offer_dead = false;
         dispatch_grant_items(conn, ctx, kind, new_id, origin, aw.items);
         return;
     }
@@ -7040,6 +7056,7 @@ fn handle_selection_change(
     if sel.active_offer != new_offer {
         sel.clear_unlocks();
         sel.active_offer = new_offer;
+        sel.active_offer_dead = false;
     }
     ctx.queued_portals
         .retain(|it| it.conn_id != conn.id || it.kind != kind || Some(it.offer_id) == new_offer);
@@ -7349,6 +7366,7 @@ fn handle_keyboard_event(
             conn.pressed_keys.clear();
             conn.mods_depressed = 0;
             conn.recompute_combo_state(ctx);
+            conn.clipboard.active_offer_dead = true;
             if let Some(ref mut batch) = ctx.active_portal
                 && batch.kind == SelectionKind::Clipboard
             {
@@ -7385,6 +7403,7 @@ fn handle_pointer_event(
         WL_POINTER_EV_LEAVE => {
             conn.pressed_buttons.clear();
             conn.recompute_combo_state(ctx);
+            conn.primary.active_offer_dead = true;
             if let Some(ref mut batch) = ctx.active_portal
                 && batch.kind == SelectionKind::Primary
             {
@@ -7488,20 +7507,27 @@ fn handle_portal_done(
             };
             let orig_offer = items.first().map_or(0, |it| it.offer_id);
             let target_offer = batch.latest_offers.get(&cid).copied();
-            let can_send_now = match target_offer {
-                Some(live_id) if live_id != orig_offer => Some(live_id),
-                Some(live_id) if !batch.focus_left => Some(live_id),
+            let sel = conn.selection_mut(kind);
+            let is_live_now = match target_offer {
+                Some(live_id)
+                    if sel.active_offer == Some(live_id)
+                        && !sel.active_offer_dead
+                        && (live_id != orig_offer || !batch.focus_left) =>
+                {
+                    Some(live_id)
+                }
                 _ => None,
             };
-            if let Some(live_id) = can_send_now
-                && conn.selection_mut(kind).active_offer == Some(live_id)
-            {
+            if let Some(live_id) = is_live_now {
                 dispatch_grant_items(conn, ctx, kind, live_id, batch.sig.origin.clone(), items);
                 let _ = conn.upstream.flush_out();
                 epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
-            } else if batch.focus_left && target_offer == Some(orig_offer) {
+            } else if batch.focus_left
+                && let Some(t_id) = target_offer
+                && sel.active_offer == Some(t_id)
+            {
                 let wait_ms = ctx.cfg.self_cfg.portal.timeout_ms.max(2000);
-                conn.selection_mut(kind).awaiting_focus_grant = Some(AwaitingFocusGrant {
+                sel.awaiting_focus_grant = Some(AwaitingFocusGrant {
                     sig: batch.sig.clone(),
                     expires_at: Instant::now() + Duration::from_millis(wait_ms),
                     items,
@@ -7552,8 +7578,8 @@ fn close_wayland_conn(
         let ufd = conn.upstream.fd();
         fd_map.remove(&cfd);
         fd_map.remove(&ufd);
-        epoll.del_and_close(cfd);
-        epoll.del_and_close(ufd);
+        epoll_del_only(epoll.0, cfd);
+        epoll_del_only(epoll.0, ufd);
         drop(conn);
     }
     if let Some(ref mut batch) = ctx.active_portal {
@@ -11158,5 +11184,13 @@ mod tests {
         // Shift(1) + Control(4) + NumLock(16)
         assert_eq!(mm.logical_mods(1 | 4 | 16), MOD_BIT_SHIFT | MOD_BIT_CTRL);
         assert_eq!(mm.logical_mods(8 | 64), MOD_BIT_ALT | MOD_BIT_SUPER);
+    }
+
+    #[test]
+    fn test_pipe_peer_closed_detection() {
+        let (r, w) = create_cloexec_pipe();
+        assert!(!is_pipe_peer_closed(w.as_raw_fd()));
+        drop(r);
+        assert!(is_pipe_peer_closed(w.as_raw_fd()));
     }
 }
