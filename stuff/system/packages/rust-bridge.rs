@@ -342,18 +342,25 @@ fn run_pass_role(
     let control_stream: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
     let local_config = generate_canonical_config(auto_ips, address_maps);
 
+    let tmp_path = format!("{socket_path}.tmp.{}", std::process::id());
+    let _ = fs::remove_file(&tmp_path);
     let _ = fs::remove_file(socket_path);
     log_bridge(&format!(
         "Starting PASS role. Binding UNIX socket at {socket_path}"
     ));
 
-    let listener = match UnixListener::bind(socket_path) {
+    let listener = match UnixListener::bind(&tmp_path) {
         Ok(l) => l,
         Err(e) => {
             log_bridge(&format!("Error: Failed to bind UNIX listener: {e}"));
             std::process::exit(1);
         }
     };
+    if let Err(e) = fs::rename(&tmp_path, socket_path) {
+        let _ = fs::remove_file(&tmp_path);
+        log_bridge(&format!("Error: Failed to publish UNIX listener: {e}"));
+        std::process::exit(1);
+    }
 
     log_bridge("Waiting for LISTEN role to connect...");
     if let Some(Ok(mut unix_stream)) = listener.incoming().next() {
@@ -533,24 +540,15 @@ fn connect_listen_socket(socket_path: &str) -> UnixStream {
         });
 
     let Some(ifd) = ifd_opt else {
-        loop {
-            if let Ok(s) = UnixStream::connect(socket_path) {
-                return s;
-            }
-            thread::sleep(Duration::from_millis(DEFAULT_LOOP_SLEEP_MS));
-        }
+        log_bridge(&format!(
+            "Error: Failed to initialize inotify watch for {socket_path}"
+        ));
+        std::process::exit(1);
     };
 
     loop {
-        match UnixStream::connect(socket_path) {
-            Ok(s) => return s,
-            Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                thread::yield_now();
-                if let Ok(s) = UnixStream::connect(socket_path) {
-                    return s;
-                }
-            }
-            Err(_) => {}
+        if let Ok(s) = UnixStream::connect(socket_path) {
+            return s;
         }
         let mut pfd = PollFd {
             fd: ifd.as_raw_fd(),

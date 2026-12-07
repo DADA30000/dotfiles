@@ -104,24 +104,34 @@ unsafe extern "C" {
     fn sigaddset(set: *mut SigSet, signum: CInt) -> CInt;
     fn sigprocmask(how: CInt, set: *const SigSet, oldset: *mut SigSet) -> CInt;
     fn signalfd(fd: CInt, mask: *const SigSet, flags: CInt) -> CInt;
+    fn waitpid(pid: CInt, status: *mut CInt, options: CInt) -> CInt;
+    fn syscall(number: CLong, ...) -> CLong;
 }
 
 const TCSANOW: CInt = 0;
 const TIOCGWINSZ: CLong = 0x5413;
 const TIOCSWINSZ: CLong = 0x5414;
 const SIGHUP: CInt = 1;
+const SIGINT: CInt = 2;
+const SIGTERM: CInt = 15;
 const SIGWINCH: CInt = 28;
 const SIG_IGN: usize = 1;
 const SIG_BLOCK: CInt = 0;
+const SIG_UNBLOCK: CInt = 1;
 const SIG_SETMASK: CInt = 2;
+const SFD_NONBLOCK: CInt = 0x800;
 const SFD_CLOEXEC: CInt = 0x8_0000;
 const IN_NONBLOCK: CInt = 0x800;
 const IN_CLOEXEC: CInt = 0x8_0000;
 const IN_CREATE: u32 = 0x0000_0100;
 const IN_MOVED_TO: u32 = 0x0000_0080;
 const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const WNOHANG: CInt = 1;
 const EINTR: CInt = 4;
 const O_RDWR: CInt = 2;
+const SYS_PIDFD_OPEN: CLong = 434;
 
 struct SigMaskGuard(SigSet);
 
@@ -259,7 +269,13 @@ fn get_log_path(session: &str) -> PathBuf {
     get_session_dir(session).join("sesatt.log")
 }
 
-fn connect_with_inotify(sock_path: &Path, timeout_ms: CInt) -> io::Result<UnixStream> {
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    let res = unsafe { syscall(SYS_PIDFD_OPEN, CLong::from(pid), 0 as CLong) };
+    let fd = CInt::try_from(res).ok()?;
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn connect_with_inotify(sock_path: &Path, daemon_pid: Option<u32>) -> io::Result<UnixStream> {
     if let Ok(s) = UnixStream::connect(sock_path) {
         return Ok(s);
     }
@@ -278,47 +294,45 @@ fn connect_with_inotify(sock_path: &Path, timeout_ms: CInt) -> io::Result<UnixSt
     if wd < 0 {
         return UnixStream::connect(sock_path);
     }
+    let pidfd = daemon_pid.and_then(pidfd_open);
 
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
     loop {
         match UnixStream::connect(sock_path) {
             Ok(s) => return Ok(s),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                thread::yield_now();
-                if let Ok(s) = UnixStream::connect(sock_path) {
-                    return Ok(s);
-                }
-            }
             Err(e) => return Err(e),
         }
 
-        let rem_ms = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis();
-        let rem_i32 = i32::try_from(rem_ms).unwrap_or(i32::MAX);
-        if rem_i32 <= 0 {
-            return UnixStream::connect(sock_path);
-        }
-
-        let mut pfd = PollFd {
-            fd: ifd.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let res = unsafe { poll(&raw mut pfd, 1, rem_i32) };
+        let mut pfds = [
+            PollFd {
+                fd: ifd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pidfd.is_some() { 2 } else { 1 };
+        let res = unsafe { poll(pfds.as_mut_ptr(), nfds, -1) };
         if res < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
             }
             return UnixStream::connect(sock_path);
         }
-        if res == 0 {
+        if (pfds[0].revents & POLLIN) != 0 {
+            let mut buf = [0u8; 1024];
+            while unsafe { read(ifd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+            if let Ok(s) = UnixStream::connect(sock_path) {
+                return Ok(s);
+            }
+        }
+        if pidfd.is_some() && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0 {
             return UnixStream::connect(sock_path);
         }
-        let mut buf = [0u8; 1024];
-        while unsafe { read(ifd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
     }
 }
 
@@ -458,7 +472,7 @@ fn forward_to_sandbox(
         return Ok(());
     }
 
-    attach_session(sock_path, log_path)
+    attach_session(sock_path, log_path, None)
 }
 
 fn resolve_daemon_args(args: &[String], session_idx: usize) -> Vec<String> {
@@ -541,7 +555,7 @@ fn main() -> io::Result<()> {
                 println!("Session '{session}' already exists and is active.");
                 return Ok(());
             }
-            return attach_session(&sock_path, &log_path);
+            return attach_session(&sock_path, &log_path, None);
         }
         let _ = fs::remove_file(&sock_path);
     }
@@ -566,14 +580,23 @@ fn main() -> io::Result<()> {
 
     let daemon_args = resolve_daemon_args(&args, session_idx);
 
-    spawn_daemon(session, &daemon_args);
+    let daemon_pid = spawn_daemon(session, &daemon_args);
 
     if detach_mode {
+        if connect_with_inotify(&sock_path, Some(daemon_pid)).is_err()
+            && let Ok(pid_i32) = CInt::try_from(daemon_pid)
+        {
+            let mut status: CInt = 0;
+            if unsafe { waitpid(pid_i32, &raw mut status, WNOHANG) } == pid_i32 && status != 0 {
+                eprintln!("Error: Failed to start session '{session}'.");
+                std::process::exit(1);
+            }
+        }
         println!("Started session '{session}' in detached mode.");
         return Ok(());
     }
 
-    attach_session(&sock_path, &log_path)
+    attach_session(&sock_path, &log_path, Some(daemon_pid))
 }
 
 fn print_help() {
@@ -777,8 +800,8 @@ fn spawn_winch_watcher(mut stream_winch: UnixStream, initial_ws: Winsize) -> Opt
     Some(guard)
 }
 
-fn attach_session(sock_path: &Path, log_path: &Path) -> io::Result<()> {
-    let mut stream = match connect_with_inotify(sock_path, 2500) {
+fn attach_session(sock_path: &Path, log_path: &Path, daemon_pid: Option<u32>) -> io::Result<()> {
+    let mut stream = match connect_with_inotify(sock_path, daemon_pid) {
         Ok(s) => s,
         Err(e) => {
             if log_path.exists() {
@@ -884,7 +907,7 @@ fn dump_scrollback(log_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_daemon(session: &str, cmd_args: &[String]) {
+fn spawn_daemon(session: &str, cmd_args: &[String]) -> u32 {
     let session_dir = get_session_dir(session);
     if let Err(e) = fs::create_dir_all(&session_dir) {
         eprintln!("Error: Failed to create session directory: {e}");
@@ -915,6 +938,7 @@ fn spawn_daemon(session: &str, cmd_args: &[String]) {
 
     let mut app = if app2unit_works {
         let mut cmd = Command::new("app2unit");
+        cmd.arg("-t").arg("scope");
         cmd.arg("-x");
         cmd.arg("-a").arg(format!("sesatt-{session}"));
         cmd.arg("--");
@@ -930,9 +954,12 @@ fn spawn_daemon(session: &str, cmd_args: &[String]) {
         app.arg(arg);
     }
 
-    if let Err(e) = app.spawn() {
-        eprintln!("Error: Failed to spawn daemon process: {e}");
-        std::process::exit(1);
+    match app.spawn() {
+        Ok(child) => child.id(),
+        Err(e) => {
+            eprintln!("Error: Failed to spawn daemon process: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1035,6 +1062,23 @@ fn handle_daemon_client(
     }
 }
 
+fn setup_daemon_signalfd() -> (SigSet, Option<OwnedFd>) {
+    let mut mask = SigSet([0u64; 16]);
+    unsafe {
+        sigemptyset(&raw mut mask);
+        sigaddset(&raw mut mask, SIGTERM);
+        sigaddset(&raw mut mask, SIGINT);
+        if sigprocmask(SIG_BLOCK, &raw const mask, std::ptr::null_mut()) != 0 {
+            return (mask, None);
+        }
+        let fd = signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK);
+        if fd < 0 {
+            return (mask, None);
+        }
+        (mask, Some(OwnedFd::from_raw_fd(fd)))
+    }
+}
+
 fn run_daemon_server(
     session: &str,
     sock_path: PathBuf,
@@ -1044,30 +1088,50 @@ fn run_daemon_server(
 ) {
     ffi_daemonize_server();
 
-    let listener = UnixListener::bind(&sock_path).expect("Failed to bind unix socket");
-    let log_file = Arc::new(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .expect("Failed to open log file"),
-    );
+    let (sig_mask, sig_fd) = setup_daemon_signalfd();
+    let tmp_sock = sock_path.with_extension(format!("sock.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_sock);
+    let Ok(listener) = UnixListener::bind(&tmp_sock) else {
+        std::process::exit(1);
+    };
+    if fs::rename(&tmp_sock, &sock_path).is_err() {
+        let _ = fs::remove_file(&tmp_sock);
+        std::process::exit(1);
+    }
+    let Ok(opened_log) = OpenOptions::new().create(true).append(true).open(log_path) else {
+        let _ = fs::remove_file(&sock_path);
+        std::process::exit(1);
+    };
+    let log_file = Arc::new(opened_log);
 
-    let mut master_fd: CInt = 0;
-    let mut slave_fd: CInt = 0;
-    unsafe {
+    let mut master_fd: CInt = -1;
+    let mut slave_fd: CInt = -1;
+    if unsafe {
         openpty(
             &raw mut master_fd,
             &raw mut slave_fd,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &raw const ws,
-        );
+        )
+    } != 0
+    {
+        let _ = fs::remove_file(&sock_path);
+        std::process::exit(1);
     }
 
     let pid = unsafe { fork() };
+    if pid < 0 {
+        unsafe {
+            close(master_fd);
+            close(slave_fd);
+        }
+        let _ = fs::remove_file(&sock_path);
+        std::process::exit(1);
+    }
     if pid == 0 {
         unsafe {
+            sigprocmask(SIG_UNBLOCK, &raw const sig_mask, std::ptr::null_mut());
             close(master_fd);
             login_tty(slave_fd);
 
@@ -1118,20 +1182,63 @@ fn run_daemon_server(
         }
     });
 
+    let sig_raw = sig_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let got_signal = pump_daemon_pty(master_fd, sig_raw, &log_file, &clients);
+
+    unsafe {
+        close(master_fd);
+        let mut status: CInt = 0;
+        waitpid(pid, &raw mut status, if got_signal { WNOHANG } else { 0 });
+    }
+    let _ = fs::remove_file(sock_path);
+}
+
+fn pump_daemon_pty(
+    master_fd: CInt,
+    sig_raw: CInt,
+    log_file: &File,
+    clients: &Mutex<Vec<UnixStream>>,
+) -> bool {
     let mut buf = [0u8; 4096];
     loop {
-        let n = unsafe { read(master_fd, buf.as_mut_ptr().cast::<CVoid>(), 4096) };
-        if n <= 0 {
-            break;
+        let mut pfds = [
+            PollFd {
+                fd: master_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: sig_raw,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+        if res < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return false;
         }
-        let chunk = &buf[..n.cast_unsigned()];
+        if sig_raw >= 0 && (pfds[1].revents & POLLIN) != 0 {
+            let mut sbuf = [0u8; 128];
+            while unsafe { read(sig_raw, sbuf.as_mut_ptr().cast(), sbuf.len()) } > 0 {}
+            return true;
+        }
+        if (pfds[0].revents & POLLIN) != 0 {
+            let n = unsafe { read(master_fd, buf.as_mut_ptr().cast::<CVoid>(), buf.len()) };
+            if n <= 0 {
+                return false;
+            }
+            let chunk = &buf[..n.cast_unsigned()];
 
-        let _ = (&*log_file).write_all(chunk);
+            let _ = (&*log_file).write_all(chunk);
 
-        if let Ok(mut guard) = clients.lock() {
-            guard.retain_mut(|c| c.write_all(chunk).is_ok());
+            if let Ok(mut guard) = clients.lock() {
+                guard.retain_mut(|c| c.write_all(chunk).is_ok());
+            }
+        } else if (pfds[0].revents & (POLLHUP | POLLERR)) != 0 {
+            return false;
         }
     }
-
-    let _ = fs::remove_file(sock_path);
 }

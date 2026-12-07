@@ -10,6 +10,7 @@ local pps_plugin = Plugin.find ("portal-permissionstore")
 local pending_reqs = {}
 local jack_pending = {}
 local jack_decisions = {}
+local jack_client_keys = {}
 local stream_pending = {}
 local stream_decisions = {}
 local cached_camera_permissions = nil
@@ -529,6 +530,42 @@ clients_om:connect ("object-added", function (_, client)
     refresh_all_pms ()
   end
 end)
+local function is_jack_session_alive (key)
+  if key:sub (1, 7) == "cgroup:" then
+    if io and io.open then
+      local rel = key:sub (8)
+      if rel:sub (1, 1) ~= "/" then
+        rel = "/" .. rel
+      end
+      local f = io.open ("/sys/fs/cgroup" .. rel .. "/cgroup.procs", "r")
+      if f then
+        f:close ()
+        return true
+      end
+      return false
+    end
+    for _, active_key in pairs (jack_client_keys) do
+      if active_key == key then
+        return true
+      end
+    end
+    return false
+  end
+  local pid = tonumber (key:match ("^pid:(%d+):"))
+  if pid then
+    return ProcUtils.get_proc_info (pid) ~= nil
+  end
+  return false
+end
+
+local function prune_stale_jack_decisions ()
+  for key in pairs (jack_decisions) do
+    if not jack_pending[key] and not is_jack_session_alive (key) then
+      jack_decisions[key] = nil
+    end
+  end
+end
+
 clients_om:connect ("object-removed", function (_, client)
   local id = client["bound-id"]
   if id then
@@ -536,9 +573,11 @@ clients_om:connect ("object-removed", function (_, client)
     client_seen[id] = nil
     stream_decisions[id] = nil
     stream_pending[id] = nil
+    jack_client_keys[id] = nil
     if mic_portal then
       mic_portal:call ("set-stream-grant", id, false)
     end
+    prune_stale_jack_decisions ()
   end
 end)
 
@@ -645,6 +684,9 @@ AsyncEventHook {
         -- Gate pw-jack clients with mic=portal before completing core sync so
         -- jack_get_ports() immediately reflects the user's AccessDialog decision.
         local key = jack_session_key (client)
+        if key and client["bound-id"] then
+          jack_client_keys[client["bound-id"]] = key
+        end
         if key and jack_decisions[key] ~= nil then
           local granted = jack_decisions[key]
           local eff = granted and "allow" or "off"

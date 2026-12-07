@@ -1919,11 +1919,16 @@ impl SandboxConfig {
     }
 }
 
+struct DbusProxyHandle {
+    child: Child,
+    _sync_r: OwnedFd,
+}
+
 #[derive(Default)]
 struct HelperProcesses {
     wayland_proxy: Option<WaylandProxyHandle>,
-    dbus_proxy: Option<Child>,
-    system_dbus_proxy: Option<Child>,
+    dbus_proxy: Option<DbusProxyHandle>,
+    system_dbus_proxy: Option<DbusProxyHandle>,
     singbox_bridge: Option<Child>,
     pasta: Option<Child>,
     bridges: Vec<Child>,
@@ -4017,11 +4022,30 @@ fn send_desktop_notification(
         .or(replace_id)
 }
 
+struct SeccompNotifyJob {
+    key: (u32, u32),
+    summary: String,
+    body: String,
+}
+
+fn run_seccomp_notify_worker(
+    notify_bin: &Path,
+    settings: &NotifySettings,
+    rx: &mpsc::Receiver<SeccompNotifyJob>,
+) {
+    let mut replace_ids: HashMap<(u32, u32), Option<u32>> = HashMap::new();
+    while let Ok(job) = rx.recv() {
+        let prev_id = replace_ids.get(&job.key).copied().flatten();
+        let next_id =
+            send_desktop_notification(notify_bin, settings, &job.summary, &job.body, prev_id);
+        replace_ids.insert(job.key, next_id);
+    }
+}
+
 struct SeccompMonitorCtx<'a> {
     table: &'a SyscallTable,
     policy: &'a SeccompPolicy,
-    notify_bin: &'a Path,
-    notify_settings: &'a NotifySettings,
+    notify_tx: Option<&'a mpsc::Sender<SeccompNotifyJob>>,
     log_path: &'a Path,
     app_id: &'a str,
     fields: SeccompReportFields,
@@ -4030,7 +4054,7 @@ struct SeccompMonitorCtx<'a> {
 fn handle_seccomp_notif_fd(
     fd: i32,
     ctx: &SeccompMonitorCtx<'_>,
-    counts: &mut HashMap<(u32, u32), (Option<u32>, u64)>,
+    counts: &mut HashMap<(u32, u32), u64>,
 ) -> bool {
     let mut req = SeccompNotif::default();
     let r = unsafe {
@@ -4088,8 +4112,8 @@ fn handle_seccomp_notif_fd(
         && let Some(ref info) = proc_info
     {
         let (arch_str, name) = ctx.table.resolve_name(req.data.arch, nr_u32);
-        let entry = counts.entry((req.data.arch, nr_u32)).or_insert((None, 0));
-        entry.1 += 1;
+        let count = counts.entry((req.data.arch, nr_u32)).or_insert(0);
+        *count += 1;
         let ts = if ctx.fields.has(SECCOMP_FIELD_TIMESTAMP) {
             format_utc_timestamp()
         } else {
@@ -4104,7 +4128,7 @@ fn handle_seccomp_notif_fd(
             syscall_name: &name,
             nr: nr_u32,
             action,
-            count: entry.1,
+            count: *count,
             ip: req.data.instruction_pointer,
             args: req.data.args,
             fields: ctx.fields,
@@ -4113,14 +4137,14 @@ fn handle_seccomp_notif_fd(
         if notify.logs() {
             append_seccomp_log(ctx.log_path, &log_line);
         }
-        if notify.notifies() {
-            entry.0 = send_desktop_notification(
-                ctx.notify_bin,
-                ctx.notify_settings,
-                &summary,
-                &body,
-                entry.0,
-            );
+        if notify.notifies()
+            && let Some(tx) = ctx.notify_tx
+        {
+            let _ = tx.send(SeccompNotifyJob {
+                key: (req.data.arch, nr_u32),
+                summary,
+                body,
+            });
         }
     }
     false
@@ -4163,6 +4187,7 @@ fn start_seccomp_monitor(args: SeccompMonitorArgs) -> SeccompMonitorHandle {
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)
         .unwrap_or_else(|e| fail_exit(&format!("failed to bind seccomp socket: {e}")));
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
 
     let efd_raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
@@ -4175,6 +4200,16 @@ fn start_seccomp_monitor(args: SeccompMonitorArgs) -> SeccompMonitorHandle {
     let stop_efd = unsafe { OwnedFd::from_raw_fd(efd_raw) };
     let stop_raw = stop_efd.as_raw_fd();
 
+    let notify_tx = if args.policy.needs_notify_send() {
+        let (tx, rx) = mpsc::channel();
+        let notify_bin = args.notify_bin;
+        let notify_settings = args.notify_settings;
+        thread::spawn(move || run_seccomp_notify_worker(&notify_bin, &notify_settings, &rx));
+        Some(tx)
+    } else {
+        None
+    };
+
     let handle = thread::spawn(move || {
         let Some(epoll) = Epoll::new() else {
             return;
@@ -4183,13 +4218,12 @@ fn start_seccomp_monitor(args: SeccompMonitorArgs) -> SeccompMonitorHandle {
         epoll.add(listen_fd);
         epoll.add(stop_raw);
         let mut notif_fds: BTreeSet<i32> = BTreeSet::new();
-        let mut counts: HashMap<(u32, u32), (Option<u32>, u64)> = HashMap::new();
+        let mut counts: HashMap<(u32, u32), u64> = HashMap::new();
         let mut events = [EpollEvent { events: 0, data: 0 }; 16];
         let ctx = SeccompMonitorCtx {
             table: &args.table,
             policy: &args.policy,
-            notify_bin: &args.notify_bin,
-            notify_settings: &args.notify_settings,
+            notify_tx: notify_tx.as_ref(),
             log_path: &args.log_path,
             app_id: &args.app_id,
             fields: args.fields,
@@ -5499,49 +5533,6 @@ fn build_bwrap_command(
 // Helpers, Bridges, D-Bus Proxies, Way-Secure, Pasta
 // ---------------------------------------------------------------------------
 
-fn wait_for_file_created(dir: &Path, file_name: &str, timeout_ms: i32) -> bool {
-    let full_path = dir.join(file_name);
-    if full_path.exists() {
-        return true;
-    }
-    let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let ifd = unsafe { inotify_init1(0x0008_0000) };
-    if ifd < 0 {
-        return full_path.exists();
-    }
-    let wd = unsafe { inotify_add_watch(ifd, c_dir.as_ptr(), 0x0000_0100) };
-    if wd < 0 || full_path.exists() {
-        let _ = unsafe { close(ifd) };
-        return full_path.exists();
-    }
-    let mut pfd = PollFd {
-        fd: ifd,
-        events: 0x0001,
-        revents: 0,
-    };
-    let mut remaining = timeout_ms;
-    while remaining > 0 {
-        let start = Instant::now();
-        let res = unsafe { poll(&raw mut pfd, 1, remaining) };
-        if res > 0 {
-            let mut buf = [0u8; 1024];
-            let _ = unsafe { read(ifd, buf.as_mut_ptr().cast(), buf.len()) };
-            if full_path.exists() {
-                let _ = unsafe { close(ifd) };
-                return true;
-            }
-        } else if res == 0 {
-            break;
-        }
-        let elapsed = u32::try_from(start.elapsed().as_millis()).unwrap_or(0);
-        remaining -= i32::try_from(elapsed).unwrap_or(remaining);
-    }
-    let _ = unsafe { close(ifd) };
-    full_path.exists()
-}
-
 fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path, no_scope: bool) -> Option<Child> {
     let mut cmd = Command::new(bin);
     cmd.args(args).arg("-s").arg(host_sock);
@@ -5583,7 +5574,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                 ) {
                     children.push(c);
                 }
-                wait_for_file_created(sandbox_runtime, &sock_name, 500);
                 let mut bridge_cfg = SandboxConfig::for_helper_stub(cfg);
                 bridge_cfg.command = vec![
                     cfg.rust_bridge_bin.to_string_lossy().to_string(),
@@ -5608,7 +5598,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     in_sandbox_sock,
                 ];
                 let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false);
-                wait_for_file_created(sandbox_runtime, &sock_name, 500);
                 if let Some(c) = spawn_host_bridge(
                     &cfg.rust_bridge_bin,
                     &["-r", "listen", "--address", &addr_spec],
@@ -6521,10 +6510,10 @@ struct PortalGrant {
 }
 
 impl PortalGrant {
-    fn new(offer_id: u32, timeout_ms: u64) -> Self {
+    const fn with_deadline(offer_id: u32, expires_at: Instant) -> Self {
         Self {
             offer_id,
-            expires_at: Instant::now() + Duration::from_millis(timeout_ms),
+            expires_at,
             notified: false,
         }
     }
@@ -6589,7 +6578,7 @@ struct PendingPortalBatch {
 #[derive(Clone, Copy)]
 struct PortalDoneMsg {
     req_id: u64,
-    allowed: bool,
+    expires_at: Option<Instant>,
 }
 
 struct WaylandStreamState {
@@ -6949,9 +6938,11 @@ impl WaylandRuntimeCtx {
             SelectionKind::Clipboard => "clipboard",
             SelectionKind::Primary => "primary selection",
         };
+        let timeout_ms = self.cfg.self_cfg.portal.timeout_ms;
         thread::spawn(move || {
             let allowed = run_clipboard_access_dialog(&gdbus, &app_id, req_id, kind_label, verbose);
-            let _ = tx.send(PortalDoneMsg { req_id, allowed });
+            let expires_at = allowed.then(|| Instant::now() + Duration::from_millis(timeout_ms));
+            let _ = tx.send(PortalDoneMsg { req_id, expires_at });
             let val = 1u64.to_ne_bytes();
             let _ = unsafe { write(efd, val.as_ptr().cast(), val.len()) };
         });
@@ -7085,8 +7076,14 @@ fn dispatch_grant_items(
     live_offer_id: u32,
     origin: Option<String>,
     items: Vec<PendingPortalItem>,
+    expires_at: Instant,
 ) {
-    let mut grant = PortalGrant::new(live_offer_id, ctx.cfg.self_cfg.portal.timeout_ms);
+    let mut grant = PortalGrant::with_deadline(live_offer_id, expires_at);
+    if grant.is_expired() {
+        drop(items);
+        ctx.emit_notify(kind, ClipboardNotifyCategory::Blocked, origin);
+        return;
+    }
     let mut forwarded_any = false;
     for mut item in items {
         let closed = is_pipe_peer_closed(item.fd.as_raw_fd());
@@ -7163,7 +7160,7 @@ fn handle_selection_change(
         sel.clear_unlocks();
         sel.active_offer = Some(new_id);
         sel.active_offer_dead = false;
-        dispatch_grant_items(conn, ctx, kind, new_id, origin, aw.items);
+        dispatch_grant_items(conn, ctx, kind, new_id, origin, aw.items, aw.expires_at);
         return;
     }
 
@@ -7630,6 +7627,79 @@ fn drain_direction(
     }
 }
 
+fn apply_portal_approval(
+    batch: PendingPortalBatch,
+    expires_at: Instant,
+    conns: &mut HashMap<u64, WaylandClientConn>,
+    ctx: &WaylandRuntimeCtx,
+    epoll: &Epoll,
+) {
+    let mut by_conn: HashMap<u64, Vec<PendingPortalItem>> = HashMap::new();
+    for item in batch.items {
+        by_conn.entry(item.conn_id).or_default().push(item);
+    }
+    let kind = batch.kind;
+    for (cid, items) in by_conn {
+        let Some(conn) = conns.get_mut(&cid) else {
+            continue;
+        };
+        let orig_offer = items.first().map_or(0, |it| it.offer_id);
+        let target_offer = batch.latest_offers.get(&cid).copied();
+        let sel = conn.selection_mut(kind);
+        let is_live_now = match target_offer {
+            Some(live_id)
+                if sel.active_offer == Some(live_id)
+                    && !sel.active_offer_dead
+                    && (live_id != orig_offer || !batch.focus_left) =>
+            {
+                Some(live_id)
+            }
+            _ => None,
+        };
+        if let Some(live_id) = is_live_now {
+            dispatch_grant_items(
+                conn,
+                ctx,
+                kind,
+                live_id,
+                batch.sig.origin.clone(),
+                items,
+                expires_at,
+            );
+            let _ = conn.upstream.flush_out();
+            epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
+        } else if batch.focus_left
+            && let Some(t_id) = target_offer
+            && sel.active_offer == Some(t_id)
+        {
+            if ctx.verbose {
+                safe_eprintln!(
+                    "[sb-run:wl] portal_await_focus conn={cid} kind={kind:?} target_offer={t_id:#x} dead={}",
+                    sel.active_offer_dead
+                );
+            }
+            sel.awaiting_focus_grant = Some(AwaitingFocusGrant {
+                sig: batch.sig.clone(),
+                expires_at,
+                items,
+            });
+        } else {
+            if ctx.verbose {
+                safe_eprintln!(
+                    "[sb-run:wl] portal_reject_stale conn={cid} kind={kind:?} target={target_offer:?} active={:?}",
+                    sel.active_offer
+                );
+            }
+            drop(items);
+            ctx.emit_notify(
+                kind,
+                ClipboardNotifyCategory::Blocked,
+                batch.sig.origin.clone(),
+            );
+        }
+    }
+}
+
 fn handle_portal_done(
     msg: PortalDoneMsg,
     conns: &mut HashMap<u64, WaylandClientConn>,
@@ -7649,71 +7719,17 @@ fn handle_portal_done(
         safe_eprintln!(
             "[sb-run:wl] portal_done req={} allowed={} focus_left={} latest={:?} items={}",
             msg.req_id,
-            msg.allowed,
+            msg.expires_at.is_some(),
             batch.focus_left,
             batch.latest_offers,
             batch.items.len()
         );
     }
 
-    if msg.allowed {
-        let mut by_conn: HashMap<u64, Vec<PendingPortalItem>> = HashMap::new();
-        for item in batch.items {
-            by_conn.entry(item.conn_id).or_default().push(item);
-        }
-        let kind = batch.kind;
-        for (cid, items) in by_conn {
-            let Some(conn) = conns.get_mut(&cid) else {
-                continue;
-            };
-            let orig_offer = items.first().map_or(0, |it| it.offer_id);
-            let target_offer = batch.latest_offers.get(&cid).copied();
-            let sel = conn.selection_mut(kind);
-            let is_live_now = match target_offer {
-                Some(live_id)
-                    if sel.active_offer == Some(live_id)
-                        && !sel.active_offer_dead
-                        && (live_id != orig_offer || !batch.focus_left) =>
-                {
-                    Some(live_id)
-                }
-                _ => None,
-            };
-            if let Some(live_id) = is_live_now {
-                dispatch_grant_items(conn, ctx, kind, live_id, batch.sig.origin.clone(), items);
-                let _ = conn.upstream.flush_out();
-                epoll.set_events(conn.upstream.fd(), conn.upstream.want_events());
-            } else if batch.focus_left
-                && let Some(t_id) = target_offer
-                && sel.active_offer == Some(t_id)
-            {
-                if ctx.verbose {
-                    safe_eprintln!(
-                        "[sb-run:wl] portal_await_focus conn={cid} kind={kind:?} target_offer={t_id:#x} dead={}",
-                        sel.active_offer_dead
-                    );
-                }
-                let wait_ms = ctx.cfg.self_cfg.portal.timeout_ms.max(2000);
-                sel.awaiting_focus_grant = Some(AwaitingFocusGrant {
-                    sig: batch.sig.clone(),
-                    expires_at: Instant::now() + Duration::from_millis(wait_ms),
-                    items,
-                });
-            } else {
-                if ctx.verbose {
-                    safe_eprintln!(
-                        "[sb-run:wl] portal_reject_stale conn={cid} kind={kind:?} target={target_offer:?} active={:?}",
-                        sel.active_offer
-                    );
-                }
-                drop(items);
-                ctx.emit_notify(
-                    kind,
-                    ClipboardNotifyCategory::Blocked,
-                    batch.sig.origin.clone(),
-                );
-            }
-        }
+    if let Some(expires_at) = msg.expires_at
+        && Instant::now() < expires_at
+    {
+        apply_portal_approval(batch, expires_at, conns, ctx, epoll);
     } else {
         drop(batch.items);
         ctx.emit_notify(
@@ -8026,9 +8042,11 @@ fn spawn_dbus_proxy_bwrap(
     flatpak_info: &Path,
     sandbox_marker: &Path,
     extra_rules: &[String],
-) -> Option<Child> {
+) -> Option<DbusProxyHandle> {
     let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let _ = fs::remove_file(proxy_sock);
+    let (sync_r, sync_w) = create_cloexec_pipe();
+    let sync_w_fd = sync_w.as_raw_fd();
     let mut proxy_cmd = Command::new(&cfg.bwrap_bin);
     if no_scope {
         proxy_cmd.arg("--die-with-parent");
@@ -8047,6 +8065,7 @@ fn spawn_dbus_proxy_bwrap(
         .arg("/.sb-sandbox")
         .arg("--")
         .arg(&cfg.dbus_proxy_bin)
+        .arg(format!("--fd={sync_w_fd}"))
         .arg(bus_addr)
         .arg(proxy_sock)
         .arg("--filter");
@@ -8064,18 +8083,28 @@ fn spawn_dbus_proxy_bwrap(
             if no_scope {
                 prctl(1, pdeath, 0, 0, 0);
             }
+            let _ = fcntl(sync_w_fd, F_SETFD, 0);
             Ok(())
         });
     }
 
     match proxy_cmd.spawn() {
         Ok(child) => {
-            if let Some(parent) = proxy_sock.parent()
-                && let Some(name) = proxy_sock.file_name().and_then(|n| n.to_str())
-            {
-                wait_for_file_created(parent, name, 1000);
+            drop(sync_w);
+            let mut ready = [0u8; 1];
+            loop {
+                let n = unsafe { read(sync_r.as_raw_fd(), ready.as_mut_ptr().cast(), 1) };
+                if n >= 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(4) {
+                    break;
+                }
             }
-            Some(child)
+            Some(DbusProxyHandle {
+                child,
+                _sync_r: sync_r,
+            })
         }
         Err(err) => fail_exit(&format!("failed to spawn xdg-dbus-proxy via bwrap: {err}")),
     }
@@ -8086,7 +8115,7 @@ fn start_session_dbus_proxy(
     proxy_sock: &Path,
     flatpak_info: &Path,
     sandbox_marker: &Path,
-) -> Option<Child> {
+) -> Option<DbusProxyHandle> {
     let session_bus = env::var("DBUS_SESSION_BUS_ADDRESS")
         .unwrap_or_else(|_| fail_exit("DBUS_SESSION_BUS_ADDRESS not set for sandboxed dbus"));
     let mut rules = Vec::new();
@@ -8134,7 +8163,7 @@ fn start_system_dbus_proxy(
     proxy_sock: &Path,
     flatpak_info: &Path,
     sandbox_marker: &Path,
-) -> Option<Child> {
+) -> Option<DbusProxyHandle> {
     if !Path::new("/run/dbus/system_bus_socket").exists() {
         return None;
     }
@@ -8232,18 +8261,18 @@ fn cleanup_session(
     }
     let scope = resolve_scope_name(cfg);
     if scope.is_none() {
-        for c in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
+        for p in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
             .into_iter()
             .flatten()
         {
-            if let Ok(pid_i32) = i32::try_from(c.id()) {
+            if let Ok(pid_i32) = i32::try_from(p.child.id()) {
                 unsafe {
                     kill(-pid_i32, 15);
                     kill(pid_i32, 15);
                 }
             }
-            let _ = c.kill();
-            let _ = c.wait();
+            let _ = p.child.kill();
+            let _ = p.child.wait();
         }
         for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
             .into_iter()
@@ -8546,7 +8575,7 @@ fn read_signal_from_fd(sig_fd: RawFd) -> Option<i32> {
     i32::try_from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])).ok()
 }
 
-fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32) -> i32 {
+fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32, kill_child_on_sig: bool) -> i32 {
     if sig_fd < 0 {
         return child.wait().map_or(1, |s| s.code().unwrap_or(1));
     }
@@ -8580,8 +8609,10 @@ fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32) -> i32 {
         }
         if (pfds[1].revents & POLLIN) != 0 {
             let sig = read_signal_from_fd(sig_fd).unwrap_or(SIGTERM);
-            let _ = child.kill();
-            let _ = child.wait();
+            if kill_child_on_sig {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             break 128 + sig;
         }
         if pfds[0].revents != 0 {
@@ -8761,7 +8792,8 @@ fn monitor_scope_and_cleanup(
             let _ = args.child.wait();
         }
     } else {
-        let status = wait_for_child_or_signal(args.child, sig_fd);
+        let status =
+            wait_for_child_or_signal(args.child, sig_fd, resolve_scope_name(cfg).is_none());
         if status >= 128 {
             exit_code = status;
         }
@@ -10932,7 +10964,12 @@ fn setup_migrator_and_handle_initial(runtime: &Path, cfg: &SandboxConfig) -> Opt
     listener
 }
 
-fn migrate_first_process(listener: Option<&UnixListener>, sig_fd: i32) -> Result<bool, i32> {
+fn migrate_first_process(
+    listener: Option<&UnixListener>,
+    sig_fd: i32,
+    stop_fd: i32,
+    child_pfd: i32,
+) -> Result<bool, i32> {
     let inside_procs = env::var("MY_CGROUP")
         .ok()
         .map(|cg| PathBuf::from(format!("{cg}/inside/cgroup.procs")));
@@ -10948,14 +10985,37 @@ fn migrate_first_process(listener: Option<&UnixListener>, sig_fd: i32) -> Result
                 events: POLLIN,
                 revents: 0,
             },
+            PollFd {
+                fd: stop_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: child_pfd,
+                events: POLLIN,
+                revents: 0,
+            },
         ];
-        let nfds = if sig_fd >= 0 { 2 } else { 1 };
-        let res = unsafe { poll(pfds.as_mut_ptr(), nfds, 5000) };
-        if sig_fd >= 0 && res > 0 && (pfds[1].revents & POLLIN) != 0 {
-            return Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
-        }
-        if res > 0 && (pfds[0].revents & POLLIN) != 0 {
-            return Ok(handle_migration(l, inside_procs.as_deref()).is_some());
+        loop {
+            let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+            if res < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+                    continue;
+                }
+                return Ok(false);
+            }
+            if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
+                return Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
+            }
+            if stop_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
+                return Ok(false);
+            }
+            if (pfds[0].revents & POLLIN) != 0 {
+                return Ok(handle_migration(l, inside_procs.as_deref()).is_some());
+            }
+            if child_pfd >= 0 && (pfds[3].revents & (POLLIN | 0x0018)) != 0 {
+                return Ok(false);
+            }
         }
     }
     Ok(false)
@@ -11104,7 +11164,8 @@ fn run_commandless_session(
     mut res: SessionResources,
     sig_fd: i32,
 ) -> ! {
-    let mut status = wait_for_child_or_signal(&mut res.child, sig_fd);
+    let mut status =
+        wait_for_child_or_signal(&mut res.child, sig_fd, resolve_scope_name(cfg).is_none());
     if status < 0 {
         status = 1;
     }
@@ -11118,14 +11179,51 @@ fn run_cli_session(
     migrator_listener: Option<UnixListener>,
     res: SessionResources,
 ) -> ! {
-    let migrator_thread =
-        migrator_listener.map(|l| thread::spawn(move || migrate_first_process(Some(&l), -1)));
+    let (migrator_stop, migrator_thread) = migrator_listener.map_or((None, None), |l| {
+        let stop_efd = {
+            let raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+            (raw >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(raw) }))
+        };
+        let stop_clone = stop_efd.clone();
+        let handle = thread::spawn(move || {
+            let stop_raw = stop_clone.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            migrate_first_process(Some(&l), -1, stop_raw, -1)
+        });
+        (stop_efd, Some(handle))
+    });
     let exit_code =
         try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).unwrap_or(1);
+    if let Some(efd) = migrator_stop {
+        let val = 1u64.to_ne_bytes();
+        let _ = unsafe { write(efd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
+    }
     if let Some(h) = migrator_thread {
         let _ = h.join();
     }
     teardown_session_resources(cfg, paths, res, true, exit_code);
+}
+
+fn migrate_initial_process(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    seccomp_bpf: Option<&[u8]>,
+    migrator_listener: Option<&UnixListener>,
+    sig_fd: i32,
+    child_pid: u32,
+) -> Result<bool, i32> {
+    if try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).is_none() {
+        return Ok(false);
+    }
+    let pidfd = i32::try_from(child_pid)
+        .ok()
+        .and_then(pidfd_open)
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    migrate_first_process(
+        migrator_listener,
+        sig_fd,
+        -1,
+        pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+    )
 }
 
 fn run_supervisor_session(
@@ -11203,8 +11301,14 @@ fn run_supervisor_session(
         );
     }
 
-    let _ = try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false);
-    let initial_seen = match migrate_first_process(migrator_listener.as_ref(), sig_fd) {
+    let initial_seen = match migrate_initial_process(
+        cfg,
+        paths,
+        seccomp_bpf,
+        migrator_listener.as_ref(),
+        sig_fd,
+        child.id(),
+    ) {
         Ok(seen) => seen,
         Err(sig) => teardown_session_resources(
             cfg,
@@ -11277,8 +11381,6 @@ unsafe extern "C" {
     fn pipe(pipefd: *mut i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
-    fn inotify_init1(flags: i32) -> i32;
-    fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     fn epoll_create1(flags: i32) -> i32;
     fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
@@ -11399,7 +11501,8 @@ mod tests {
 
     #[test]
     fn test_portal_grant_allows_repeat_reads_and_expires() {
-        let mut grant = PortalGrant::new(42, 5000);
+        let deadline = Instant::now() + Duration::from_millis(5000);
+        let mut grant = PortalGrant::with_deadline(42, deadline);
         assert_eq!(grant.offer_id, 42);
         assert!(!grant.is_expired());
         assert!(!grant.notified);
@@ -11408,7 +11511,8 @@ mod tests {
         assert!(!grant.is_expired());
         assert!(grant.notified);
 
-        let expired = PortalGrant::new(42, 0);
+        // Deadline inherited from approval time does not extend past original expiry
+        let expired = PortalGrant::with_deadline(42, Instant::now());
         assert!(expired.is_expired());
     }
 

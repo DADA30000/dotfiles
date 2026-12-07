@@ -39,6 +39,9 @@ const FLAG_SECCOMP: u32 = 1 << 3;
 
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 const PR_SET_PDEATHSIG: i32 = 1;
@@ -130,6 +133,7 @@ const POLLERR: i16 = 0x0008;
 
 const WNOHANG: i32 = 1;
 const EINTR: i32 = 4;
+const ECHILD: i32 = 10;
 const TIOCSWINSZ: usize = 0x5414;
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 const SYS_PIDFD_OPEN: i64 = 434;
@@ -582,29 +586,33 @@ fn run_child_process(
         install_seccomp_and_handoff(&payload.seccomp_bpf, seccomp_socket);
     }
 
-    unblock_sigchld();
+    unblock_signals();
     execvp_argv(&payload.args);
 }
 
-fn make_sigchld_set() -> SigSet {
+fn make_signal_set() -> SigSet {
     let mut set = SigSet([0u64; 16]);
     unsafe {
         sigemptyset(&raw mut set);
         sigaddset(&raw mut set, SIGCHLD);
+        sigaddset(&raw mut set, SIGTERM);
+        sigaddset(&raw mut set, SIGINT);
+        sigaddset(&raw mut set, SIGHUP);
+        sigaddset(&raw mut set, SIGQUIT);
     }
     set
 }
 
-fn unblock_sigchld() {
-    let set = make_sigchld_set();
+fn unblock_signals() {
+    let set = make_signal_set();
     unsafe { sigprocmask(SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) };
 }
 
-fn setup_sigchld_fd() -> OwnedFd {
-    let set = make_sigchld_set();
+fn setup_signal_fd() -> OwnedFd {
+    let set = make_signal_set();
     if unsafe { sigprocmask(SIG_BLOCK, &raw const set, std::ptr::null_mut()) } != 0 {
         safe_eprintln!(
-            "[sb-executor] Failed to block SIGCHLD: {}",
+            "[sb-executor] Failed to block signals: {}",
             std::io::Error::last_os_error()
         );
         exit(1);
@@ -620,14 +628,21 @@ fn setup_sigchld_fd() -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
-fn drain_signalfd(sig_fd: RawFd) {
+fn drain_signalfd(sig_fd: RawFd) -> Option<i32> {
     let mut buf = [0u8; 128];
+    let mut term_sig = None;
     loop {
         let n = unsafe { read(sig_fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
+        if n < 4 {
             break;
         }
+        if let Ok(sig) = i32::try_from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))
+            && sig != SIGCHLD
+        {
+            term_sig = Some(sig);
+        }
     }
+    term_sig
 }
 
 fn pidfd_open(pid: i32) -> Option<OwnedFd> {
@@ -643,16 +658,20 @@ fn pidfd_open(pid: i32) -> Option<OwnedFd> {
     }
 }
 
-fn reap_children(gui_roots: &mut BTreeSet<i32>) {
+fn reap_children(gui_roots: &mut BTreeSet<i32>, stopping: bool) -> bool {
     let mut status: i32 = 0;
     loop {
         let pid = unsafe { waitpid(-1, &raw mut status, WNOHANG) };
-        if pid <= 0 {
-            break;
+        if pid > 0 {
+            if gui_roots.remove(&pid) && !stopping && status != 0 {
+                unsafe { kill(-pid, SIGKILL) };
+            }
+            continue;
         }
-        if gui_roots.remove(&pid) && status != 0 {
-            unsafe { kill(-pid, 9) };
+        if pid == 0 {
+            return true;
         }
+        return std::io::Error::last_os_error().raw_os_error() != Some(ECHILD);
     }
 }
 
@@ -715,15 +734,15 @@ fn handle_cli_stream_readable(stream: &mut UnixStream, child_pid: i32) -> bool {
     true
 }
 
-fn monitor_cli_child(mut stream: UnixStream, child_pid: i32, sig_fd: RawFd) {
+fn monitor_cli_child(mut stream: UnixStream, child_pid: i32, sig_fd: RawFd) -> bool {
     let mut status: i32 = 0;
     let stream_fd = stream.as_raw_fd();
     let pid_fd = pidfd_open(child_pid);
-    let wait_fd = pid_fd.as_ref().map_or(sig_fd, AsRawFd::as_raw_fd);
+    let mut got_term_signal = false;
 
     if pid_fd.is_none() && unsafe { waitpid(child_pid, &raw mut status, WNOHANG) } == child_pid {
         send_cli_exit_response(&mut stream, status);
-        return;
+        return false;
     }
 
     loop {
@@ -734,13 +753,18 @@ fn monitor_cli_child(mut stream: UnixStream, child_pid: i32, sig_fd: RawFd) {
                 revents: 0,
             },
             PollFd {
-                fd: wait_fd,
+                fd: pid_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: sig_fd,
                 events: POLLIN,
                 revents: 0,
             },
         ];
 
-        let n = unsafe { poll(poll_fds.as_mut_ptr(), 2, -1) };
+        let n = unsafe { poll(poll_fds.as_mut_ptr(), poll_fds.len(), -1) };
         if n < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
@@ -748,10 +772,16 @@ fn monitor_cli_child(mut stream: UnixStream, child_pid: i32, sig_fd: RawFd) {
             break;
         }
 
-        if poll_fds[1].revents != 0 {
-            if pid_fd.is_none() {
-                drain_signalfd(sig_fd);
-            }
+        if (poll_fds[2].revents & POLLIN) != 0 && drain_signalfd(sig_fd).is_some() {
+            got_term_signal = true;
+        }
+
+        let child_ready = if pid_fd.is_some() {
+            poll_fds[1].revents != 0
+        } else {
+            (poll_fds[2].revents & POLLIN) != 0
+        };
+        if child_ready {
             let res = unsafe { waitpid(child_pid, &raw mut status, WNOHANG) };
             if res == child_pid {
                 send_cli_exit_response(&mut stream, status);
@@ -774,6 +804,8 @@ fn monitor_cli_child(mut stream: UnixStream, child_pid: i32, sig_fd: RawFd) {
             break;
         }
     }
+
+    got_term_signal
 }
 
 fn print_startup_timing(payload: &ExecPayload) {
@@ -823,12 +855,12 @@ fn handle_connection(
     migrator_socket: &str,
     seccomp_socket: &str,
     gui_roots: &mut BTreeSet<i32>,
-) {
+) -> bool {
     let (header, fds) = match recv_header_with_fds(&stream) {
         Ok(res) => res,
         Err(err) => {
             safe_eprintln!("[sb-executor] Failed to receive header: {err}");
-            return;
+            return false;
         }
     };
 
@@ -836,7 +868,7 @@ fn handle_connection(
         && header.extra != expected
     {
         safe_eprintln!("[sb-executor] Rejected connection: invalid auth token");
-        return;
+        return false;
     }
 
     if header.msg_type != MSG_EXEC_REQUEST {
@@ -844,32 +876,32 @@ fn handle_connection(
             "[sb-executor] Expected EXEC_REQUEST, got {}",
             header.msg_type
         );
-        return;
+        return false;
     }
 
     let Ok(payload_len) = usize::try_from(header.payload_len) else {
-        return;
+        return false;
     };
     if payload_len > 16 * 1024 * 1024 {
         safe_eprintln!("[sb-executor] Rejected oversized payload: {payload_len} bytes");
-        return;
+        return false;
     }
 
     let mut payload_buf = vec![0u8; payload_len];
     if let Err(err) = stream.read_exact(&mut payload_buf) {
         safe_eprintln!("[sb-executor] Failed to read payload: {err}");
-        return;
+        return false;
     }
 
     let has_seccomp = (header.flags & FLAG_SECCOMP) != 0;
     let Some(payload) = parse_exec_payload(&payload_buf, has_seccomp) else {
         safe_eprintln!("[sb-executor] Malformed payload");
-        return;
+        return false;
     };
 
     if payload.args.is_empty() {
         safe_eprintln!("[sb-executor] Empty argv");
-        return;
+        return false;
     }
 
     let is_helper = (header.flags & FLAG_HELPER) != 0;
@@ -881,7 +913,7 @@ fn handle_connection(
             "[sb-executor] fork failed: {}",
             std::io::Error::last_os_error()
         );
-        return;
+        return false;
     }
 
     if child_pid == 0 {
@@ -901,10 +933,12 @@ fn handle_connection(
     print_startup_timing(&payload);
 
     if is_cli {
-        monitor_cli_child(stream, child_pid, sig_fd);
-    } else if !is_helper {
+        return monitor_cli_child(stream, child_pid, sig_fd);
+    }
+    if !is_helper {
         gui_roots.insert(child_pid);
     }
+    false
 }
 
 fn migrate_to_inside(migrator_socket: &str) {
@@ -934,7 +968,7 @@ fn start_singbox_services(
         bridge_cmd.args(["-r", "listen", "-s", sock_path, "--address", bridge_addr]);
         unsafe {
             bridge_cmd.pre_exec(move || {
-                unblock_sigchld();
+                unblock_signals();
                 if no_scope {
                     prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
                 }
@@ -954,7 +988,7 @@ fn start_singbox_services(
     sb_cmd.env("GODEBUG", "madvdontneed=1");
     unsafe {
         sb_cmd.pre_exec(move || {
-            unblock_sigchld();
+            unblock_signals();
             if no_scope {
                 prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
             }
@@ -1113,7 +1147,7 @@ fn start_initial_services(cli: &ExecutorCli) {
         cmd.args(["-c", init_cmd]);
         unsafe {
             cmd.pre_exec(|| {
-                unblock_sigchld();
+                unblock_signals();
                 Ok(())
             });
         }
@@ -1142,7 +1176,7 @@ fn start_initial_services(cli: &ExecutorCli) {
         let pdeath = usize::try_from(SIGKILL).unwrap_or(9);
         unsafe {
             x_cmd.pre_exec(move || {
-                unblock_sigchld();
+                unblock_signals();
                 if no_scope {
                     prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
                 }
@@ -1170,8 +1204,12 @@ fn run_event_loop(listener: &UnixListener, sig_raw_fd: RawFd, cli: &ExecutorCli)
     ];
 
     let mut gui_roots = BTreeSet::new();
+    let mut stopping = false;
     loop {
-        reap_children(&mut gui_roots);
+        if !reap_children(&mut gui_roots, stopping) && stopping {
+            break;
+        }
+        poll_fds[0].fd = if stopping { -1 } else { listener_fd };
         poll_fds[0].revents = 0;
         poll_fds[1].revents = 0;
 
@@ -1183,14 +1221,18 @@ fn run_event_loop(listener: &UnixListener, sig_raw_fd: RawFd, cli: &ExecutorCli)
             break;
         }
         if (poll_fds[1].revents & POLLIN) != 0 {
-            drain_signalfd(sig_raw_fd);
-            reap_children(&mut gui_roots);
+            if drain_signalfd(sig_raw_fd).is_some() {
+                stopping = true;
+            }
+            if !reap_children(&mut gui_roots, stopping) && stopping {
+                break;
+            }
         }
-        if (poll_fds[0].revents & POLLIN) != 0 {
+        if !stopping && (poll_fds[0].revents & POLLIN) != 0 {
             loop {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        handle_connection(
+                        if handle_connection(
                             s,
                             listener_fd,
                             sig_raw_fd,
@@ -1198,7 +1240,10 @@ fn run_event_loop(listener: &UnixListener, sig_raw_fd: RawFd, cli: &ExecutorCli)
                             &cli.migrator_socket,
                             &cli.seccomp_socket,
                             &mut gui_roots,
-                        );
+                        ) {
+                            stopping = true;
+                            break;
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(err) => {
@@ -1226,7 +1271,7 @@ fn main() {
     FALLBACK_START_TIME.store(now_ms, Ordering::Relaxed);
 
     let cli = parse_executor_cli();
-    let sig_fd = setup_sigchld_fd();
+    let sig_fd = setup_signal_fd();
 
     unsafe {
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);

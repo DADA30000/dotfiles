@@ -60,8 +60,11 @@ struct SignalfdSiginfo {
     ssi_ptr: u64,
     ssi_utime: u64,
     ssi_stime: u64,
+    ssi_addr: u64,
     _pad: [u8; 48],
 }
+
+const _: () = assert!(size_of::<SignalfdSiginfo>() == 128);
 
 #[repr(align(8))]
 struct AlignedBuffer {

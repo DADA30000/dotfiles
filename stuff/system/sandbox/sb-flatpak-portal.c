@@ -470,7 +470,7 @@ lookup_sender_info (GDBusConnection *conn, const gchar *sender, GError **error)
   g_autoptr (GVariant) reply = g_dbus_connection_call_sync (
       conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
       "GetConnectionCredentials", g_variant_new ("(s)", sender),
-      G_VARIANT_TYPE ("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, error);
+      G_VARIANT_TYPE ("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, error);
   if (!reply)
     return NULL;
 
