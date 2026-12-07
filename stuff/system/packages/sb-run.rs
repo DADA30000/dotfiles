@@ -6378,16 +6378,21 @@ fn resolve_host_wayland_socket() -> PathBuf {
     }
 }
 
-fn create_cloexec_pipe() -> (OwnedFd, OwnedFd) {
+fn try_cloexec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-        fail_exit("failed to create Wayland security-context close pipe");
+        return None;
     }
     unsafe {
         let _ = fcntl(fds[0], F_SETFD, 1);
         let _ = fcntl(fds[1], F_SETFD, 1);
-        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
     }
+}
+
+fn create_cloexec_pipe() -> (OwnedFd, OwnedFd) {
+    try_cloexec_pipe()
+        .unwrap_or_else(|| fail_exit("failed to create Wayland security-context close pipe"))
 }
 
 fn register_wayland_security_context(cfg: &SandboxConfig, upstream_sock: &Path) -> OwnedFd {
@@ -9629,6 +9634,7 @@ struct PortalBwrapSetup {
     owned: Vec<OwnedFd>,
     remaps: Vec<(RawFd, i32)>,
     info_r: OwnedFd,
+    block_w: OwnedFd,
     u1_raw: i32,
     netns_raw: i32,
     ipcns_raw: i32,
@@ -9930,12 +9936,10 @@ fn prepare_portal_bwrap(
     req: &PortalSpawnReq,
     eff_pid: u32,
 ) -> Result<PortalBwrapSetup, String> {
-    let mut info_fds = [0i32; 2];
-    if unsafe { pipe(info_fds.as_mut_ptr()) } != 0 {
-        return Err("failed to create info pipe".into());
-    }
-    let info_r = unsafe { OwnedFd::from_raw_fd(info_fds[0]) };
-    let info_w = unsafe { OwnedFd::from_raw_fd(info_fds[1]) };
+    let (info_r, info_w) =
+        try_cloexec_pipe().ok_or_else(|| "failed to create info pipe".to_string())?;
+    let (block_r, block_w) =
+        try_cloexec_pipe().ok_or_else(|| "failed to create block pipe".to_string())?;
 
     let mut owned: Vec<OwnedFd> = Vec::new();
     let mut remaps: Vec<(RawFd, i32)> = Vec::new();
@@ -9956,11 +9960,17 @@ fn prepare_portal_bwrap(
     if (ctx.cfg.flags & CFG_SCOPE) == 0 {
         cmd.arg("--die-with-parent");
     }
+    cmd.arg("--block-fd").arg(alloc_high_fd(
+        block_r.as_raw_fd(),
+        &mut high_next,
+        &mut remaps,
+    ));
     cmd.arg("--info-fd").arg(alloc_high_fd(
         info_w.as_raw_fd(),
         &mut high_next,
         &mut remaps,
     ));
+    owned.push(block_r);
     owned.push(info_w);
 
     let (u1_raw, netns_raw, ipcns_raw) = add_portal_ns_args(
@@ -10023,6 +10033,7 @@ fn prepare_portal_bwrap(
         owned,
         remaps,
         info_r,
+        block_w,
         u1_raw,
         netns_raw,
         ipcns_raw,
@@ -10129,6 +10140,9 @@ fn spawn_portal_bwrap(
             format!("{child_pid}\n"),
         );
     }
+    let mut block_file = unsafe { fs::File::from_raw_fd(setup.block_w.into_raw_fd()) };
+    let _ = block_file.write_all(b"1");
+    drop(block_file);
     let relpid = if (req.flags & FLATPAK_SPAWN_NOTIFY_START) != 0 {
         resolve_relpid(child_pid, caller_depth)
     } else {
