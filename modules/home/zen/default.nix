@@ -207,6 +207,8 @@ let
       inherit (cfg_orig) policies;
     }).overrideAttrs
       (prev: {
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         postInstall = prev.postInstall or "" + ''
           chmod -R u+w "$out/lib/zen-bin-${prev.version}"
           cp -r "${inputs.sine-bootloader}/program/"* "$out/lib/zen-bin-${prev.version}"

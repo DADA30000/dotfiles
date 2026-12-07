@@ -18,6 +18,8 @@ let
       pkg = pkgs.stdenv.mkDerivation (finalAttrs: {
         name = "proton-cachyos";
         version = "11.0-20260703";
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         phases = [ "installPhase" ];
         src = pkgs.fetchurl {
           url = "https://github.com/CachyOS/${finalAttrs.name}/releases/download/cachyos-${finalAttrs.version}-slr/${finalAttrs.name}-${finalAttrs.version}-slr-x86_64.tar.xz";
@@ -35,6 +37,8 @@ let
       pkg = pkgs.stdenv.mkDerivation (finalAttrs: {
         name = "GE-Proton";
         version = "10-34";
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         phases = [ "installPhase" ];
         src = pkgs.fetchurl {
           url = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/${finalAttrs.name}${finalAttrs.version}/${finalAttrs.name}${finalAttrs.version}.tar.gz";
@@ -52,6 +56,8 @@ let
       pkg = pkgs.stdenv.mkDerivation (finalAttrs: {
         name = "UMU-Proton";
         version = "10.0-4";
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         phases = [ "installPhase" ];
         src = pkgs.fetchurl {
           url = "https://github.com/Open-Wine-Components/umu-proton/releases/download/${finalAttrs.name}-${finalAttrs.version}/${finalAttrs.name}-${finalAttrs.version}.tar.gz";
@@ -69,6 +75,8 @@ let
       pkg = pkgs.stdenv.mkDerivation (finalAttrs: {
         name = "UMU-Proton";
         version = "9.0-4e";
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         phases = [ "installPhase" ];
         src = pkgs.fetchurl {
           url = "https://github.com/Open-Wine-Components/umu-proton/releases/download/${finalAttrs.name}-${finalAttrs.version}/${finalAttrs.name}-${finalAttrs.version}.tar.gz";
@@ -86,6 +94,8 @@ let
       pkg = pkgs.stdenv.mkDerivation (finalAttrs: {
         name = "ULWGL-Proton";
         version = "8.0-5-3";
+        allowSubstitutes = false;
+        preferLocalBuild = true;
         phases = [ "installPhase" ];
         src = pkgs.fetchurl {
           url = "https://github.com/Open-Wine-Components/umu-proton/releases/download/${finalAttrs.name}-${finalAttrs.version}/${finalAttrs.name}-${finalAttrs.version}.tar.gz";
@@ -129,6 +139,8 @@ let
   steamrt3 = pkgs.stdenv.mkDerivation {
     name = "steamrt3";
     inherit (steamrt3_data) version;
+    allowSubstitutes = false;
+    preferLocalBuild = true;
     phases = [ "installPhase" ];
     src = pkgs.fetchurl {
       url = "https://repo.steampowered.com/steamrt3/images/${steamrt3_data.version}/SteamLinuxRuntime_sniper.tar.xz";
@@ -146,6 +158,8 @@ let
   steamrt4 = pkgs.stdenv.mkDerivation {
     name = "steamrt4";
     inherit (steamrt4_data) version;
+    allowSubstitutes = false;
+    preferLocalBuild = true;
     phases = [ "installPhase" ];
     src = pkgs.fetchurl {
       url = "https://repo.steampowered.com/steamrt4/images/${steamrt4_data.version}/SteamLinuxRuntime_4.tar.xz";
@@ -201,6 +215,8 @@ let
   runtime = pkgs.stdenv.mkDerivation {
     name = "umu-runtime.img";
     inherit (steamrt4_data) version;
+    allowSubstitutes = false;
+    preferLocalBuild = true;
     nativeBuildInputs = [
       pkgs.erofs-utils
       pkgs.bubblewrap

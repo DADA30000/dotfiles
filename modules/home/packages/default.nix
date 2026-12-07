@@ -1047,7 +1047,10 @@ let
   '';
 
   nixSearchPkg = inputs.nix-search.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  heliumPkg = inputs.helium.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  heliumPkg = inputs.helium.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs {
+    allowSubstitutes = false;
+    preferLocalBuild = true;
+  };
 
   translateZapretNixosPkg = pkgs.writeShellScriptBin "translate-zapret-nixos" (
     builtins.readFile ../../../stuff/home/packages/translate-zapret-nixos.sh

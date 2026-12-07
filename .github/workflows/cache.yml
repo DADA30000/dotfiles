@@ -1,0 +1,274 @@
+name: Build & Push Nix Cache
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      loop_interval_minutes:
+        description: "Minutes to wait between iterations"
+        required: false
+        default: "10"
+        type: string
+      max_runtime_minutes:
+        description: "Max runtime before exiting cleanly (must stay < 360 min GitHub limit)"
+        required: false
+        default: "335"
+        type: string
+      hosts:
+        description: "Space-separated hosts to build, or 'all'"
+        required: false
+        default: "all"
+        type: string
+      batch_size:
+        description: "Max derivations per nix build + cachix push batch"
+        required: false
+        default: "20"
+        type: string
+
+concurrency:
+  group: nix-cache-builder
+  cancel-in-progress: false
+
+env:
+  # =========================================================================
+  # Binary Cache Configuration
+  # Set repository variable CACHIX_CACHE_NAME in GitHub Settings -> Variables.
+  # Private cache auth + push uses the CACHIX_SECRET repository secret.
+  # Configure upstream caches (e.g. cache.nixos.org, hyprland) in Cachix settings.
+  # =========================================================================
+  CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
+
+  # Continuous loop settings
+  LOOP_INTERVAL_MINUTES: ${{ inputs.loop_interval_minutes || '10' }}
+  MAX_RUNTIME_MINUTES: ${{ inputs.max_runtime_minutes || '335' }}
+  HOSTS: ${{ inputs.hosts || 'all' }}
+  BATCH_SIZE: ${{ inputs.batch_size || '20' }}
+  GC_THRESHOLD_GB: "60"
+
+jobs:
+  build-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Cachix configuration
+        env:
+          CACHIX_SECRET_SET: ${{ secrets.CACHIX_SECRET != '' }}
+        run: |
+          if [[ -z "$CACHIX_CACHE_NAME" ]]; then
+            echo "::error::Repository variable CACHIX_CACHE_NAME is not set."
+            exit 1
+          fi
+          if [[ "$CACHIX_SECRET_SET" != "true" ]]; then
+            echo "::error::Repository secret CACHIX_SECRET is not set."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Configure Swap & ZRAM
+        run: |
+          if ! modinfo zram >/dev/null 2>&1; then
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              -o Dpkg::Options::="--force-confdef" \
+              -o Dpkg::Options::="--force-confold" \
+              "linux-modules-extra-$(uname -r)" || echo "Warning: linux-modules-extra not found, skipping ZRAM"
+          fi
+
+          if sudo modprobe zram num_devices=1 2>/dev/null; then
+            TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm || echo lz4 | sudo tee /sys/block/zram0/comp_algorithm
+            echo "${TOTAL_RAM_MB}M" | sudo tee /sys/block/zram0/disksize
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+          else
+            echo "ZRAM module unavailable on kernel $(uname -r), relying on disk swap."
+          fi
+
+          echo "Setting up 16GB Swapfile on /mnt..."
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon -p 10 /mnt/swapfile
+
+          swapon --show
+
+      - name: Reclaim Disk Space
+        uses: Malix-Labs/GitHub-Action_Nix-Reclaim@main
+        with:
+          remove-swap: false
+          nix-permissions: false
+          summary: true
+
+      - name: Install Nix
+        uses: NixOS/nix-installer-action@main
+        with:
+          extra-conf: |
+            auto-optimise-store = true
+            fallback = true
+            connect-timeout = 10
+            max-substitution-jobs = 128
+            # Essential for continuous loops: never keep stale negative cache hits
+            # across iterations after GC or when cache.nixos.org/Cachix finishes a build.
+            narinfo-cache-negative-ttl = 0
+
+      - name: Setup Cachix (pull + auth before dry-run)
+        uses: cachix/cachix-action@v18
+        with:
+          name: ${{ env.CACHIX_CACHE_NAME }}
+          authToken: ${{ secrets.CACHIX_SECRET }}
+          # Disable automatic watch-store so we only push filtered runtime outputs explicitly
+          skipPush: true
+
+      - name: Verify active substituters
+        run: |
+          echo "=== Active Nix Substituter Configuration ==="
+          nix config show | grep -E '^(extra-)?(substituters|trusted-public-keys|narinfo-cache-negative-ttl)' || true
+          df -h /
+
+      - name: Continuous Update, Discover, Build & Push Loop
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_SECRET }}
+        run: |
+          set -euo pipefail
+
+          START_EPOCH="$(date +%s)"
+          MAX_RUNTIME_SEC=$(( MAX_RUNTIME_MINUTES * 60 ))
+          LOOP_INTERVAL_SEC=$(( LOOP_INTERVAL_MINUTES * 60 ))
+          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
+          ITER=0
+
+          elapsed_sec() {
+            echo $(( $(date +%s) - START_EPOCH ))
+          }
+
+          free_gb() {
+            df --output=avail -BG / | tail -n 1 | tr -dc '0-9'
+          }
+
+          maybe_gc() {
+            local avail
+            avail="$(free_gb)"
+            if (( avail < GC_THRESHOLD_GB )); then
+              echo "==> Free disk space (${avail} GiB) < ${GC_THRESHOLD_GB} GiB; running nix store gc..."
+              nix store gc || true
+              echo "==> Free disk space after GC: $(free_gb) GiB"
+            fi
+          }
+
+          while true; do
+            ITER=$(( ITER + 1 ))
+            ELAPSED="$(elapsed_sec)"
+            if (( ELAPSED >= MAX_RUNTIME_SEC )); then
+              echo "==> Reached MAX_RUNTIME_MINUTES (${MAX_RUNTIME_MINUTES}m); exiting cleanly."
+              break
+            fi
+
+            echo
+            echo "=================================================================="
+            echo "=== Iteration #${ITER} | $(date -u +'%Y-%m-%d %H:%M:%S UTC') | elapsed $(( ELAPSED / 60 ))m / ${MAX_RUNTIME_MINUTES}m ==="
+            echo "=================================================================="
+
+            echo "==> Pulling latest dotfiles (${TARGET_BRANCH})..."
+            git fetch --depth=1 origin "$TARGET_BRANCH"
+            git reset --hard FETCH_HEAD
+            git clean -fd
+
+            echo "==> Updating nixpkgs flake input..."
+            nix flake update nixpkgs
+
+            TARGETS_FILE="$(mktemp)"
+            META_FILE="$(mktemp)"
+            PATHINFO_FILE="$(mktemp)"
+            echo "==> Running multi-host discovery & size report..."
+            if DRY_STORE="" \
+               OUT_FILE="$TARGETS_FILE" \
+               META_FILE="$META_FILE" \
+               HOSTS="$HOSTS" \
+               TOP_N=10 \
+               PRINT_PATHS=1 \
+               JOBS=4 \
+               ./.github/scripts/check-uncached.sh .; then
+              :
+            else
+              echo "::warning::Discovery failed on iteration #${ITER}; will retry after interval."
+              rm -f "$TARGETS_FILE" "$META_FILE" "$PATHINFO_FILE"
+              TARGETS_FILE=""
+              META_FILE=""
+              PATHINFO_FILE=""
+            fi
+
+            if [[ -n "$TARGETS_FILE" && -s "$TARGETS_FILE" ]]; then
+              mapfile -t ALL_TARGETS < "$TARGETS_FILE"
+              TOTAL="${#ALL_TARGETS[@]}"
+              echo "==> Building ${TOTAL} target(s) in batches of ${BATCH_SIZE} and pushing to Cachix (${CACHIX_CACHE_NAME})..."
+
+              idx=0
+              batch_num=0
+              while (( idx < TOTAL )); do
+                if (( $(elapsed_sec) >= MAX_RUNTIME_SEC )); then
+                  echo "==> Time budget reached mid-iteration; stopping further batches cleanly."
+                  break
+                fi
+
+                batch_num=$(( batch_num + 1 ))
+                batch=( "${ALL_TARGETS[@]:idx:BATCH_SIZE}" )
+                idx=$(( idx + BATCH_SIZE ))
+
+                echo "--- Batch #${batch_num} (${#batch[@]} target(s), free disk: $(free_gb) GiB) ---"
+                BATCH_OUT="$(mktemp)"
+                build_rc=0
+                nix build \
+                  --no-link \
+                  --keep-going \
+                  --print-out-paths \
+                  --fallback \
+                  --max-substitution-jobs 128 \
+                  -j auto \
+                  "${batch[@]}" > "$BATCH_OUT" || build_rc=$?
+
+                if [[ -s "$BATCH_OUT" ]]; then
+                  mapfile -t BUILT_PATHS < <(sort -u "$BATCH_OUT")
+                  # Record runtime closure path-info BEFORE any GC so post-build size summary is exact
+                  (nix path-info --json --json-format 2 --recursive "${BUILT_PATHS[@]}" 2>/dev/null \
+                    || nix path-info --json --recursive "${BUILT_PATHS[@]}" || true) >> "$PATHINFO_FILE"
+                  echo "==> Pushing ${#BUILT_PATHS[@]} built output path(s) to Cachix (${CACHIX_CACHE_NAME})..."
+                  cachix push "$CACHIX_CACHE_NAME" "${BUILT_PATHS[@]}" || {
+                    echo "::warning::cachix push returned non-zero on batch #${batch_num}"
+                  }
+                else
+                  echo "==> No outputs produced in batch #${batch_num}."
+                fi
+
+                if (( build_rc != 0 )); then
+                  echo "::warning::Batch #${batch_num} had build failure(s) (exit ${build_rc}); succeeded outputs were pushed."
+                fi
+
+                rm -f "$BATCH_OUT"
+                maybe_gc
+              done
+
+              if [[ -s "$META_FILE" && -s "$PATHINFO_FILE" ]]; then
+                echo
+                echo "=== Post-Build Cachix Storage Summary (Iteration #${ITER}) ==="
+                ./.github/scripts/check-uncached.sh --summarize "$META_FILE" "$PATHINFO_FILE" 10
+              fi
+            elif [[ -n "$TARGETS_FILE" ]]; then
+              echo "==> Nothing uncached to build on iteration #${ITER}."
+            fi
+
+            rm -f "${TARGETS_FILE:-}" "${META_FILE:-}" "${PATHINFO_FILE:-}"
+            maybe_gc
+
+            REMAINING=$(( MAX_RUNTIME_SEC - $(elapsed_sec) ))
+            if (( REMAINING <= LOOP_INTERVAL_SEC )); then
+              echo "==> Remaining time budget ($(( REMAINING / 60 ))m) <= loop interval (${LOOP_INTERVAL_MINUTES}m); exiting cleanly."
+              break
+            fi
+
+            echo "==> Iteration #${ITER} complete. Waiting ${LOOP_INTERVAL_MINUTES} minute(s) before next check..."
+            sleep "$LOOP_INTERVAL_SEC"
+          done

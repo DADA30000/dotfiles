@@ -69,7 +69,7 @@ let
       dontUnpack = true;
 
       buildPhase = ''
-        $CC -O3 -flto -march=native -pipe -fPIE -pie -Wl,-s \
+        $CC -O3 -flto -pipe -fPIE -pie -Wl,-s \
           -DPLUGIN_PATH="\"${pluginPath}\"" \
           ${../../../stuff/home/hyprland/hypr-plugin-loader.c} -o hypr-plugin-loader
       '';
