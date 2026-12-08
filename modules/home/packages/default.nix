@@ -458,7 +458,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-c4UfGVqllyf+ut7XmSUvNL/+qF358IlQJCCBVUWYO/Y=";
+        vendorHash = "sha256-xk4F2PgCz65A3K4IqwzcAmwJz8jA9hil/v9LbBgz7HU=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -1046,7 +1046,7 @@ let
     chmod +x "$out/bin/rom"
   '';
 
-  nixSearchPkg = inputs.nix-search.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  nixSearchPkg = pkgs.nix-search;
   heliumPkg = inputs.helium.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs {
     allowSubstitutes = false;
     preferLocalBuild = true;

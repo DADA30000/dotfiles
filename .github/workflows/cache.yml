@@ -103,6 +103,11 @@ jobs:
           nix-permissions: false
           summary: true
 
+      - name: Configure Sysctls
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Install Nix
         uses: NixOS/nix-installer-action@main
         with:

@@ -1,13 +1,13 @@
 {
   config,
   pkgs,
-  inputs,
   lib,
   ...
 }:
 with lib;
 let
   cfg = config.graphics;
+  low-latency-layer = pkgs.callPackage ./low-latency-layer.nix { };
 in
 {
   options.graphics = {
@@ -36,7 +36,7 @@ in
         enable32Bit = true;
         extraPackages = with pkgs; [
           rocmPackages.clr
-          inputs.chaotic.legacyPackages.${pkgs.stdenv.hostPlatform.system}.low-latency-layer
+          low-latency-layer
         ];
       };
       amdgpu = mkMerge [

@@ -1,5 +1,6 @@
 {
   config,
+  osConfig,
   pkgs,
   inputs,
   lib,
@@ -49,14 +50,6 @@ let
     '';
   };
   plugins = [ hypr-session-lock-blur ];
-
-  xdgDesktopPortalPatched = pkgs.xdg-desktop-portal.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [
-      ../../../stuff/patches/xdg-desktop-portal-ephemeral-camera.patch
-      ../../../stuff/patches/xdg-desktop-portal-openuri-app2unit.patch
-    ];
-    doCheck = false;
-  });
 
   plugin-loader =
     pkg:
@@ -776,7 +769,7 @@ in
     systemd.user.serviceDropins.xdg-desktop-portal.Service = {
       ExecStart = [
         ""
-        "${xdgDesktopPortalPatched}/libexec/xdg-desktop-portal"
+        "${osConfig.document-portal.package}/libexec/xdg-desktop-portal"
       ];
     };
 
@@ -889,7 +882,6 @@ in
       noctalia = {
         enable = true;
         systemd.enable = true;
-        #package = inputs.noctalia.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (prev: {
         package = pkgs.noctalia.overrideAttrs (prev: {
           patches = (prev.patches or [ ]) ++ [
             ../../../stuff/patches/noctalia-dual-gpu.patch

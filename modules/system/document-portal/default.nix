@@ -10,7 +10,10 @@ let
   patchedXdp = pkgs.xdg-desktop-portal.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       ../../../stuff/patches/xdg-document-portal-premount-fd.patch
+      ../../../stuff/patches/xdg-desktop-portal-ephemeral-camera.patch
+      ../../../stuff/patches/xdg-desktop-portal-openuri-app2unit.patch
     ];
+    doCheck = false;
   });
 
   launcher = pkgs.stdenv.mkDerivation {
@@ -27,7 +30,14 @@ let
   };
 in
 {
-  options.document-portal.enable = lib.mkEnableOption "multi-user premounted-FUSE xdg-document-portal without SUID fusermount3";
+  options.document-portal = {
+    enable = lib.mkEnableOption "multi-user premounted-FUSE xdg-document-portal without SUID fusermount3";
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = patchedXdp;
+      description = "Patched xdg-desktop-portal package shared between document-portal and user portal service.";
+    };
+  };
 
   config = lib.mkIf cfg.enable {
     # Per-user system template: mounts /run/user/%i/doc as FUSE, then drops all
@@ -40,7 +50,7 @@ in
       bindsTo = [ "user@%i.service" ];
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${launcher}/bin/xdp-document-portal-launch %i ${patchedXdp}/libexec/xdg-document-portal";
+        ExecStart = "${launcher}/bin/xdp-document-portal-launch %i ${cfg.package}/libexec/xdg-document-portal";
         ExecStopPost = "${launcher}/bin/xdp-document-portal-launch -u %i";
         Restart = "on-failure";
         RestartSec = "2s";

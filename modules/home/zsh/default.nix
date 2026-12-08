@@ -21,6 +21,20 @@ let
       ''
         echo "export NIX_HASH=$(nix --extra-experimental-features nix-command hash path "${flake-stuff}" --sri | tr -d '\n')" > $out
       '';
+  nixSearchIndex =
+    pkgs.runCommand "nix-search-index"
+      {
+        nativeBuildInputs = [
+          pkgs.nix-search
+          config.nix.package
+        ];
+        NIX_PATH = "nixpkgs=${inputs.nixpkgs}";
+      }
+      ''
+        export NIX_STATE_DIR="$TMPDIR/nix-state"
+        mkdir -p "$NIX_STATE_DIR" "$out"
+        nix-search --index --index-path "$out"
+      '';
 in
 {
   options.zsh.enable = lib.mkEnableOption "zsh shell";
@@ -516,22 +530,7 @@ in
           nsl() { ${
             inputs.nix-index-database.packages.${pkgs.stdenv.hostPlatform.system}.default
           }/bin/nix-locate "$@" }
-          nss() { ${
-            let
-              index = pkgs.runCommand "index" { } ''
-                PATH=$PATH:${config.nix.package}/bin
-                mkdir fake-state-dir
-                mkdir -p "$out"
-                HOME="$out" NIX_STATE_DIR="$(pwd)/fake-state-dir" NIX_PATH="nixpkgs=${inputs.nixpkgs}" ${
-                  inputs.nix-search.packages.${pkgs.stdenv.hostPlatform.system}.default
-                }/bin/nix-search -i -v 3
-                mv "$out/.cache/nix-search/index-v4" "$out" 
-                rm -rf "$out/.cache"
-              '';
-            in
-            "nix-search --index-path \"${index}\" \"$@\""
-          }
-          }
+          nss() { ${lib.getExe pkgs.nix-search} --index-path "${nixSearchIndex}" "$@" }
           push-uefi-cert() {
             if [[ $# -lt 2 ]]; then
               echo "Usage: push-uefi-cert <db|dbx|KEK|PK> <cert_file> [-a|--append]"
