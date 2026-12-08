@@ -129,6 +129,10 @@
       url = "github:LOSEARDES77/Bibata-Cursor-hyprcursor";
       flake = false;
     };
+    split-monitor-workspaces = {
+      url = "github:zjeffer/split-monitor-workspaces";
+      flake = false;
+    };
     rom = {
       url = "github:DADA30000/rom";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -144,10 +148,6 @@
     lanzaboote = {
       url = "github:nix-community/lanzaboote/v1.2.0";
       inputs.nixpkgs.follows = "nixpkgs";
-    };
-    split-monitor-workspaces = {
-      url = "github:zjeffer/split-monitor-workspaces";
-      flake = false;
     };
     firefox-addons = {
       url = "gitlab:rycee/nur-expressions?dir=pkgs/firefox-addons";
