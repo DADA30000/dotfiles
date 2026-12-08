@@ -220,21 +220,26 @@ jobs:
 
                 echo "--- Batch #${batch_num} (${#batch[@]} target(s), free disk: $(free_gb) GiB) ---"
                 BATCH_OUT="$(mktemp)"
+                BUILT_PATHS=()
                 build_rc=0
                 nix build \
                   --no-link \
                   --keep-going \
-                  --print-out-paths \
                   --fallback \
                   --max-substitution-jobs 128 \
                   -j auto \
-                  "${batch[@]}" > "$BATCH_OUT" || build_rc=$?
+                  "${batch[@]}" || build_rc=$?
+
+                # Do NOT rely on `nix build --print-out-paths`: when even 1 target in a
+                # `--keep-going` batch fails, Nix exits non-zero with empty stdout even
+                # though all other targets in the batch succeeded and exist in /nix/store.
+                ./.github/scripts/check-uncached.sh --built-outputs "$META_FILE" "${batch[@]}" > "$BATCH_OUT"
 
                 if [[ -s "$BATCH_OUT" ]]; then
                   mapfile -t BUILT_PATHS < <(sort -u "$BATCH_OUT")
                   # Record runtime closure path-info BEFORE any GC so post-build size summary is exact
-                  (nix path-info --json --json-format 2 --recursive "${BUILT_PATHS[@]}" 2>/dev/null \
-                    || nix path-info --json --recursive "${BUILT_PATHS[@]}" || true) >> "$PATHINFO_FILE"
+                  (nix path-info --offline --json --json-format 2 --recursive "${BUILT_PATHS[@]}" 2>/dev/null \
+                    || nix path-info --offline --json --recursive "${BUILT_PATHS[@]}" || true) >> "$PATHINFO_FILE"
                   echo "==> Pushing ${#BUILT_PATHS[@]} built output path(s) to Cachix (${CACHIX_CACHE_NAME})..."
                   cachix push "$CACHIX_CACHE_NAME" "${BUILT_PATHS[@]}" || {
                     echo "::warning::cachix push returned non-zero on batch #${batch_num}"
@@ -244,7 +249,7 @@ jobs:
                 fi
 
                 if (( build_rc != 0 )); then
-                  echo "::warning::Batch #${batch_num} had build failure(s) (exit ${build_rc}); succeeded outputs were pushed."
+                  echo "::warning::Batch #${batch_num} had build failure(s) (exit ${build_rc}); pushed ${#BUILT_PATHS[@]} succeeded output path(s)."
                 fi
 
                 rm -f "$BATCH_OUT"

@@ -97,12 +97,76 @@ if top_n > 0 and cache_paths:
 EOF
 }
 
+resolve_built_outputs() {
+  local meta_path="$1"
+  shift
+  "${PY[@]}" - "$meta_path" "$@" <<'EOF'
+import json, os, subprocess, sys
+
+meta_path = sys.argv[1]
+targets = sys.argv[2:]
+meta = json.load(open(meta_path))
+boundary_outs = meta.get("boundary_outs") or {}
+
+def norm(p):
+    return p.removeprefix("/nix/store/")
+
+candidates = []
+seen = set()
+keys = [norm(t.split("^", 1)[0]) for t in targets] if targets else list(boundary_outs.keys())
+for k in keys:
+    for p in boundary_outs.get(k, ()):
+        full = "/nix/store/" + norm(p)
+        if full not in seen and os.path.exists(full):
+            seen.add(full)
+            candidates.append(full)
+
+if not candidates:
+    sys.exit(0)
+
+valid = set()
+for i in range(0, len(candidates), 200):
+    chunk = candidates[i:i + 200]
+    proc = subprocess.run(
+        ["nix", "path-info", "--offline", "--json", "--json-format", "2", *chunk],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if not proc.stdout.strip():
+        continue
+    data = json.loads(proc.stdout)
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("valid", True) and item.get("path"):
+                valid.add("/nix/store/" + norm(item["path"]))
+    elif isinstance(data, dict):
+        src = data.get("info", data)
+        for k, v in src.items():
+            if isinstance(v, dict):
+                valid.add("/nix/store/" + norm(k))
+
+for p in sorted(valid):
+    print(p)
+EOF
+}
+
 if [[ "${1:-}" == "--summarize" ]]; then
   if [[ $# -lt 3 ]]; then
     echo "Usage: $0 --summarize <meta.json> <pathinfo.json> [top_n]" >&2
     exit 1
   fi
   summarize_cache_storage "$2" "$3" "${4:-10}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--built-outputs" ]]; then
+  if [[ $# -lt 2 ]]; then
+    echo "Usage: $0 --built-outputs <meta.json> [target.drv^out ...]" >&2
+    exit 1
+  fi
+  shift
+  resolve_built_outputs "$@"
   exit 0
 fi
 
@@ -525,19 +589,8 @@ printf "Runner build-input pull (filtered): %4d built | %4d fetched | %10s dl | 
   "$filt_built" "$filt_fetched" "$(fmt_size "$filt_dl")" "$(fmt_size "$filt_unp")" \
   "$target_count" "$OUT_FILE"
 
-# Measure exact binary-cache storage when boundary outputs exist in local /nix/store
-"${PY[@]}" - "$META_PATH" "$WORK/existing-outs.txt" <<'EOF'
-import json, os, sys
-meta = json.load(open(sys.argv[1]))
-seen = set()
-with open(sys.argv[2], "w") as f:
-    for outs in meta["boundary_outs"].values():
-        for p in outs:
-            full = "/nix/store/" + p
-            if full not in seen and os.path.exists(full):
-                seen.add(full)
-                f.write(full + "\n")
-EOF
+# Measure exact binary-cache storage when boundary outputs exist and are valid in local /nix/store
+resolve_built_outputs "$META_PATH" > "$WORK/existing-outs.txt"
 
 if [[ -s "$WORK/existing-outs.txt" ]]; then
   echo "==> Measuring local runtime closures of built targets for exact binary-cache storage..." >&2

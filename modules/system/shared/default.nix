@@ -196,12 +196,10 @@ in
       allowed-users = normalUsers;
       substituters = [
         "https://cache.nixos.org?priority=1"
-      ];
-      trusted-substituters = [
-        "https://hyprland.cachix.org"
+        "https://sanicspace.cachix.org"
       ];
       trusted-public-keys = [
-        "hyprland.cachix.org-1:a7pgxzMz7+chwVL3/pzj6jIBMioiJM7ypFP8PwtkuGc="
+        "sanicspace.cachix.org-1:/8ukYxc+OmpQtjNTyxeCX2edKAzAfWFtcMZNN70e1PI="
       ];
       experimental-features = [
         "nix-command"
@@ -254,6 +252,7 @@ in
     tmp.useTmpfs = true;
 
     kernelParams = [
+      "module.sig_enforce=1"
       "lockdown=confidentiality"
       "audit=0"
       "workqueue.power_efficient=Y"

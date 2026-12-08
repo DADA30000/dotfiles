@@ -73,14 +73,24 @@ const CLONE_NEWUSER: i32 = 0x1000_0000;
 const MFD_CLOEXEC: u32 = 1;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 const O_RDONLY: i32 = 0;
+const O_RDWR: i32 = 2;
+const O_NONBLOCK: i32 = 0x800;
 const O_NOFOLLOW: i32 = 0x2_0000;
 const O_CLOEXEC: i32 = 0x8_0000;
 const O_PATH: i32 = 0x20_0000;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 const F_SETFD: i32 = 2;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const FD_CLOEXEC: i32 = 1;
+const PR_SET_NAME: i32 = 15;
+const WNOHANG: i32 = 1;
+const RLIMIT_CORE: i32 = 4;
+const WATCHDOG_DISARM_BYTE: u8 = b'D';
 
 const TIOCGWINSZ: usize = 0x5413;
 const SYS_PIDFD_OPEN: i64 = 434;
+const SYS_CLOSE_RANGE: i64 = 436;
 const SO_PEERCRED: i32 = 17;
 const EPOLL_CTL_ADD: i32 = 1;
 const EPOLL_CTL_DEL: i32 = 2;
@@ -4328,12 +4338,31 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
+#[derive(Clone, Copy)]
+enum CliWaitResult {
+    Exited(i32),
+    WatchdogDied,
+}
+
 fn try_connect_running_sandbox(
     ipc_sock: &Path,
     cfg: &SandboxConfig,
     seccomp_bpf: Option<&[u8]>,
     reraise_sig: bool,
 ) -> Option<i32> {
+    match try_connect_running_sandbox_watched(ipc_sock, cfg, seccomp_bpf, reraise_sig, -1)? {
+        CliWaitResult::Exited(code) => Some(code),
+        CliWaitResult::WatchdogDied => Some(1),
+    }
+}
+
+fn try_connect_running_sandbox_watched(
+    ipc_sock: &Path,
+    cfg: &SandboxConfig,
+    seccomp_bpf: Option<&[u8]>,
+    reraise_sig: bool,
+    watchdog_fd: i32,
+) -> Option<CliWaitResult> {
     let mut stream = UnixStream::connect(ipc_sock).ok()?;
     let cwd = env::current_dir().map_or_else(|_| "/".into(), |p| p.to_string_lossy().to_string());
     let uid = libc_getuid();
@@ -4385,9 +4414,14 @@ fn try_connect_running_sandbox(
     let _ = stream.flush();
 
     if !is_cli {
-        return Some(0);
+        return Some(CliWaitResult::Exited(0));
     }
-    Some(wait_for_cli_exit_response(&mut stream, is_tty, reraise_sig))
+    Some(wait_for_cli_exit_response(
+        &mut stream,
+        is_tty,
+        reraise_sig,
+        watchdog_fd,
+    ))
 }
 
 struct SigMaskGuard {
@@ -4455,7 +4489,12 @@ fn parse_exit_status(raw_status: i32, reraise_sig: bool) -> i32 {
     }
 }
 
-fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool, reraise_sig: bool) -> i32 {
+fn wait_for_cli_exit_response(
+    stream: &mut UnixStream,
+    is_tty: bool,
+    reraise_sig: bool,
+    watchdog_fd: i32,
+) -> CliWaitResult {
     if is_tty {
         send_initial_winsize(stream);
     }
@@ -4471,14 +4510,14 @@ fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool, reraise_sig
 
     let sfd_raw = unsafe { signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK) };
     if sfd_raw < 0 {
-        return 1;
+        return CliWaitResult::Exited(1);
     }
     let sig_fd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
     let stream_fd = stream.as_raw_fd();
 
     let mut resp_header_buf = [0u8; size_of::<IpcHeader>()];
     let mut header_read = 0;
-    let exit_code = loop {
+    let header_status = loop {
         let mut poll_fds = [
             PollFd {
                 fd: stream_fd,
@@ -4490,47 +4529,60 @@ fn wait_for_cli_exit_response(stream: &mut UnixStream, is_tty: bool, reraise_sig
                 events: POLLIN,
                 revents: 0,
             },
+            PollFd {
+                fd: watchdog_fd,
+                events: POLLIN,
+                revents: 0,
+            },
         ];
-        let n = unsafe { poll(poll_fds.as_mut_ptr(), 2, -1) };
+        let n = unsafe { poll(poll_fds.as_mut_ptr(), poll_fds.len(), -1) };
         if n < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
             }
-            break 1;
+            break CliWaitResult::Exited(1);
+        }
+        if watchdog_fd >= 0 && poll_fds[2].revents != 0 {
+            break CliWaitResult::WatchdogDied;
         }
         if (poll_fds[1].revents & POLLIN) != 0 {
             forward_cli_signals(sig_fd.as_raw_fd(), stream, is_tty);
         }
         if poll_fds[0].revents != 0 {
             match stream.read(&mut resp_header_buf[header_read..]) {
-                Ok(0) => break 1,
+                Ok(0) => break CliWaitResult::Exited(1),
                 Ok(bytes_n) => {
                     header_read += bytes_n;
                     if header_read >= size_of::<IpcHeader>() {
-                        break 0;
+                        break CliWaitResult::Exited(0);
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break 1,
+                Err(_) => break CliWaitResult::Exited(1),
             }
         }
     };
 
-    if exit_code != 0 {
-        return 1;
+    match header_status {
+        CliWaitResult::WatchdogDied => return CliWaitResult::WatchdogDied,
+        CliWaitResult::Exited(code) if code != 0 => return CliWaitResult::Exited(1),
+        CliWaitResult::Exited(_) => {}
     }
     let Some(resp_hdr) = IpcHeader::from_bytes(&resp_header_buf) else {
-        return 1;
+        return CliWaitResult::Exited(1);
     };
     if resp_hdr.msg_type != MSG_EXIT_RESPONSE {
-        return 1;
+        return CliWaitResult::Exited(1);
     }
     let mut status_buf = [0u8; 4];
     if stream.read_exact(&mut status_buf).is_err() {
-        return 1;
+        return CliWaitResult::Exited(1);
     }
     drop(mask_guard);
-    parse_exit_status(i32::from_le_bytes(status_buf), reraise_sig)
+    CliWaitResult::Exited(parse_exit_status(
+        i32::from_le_bytes(status_buf),
+        reraise_sig,
+    ))
 }
 
 fn print_help_and_exit() -> ! {
@@ -8243,6 +8295,108 @@ fn resolve_sandbox_home(cfg: &SandboxConfig, runtime_base: &str) -> PathBuf {
     )
 }
 
+struct RuntimeCleanupSpec {
+    runtime: PathBuf,
+    home: PathBuf,
+    ipc_sock: PathBuf,
+    ready_pipe: PathBuf,
+    wayland_upstream_sock: PathBuf,
+    app_id: String,
+    bridge_count: usize,
+    is_tmpfs: bool,
+}
+
+impl RuntimeCleanupSpec {
+    fn from_session(cfg: &SandboxConfig, paths: &SandboxPaths) -> Self {
+        Self {
+            runtime: paths.runtime.clone(),
+            home: paths.home.clone(),
+            ipc_sock: paths.ipc_sock.clone(),
+            ready_pipe: paths.ready_pipe.clone(),
+            wayland_upstream_sock: paths.wayland_upstream_sock.clone(),
+            app_id: cfg.app_id.clone(),
+            bridge_count: cfg.bridges.len(),
+            is_tmpfs: (cfg.flags & CFG_TMPFS) != 0,
+        }
+    }
+}
+
+fn cleanup_runtime_artifacts(spec: &RuntimeCleanupSpec) {
+    for idx in 0..spec.bridge_count {
+        let _ = fs::remove_file(spec.runtime.join(format!("bridge_{idx}.sock")));
+    }
+    for name in [
+        "wayland-secure",
+        "wayland-secure.lock",
+        "migrator.sock",
+        "sing-box.sock",
+        "seccomp.sock",
+        "flatpak-portal.sock",
+    ] {
+        let _ = fs::remove_file(spec.runtime.join(name));
+    }
+    let _ = fs::remove_dir_all(spec.runtime.join("fhs-etc"));
+    let _ = fs::remove_file(&spec.wayland_upstream_sock);
+    let _ = fs::remove_file(&spec.ipc_sock);
+    let _ = fs::remove_file(&spec.ready_pipe);
+    cleanup_token_for_app(&spec.app_id);
+
+    let uid = libc_getuid();
+    let runtime_base = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
+    let _ = fs::remove_dir_all(format!(
+        "{runtime_base}/.flatpak/nixpak-app-{}",
+        spec.app_id
+    ));
+    if spec.is_tmpfs {
+        let _ = fs::remove_dir_all(&spec.runtime);
+        let _ = fs::remove_dir_all(&spec.home);
+    }
+}
+
+fn stop_systemd_scope(systemctl_bin: &Path, scope: &str) -> bool {
+    let mut stop_cmd = Command::new(systemctl_bin);
+    stop_cmd
+        .args(["--user", "--no-block", "stop", scope])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        stop_cmd.pre_exec(|| {
+            restore_child_signals_pre_exec();
+            set_signal_disposition(SIGHUP, SIG_IGN, 0);
+            Ok(())
+        });
+    }
+    stop_cmd.status().is_ok_and(|s| s.success())
+}
+
+fn resolve_verified_scope_cgroup(scope: &str) -> Option<PathBuf> {
+    let candidate = env::var("MY_CGROUP").ok().map(PathBuf::from).or_else(|| {
+        let content = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let line = content.lines().next().unwrap_or("");
+        let mut rel = line.strip_prefix("0::").unwrap_or(line).trim();
+        while let Some(parent) = rel.strip_suffix("/helpers") {
+            rel = parent;
+        }
+        while let Some(parent) = rel.strip_suffix("/inside") {
+            rel = parent;
+        }
+        (!rel.is_empty() && rel != "/").then(|| PathBuf::from(format!("/sys/fs/cgroup{rel}")))
+    })?;
+    if candidate.starts_with("/sys/fs/cgroup/")
+        && candidate.file_name().and_then(|n| n.to_str()) == Some(scope)
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn kill_scope_cgroup_fallback(cgroup_path: &Path) {
+    let _ = fs::write(cgroup_path.join("inside/cgroup.kill"), "1\n");
+    let _ = fs::write(cgroup_path.join("cgroup.kill"), "1\n");
+}
+
 fn cleanup_session(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
@@ -8283,46 +8437,9 @@ fn cleanup_session(
             let _ = c.wait();
         }
     }
-    for idx in 0..cfg.bridges.len() {
-        let _ = fs::remove_file(paths.runtime.join(format!("bridge_{idx}.sock")));
-    }
-    for name in [
-        "wayland-secure",
-        "wayland-secure.lock",
-        "migrator.sock",
-        "sing-box.sock",
-        "seccomp.sock",
-        "flatpak-portal.sock",
-    ] {
-        let _ = fs::remove_file(paths.runtime.join(name));
-    }
-    let _ = fs::remove_dir_all(paths.runtime.join("fhs-etc"));
-    let _ = fs::remove_file(&paths.wayland_upstream_sock);
-    let _ = fs::remove_file(&paths.ipc_sock);
-    cleanup_token_for_app(&cfg.app_id);
-
-    let uid = libc_getuid();
-    let runtime_base = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
-    let _ = fs::remove_dir_all(format!("{runtime_base}/.flatpak/nixpak-app-{}", cfg.app_id));
-    if (cfg.flags & CFG_TMPFS) != 0 {
-        let _ = fs::remove_dir_all(&paths.runtime);
-        let _ = fs::remove_dir_all(&paths.home);
-    }
+    cleanup_runtime_artifacts(&RuntimeCleanupSpec::from_session(cfg, paths));
     if let Some(scope) = scope {
-        let mut stop_cmd = Command::new(&cfg.systemctl_bin);
-        stop_cmd
-            .args(["--user", "--no-block", "stop", &scope])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unsafe {
-            stop_cmd.pre_exec(|| {
-                restore_child_signals_pre_exec();
-                set_signal_disposition(SIGHUP, SIG_IGN, 0);
-                Ok(())
-            });
-        }
-        let _ = stop_cmd.status();
+        let _ = stop_systemd_scope(&cfg.systemctl_bin, &scope);
     }
 }
 
@@ -8471,6 +8588,7 @@ struct MonitorContext<'a> {
     child_fd: i32,
     migrator_fd: i32,
     sig_fd: i32,
+    watchdog_fd: i32,
     migrator_listener: Option<&'a UnixListener>,
     procs_path: &'a Path,
 }
@@ -8479,6 +8597,354 @@ struct MonitorContext<'a> {
 enum MonitorExit {
     Normal,
     Signal(i32),
+    WatchdogDied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogExit {
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum SessionExit {
+    Code(i32),
+    Watchdog(WatchdogExit),
+}
+
+#[derive(Clone, Copy)]
+enum SupervisorInterrupt {
+    Signal(i32),
+    WatchdogDied,
+}
+
+#[derive(Clone, Copy)]
+enum ChildWaitOutcome {
+    Exited(i32),
+    Signal(i32),
+    WatchdogDied,
+}
+
+#[derive(Clone, Copy)]
+enum DisarmPipeState {
+    Disarmed,
+    Closed,
+    StillOpen,
+}
+
+const fn decode_wait_status(status: i32) -> WatchdogExit {
+    let term_sig = status & 0x7f;
+    if term_sig == 0 {
+        WatchdogExit::Code((status >> 8) & 0xff)
+    } else if term_sig != 0x7f {
+        WatchdogExit::Signal(term_sig)
+    } else {
+        WatchdogExit::Unknown
+    }
+}
+
+fn terminate_with_signal(sig: i32) -> ! {
+    let zero_limit = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        setrlimit(RLIMIT_CORE, &raw const zero_limit);
+    }
+    set_signal_disposition(sig, SIG_DFL, 0);
+    let mut unblock = SigSet([0u64; 16]);
+    unsafe {
+        sigemptyset(&raw mut unblock);
+        sigaddset(&raw mut unblock, sig);
+        sigprocmask(SIG_UNBLOCK, &raw const unblock, std::ptr::null_mut());
+        raise(sig);
+    }
+    exit(128 + sig);
+}
+
+fn exit_with_watchdog_status(status: WatchdogExit) -> ! {
+    match status {
+        WatchdogExit::Code(code) => exit(code),
+        WatchdogExit::Signal(sig) => terminate_with_signal(sig),
+        WatchdogExit::Unknown => exit(128 + SIGTERM),
+    }
+}
+
+struct WatchdogHandle {
+    pid: i32,
+    pidfd: OwnedFd,
+    disarm_w: Option<OwnedFd>,
+}
+
+impl WatchdogHandle {
+    fn pidfd_raw(&self) -> i32 {
+        self.pidfd.as_raw_fd()
+    }
+
+    fn reap_status(mut self) -> WatchdogExit {
+        drop(self.disarm_w.take());
+        let mut status = 0i32;
+        loop {
+            let res = unsafe { waitpid(self.pid, &raw mut status, 0) };
+            if res == self.pid {
+                return decode_wait_status(status);
+            }
+            if res < 0 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return WatchdogExit::Unknown;
+        }
+    }
+
+    fn try_reap_if_dead(mut self) -> Result<WatchdogExit, Self> {
+        let mut status = 0i32;
+        let res = unsafe { waitpid(self.pid, &raw mut status, WNOHANG) };
+        if res == self.pid {
+            drop(self.disarm_w.take());
+            Ok(decode_wait_status(status))
+        } else {
+            Err(self)
+        }
+    }
+
+    fn disarm_and_reap(mut self) {
+        if let Some(w_fd) = self.disarm_w.take() {
+            let byte = [WATCHDOG_DISARM_BYTE];
+            let _ = unsafe { write(w_fd.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
+            drop(w_fd);
+        }
+        let mut pfd = PollFd {
+            fd: self.pidfd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let waited = loop {
+            let n = unsafe { poll(&raw mut pfd, 1, 200) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break n;
+        };
+        if waited <= 0 {
+            unsafe { kill(self.pid, SIGKILL) };
+        }
+        let mut status = 0i32;
+        while unsafe { waitpid(self.pid, &raw mut status, 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+fn watchdog_fd_raw(watchdog: Option<&WatchdogHandle>) -> i32 {
+    watchdog.map_or(-1, WatchdogHandle::pidfd_raw)
+}
+
+struct WatchdogSpec {
+    cleanup: RuntimeCleanupSpec,
+    scope: Option<String>,
+    cgroup_path: Option<PathBuf>,
+    systemctl_bin: PathBuf,
+}
+
+fn drain_disarm_pipe(disarm_r: i32) -> DisarmPipeState {
+    let mut buf = [0u8; 32];
+    loop {
+        let n = unsafe { read(disarm_r, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            let count = usize::try_from(n).unwrap_or(0);
+            if buf[..count].contains(&WATCHDOG_DISARM_BYTE) {
+                return DisarmPipeState::Disarmed;
+            }
+            continue;
+        }
+        if n == 0 {
+            return DisarmPipeState::Closed;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(EINTR) => {}
+            Some(EAGAIN_ERR) => return DisarmPipeState::StillOpen,
+            _ => return DisarmPipeState::Closed,
+        }
+    }
+}
+
+fn sanitize_watchdog_fds(
+    pipe_read_fd: i32,
+    pipe_write_fd: i32,
+    parent_pfd_in: i32,
+    sig_fd: i32,
+) -> (i32, i32) {
+    let tmp_disarm = unsafe { fcntl(pipe_read_fd, F_DUPFD_CLOEXEC, 10) };
+    let tmp_parent = if parent_pfd_in >= 0 {
+        unsafe { fcntl(parent_pfd_in, F_DUPFD_CLOEXEC, 10) }
+    } else {
+        -1
+    };
+
+    let devnull = unsafe { open(c"/dev/null".as_ptr(), O_RDWR | O_CLOEXEC) };
+    if devnull >= 0 {
+        unsafe {
+            libc_dup2(devnull, 0);
+            libc_dup2(devnull, 1);
+            libc_dup2(devnull, 2);
+        }
+    }
+
+    let disarm_fd = if tmp_disarm >= 0 {
+        unsafe {
+            libc_dup2(tmp_disarm, 3);
+            fcntl(3, F_SETFD, FD_CLOEXEC);
+        }
+        3
+    } else {
+        pipe_read_fd
+    };
+    let parent_fd = if tmp_parent >= 0 {
+        unsafe {
+            libc_dup2(tmp_parent, 4);
+            fcntl(4, F_SETFD, FD_CLOEXEC);
+        }
+        4
+    } else {
+        parent_pfd_in
+    };
+
+    let close_res = unsafe { syscall(SYS_CLOSE_RANGE, 5i64, i64::from(u32::MAX), 0i64) };
+    if close_res < 0 {
+        for fd in [
+            pipe_read_fd,
+            pipe_write_fd,
+            parent_pfd_in,
+            sig_fd,
+            tmp_disarm,
+            tmp_parent,
+            devnull,
+        ] {
+            if fd >= 0 && fd != disarm_fd && fd != parent_fd && fd > 2 {
+                unsafe { close(fd) };
+            }
+        }
+    }
+
+    let flags = unsafe { fcntl(disarm_fd, F_GETFL, 0) };
+    if flags >= 0 {
+        unsafe { fcntl(disarm_fd, F_SETFL, flags | O_NONBLOCK) };
+    }
+    (disarm_fd, parent_fd)
+}
+
+fn run_watchdog_process(
+    spec: &WatchdogSpec,
+    pipe_read_fd: i32,
+    pipe_write_fd: i32,
+    parent_pfd_in: i32,
+    sig_fd: i32,
+) -> ! {
+    restore_child_signals_pre_exec();
+    unsafe {
+        prctl(PR_SET_NAME, c"sb-watchdog".as_ptr() as u64, 0, 0, 0);
+        setsid();
+    }
+    let (disarm_r, parent_pfd) =
+        sanitize_watchdog_fds(pipe_read_fd, pipe_write_fd, parent_pfd_in, sig_fd);
+
+    loop {
+        let mut pfds = [
+            PollFd {
+                fd: disarm_r,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: parent_pfd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let n = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break;
+        }
+        match drain_disarm_pipe(disarm_r) {
+            DisarmPipeState::Disarmed => exit(0),
+            DisarmPipeState::Closed => break,
+            DisarmPipeState::StillOpen => {
+                if parent_pfd >= 0 && pfds[1].revents != 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    set_signal_disposition(SIGHUP, SIG_IGN, 0);
+    set_signal_disposition(SIGTERM, SIG_IGN, 0);
+    cleanup_runtime_artifacts(&spec.cleanup);
+    if let Some(ref scope) = spec.scope
+        && !stop_systemd_scope(&spec.systemctl_bin, scope)
+        && let Some(ref cg) = spec.cgroup_path
+    {
+        kill_scope_cgroup_fallback(cg);
+    }
+    exit(0);
+}
+
+fn spawn_mutual_watchdog(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    sig_fd: i32,
+) -> Option<WatchdogHandle> {
+    let scope = resolve_scope_name(cfg);
+    let cgroup_path = scope.as_deref().and_then(resolve_verified_scope_cgroup);
+    let systemctl_bin =
+        resolve_binary_path(&cfg.systemctl_bin).unwrap_or_else(|| cfg.systemctl_bin.clone());
+    let spec = WatchdogSpec {
+        cleanup: RuntimeCleanupSpec::from_session(cfg, paths),
+        scope,
+        cgroup_path,
+        systemctl_bin,
+    };
+
+    let (pipe_reader, pipe_writer) = try_cloexec_pipe()?;
+    let self_pid = unsafe { getpid() };
+    let parent_pfd = pidfd_open(self_pid).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return None;
+    }
+    if pid == 0 {
+        let read_raw = pipe_reader.into_raw_fd();
+        let write_raw = pipe_writer.into_raw_fd();
+        let parent_pfd_raw = parent_pfd.map_or(-1, IntoRawFd::into_raw_fd);
+        run_watchdog_process(&spec, read_raw, write_raw, parent_pfd_raw, sig_fd);
+    }
+
+    drop(pipe_reader);
+    drop(parent_pfd);
+    let Some(wd_pfd_raw) = pidfd_open(pid) else {
+        let byte = [WATCHDOG_DISARM_BYTE];
+        let _ = unsafe { write(pipe_writer.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
+        drop(pipe_writer);
+        unsafe { kill(pid, SIGKILL) };
+        let mut status = 0i32;
+        while unsafe { waitpid(pid, &raw mut status, 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                break;
+            }
+        }
+        return None;
+    };
+    Some(WatchdogHandle {
+        pid,
+        pidfd: unsafe { OwnedFd::from_raw_fd(wd_pfd_raw) },
+        disarm_w: Some(pipe_writer),
+    })
 }
 
 fn resolve_binary_path(bin: &Path) -> Option<PathBuf> {
@@ -8575,15 +9041,20 @@ fn read_signal_from_fd(sig_fd: RawFd) -> Option<i32> {
     i32::try_from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])).ok()
 }
 
-fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32, kill_child_on_sig: bool) -> i32 {
-    if sig_fd < 0 {
-        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+fn wait_for_child_or_signal(
+    child: &mut Child,
+    sig_fd: i32,
+    watchdog_fd: i32,
+    kill_child_on_sig: bool,
+) -> ChildWaitOutcome {
+    if sig_fd < 0 && watchdog_fd < 0 {
+        return ChildWaitOutcome::Exited(child.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
     let Ok(pid_i32) = i32::try_from(child.id()) else {
-        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+        return ChildWaitOutcome::Exited(child.wait().map_or(1, |s| s.code().unwrap_or(1)));
     };
     let Some(child_pfd) = pidfd_open(pid_i32) else {
-        return child.wait().map_or(1, |s| s.code().unwrap_or(1));
+        return ChildWaitOutcome::Exited(child.wait().map_or(1, |s| s.code().unwrap_or(1)));
     };
     let mut pfds = [
         PollFd {
@@ -8596,34 +9067,48 @@ fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32, kill_child_on_sig: b
             events: POLLIN,
             revents: 0,
         },
+        PollFd {
+            fd: watchdog_fd,
+            events: POLLIN,
+            revents: 0,
+        },
     ];
-    let exit_code = loop {
+    let outcome = loop {
         pfds[0].revents = 0;
         pfds[1].revents = 0;
-        let res = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+        pfds[2].revents = 0;
+        let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
         if res < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
             }
-            break 1;
+            break ChildWaitOutcome::Exited(1);
         }
-        if (pfds[1].revents & POLLIN) != 0 {
+        if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
             let sig = read_signal_from_fd(sig_fd).unwrap_or(SIGTERM);
             if kill_child_on_sig {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            break 128 + sig;
+            break ChildWaitOutcome::Signal(sig);
+        }
+        if watchdog_fd >= 0 && pfds[2].revents != 0 {
+            if kill_child_on_sig {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            break ChildWaitOutcome::WatchdogDied;
         }
         if pfds[0].revents != 0 {
-            break child.wait().map_or(1, |s| {
+            let code = child.wait().map_or(1, |s| {
                 s.code()
                     .unwrap_or_else(|| s.signal().map_or(1, |sig| 128 + sig))
             });
+            break ChildWaitOutcome::Exited(code);
         }
     };
     unsafe { close(child_pfd) };
-    exit_code
+    outcome
 }
 
 fn process_epoll_events(
@@ -8638,6 +9123,9 @@ fn process_epoll_events(
         if ctx.sig_fd >= 0 && fd == ctx.sig_fd {
             let sig = read_signal_from_fd(ctx.sig_fd).unwrap_or(SIGTERM);
             return Some(MonitorExit::Signal(sig));
+        }
+        if ctx.watchdog_fd >= 0 && fd == ctx.watchdog_fd {
+            return Some(MonitorExit::WatchdogDied);
         }
         if fd == ctx.child_fd {
             return Some(MonitorExit::Normal);
@@ -8676,6 +9164,7 @@ struct ScopeMonitorArgs<'a> {
     helpers: HelperProcesses,
     seccomp_mon: Option<SeccompMonitorHandle>,
     portal: Option<FlatpakPortalHandle>,
+    watchdog: Option<WatchdogHandle>,
     child: &'a mut Child,
     migrator_listener: Option<&'a UnixListener>,
     initial_seen: bool,
@@ -8687,6 +9176,7 @@ fn monitor_cgroup_until_exit(
     migrator_listener: Option<&UnixListener>,
     mut has_seen_apps: bool,
     sig_fd: i32,
+    watchdog_fd: i32,
 ) -> Option<MonitorExit> {
     let epoll = Epoll::new()?;
     let procs_path = PathBuf::from(cgroup_path).join("inside/cgroup.procs");
@@ -8718,6 +9208,9 @@ fn monitor_cgroup_until_exit(
     if sig_fd >= 0 {
         epoll.add(sig_fd);
     }
+    if watchdog_fd >= 0 {
+        epoll.add(watchdog_fd);
+    }
 
     let ctx = MonitorContext {
         epoll: &epoll,
@@ -8725,6 +9218,7 @@ fn monitor_cgroup_until_exit(
         child_fd,
         migrator_fd,
         sig_fd,
+        watchdog_fd,
         migrator_listener,
         procs_path: &procs_path,
     };
@@ -8773,31 +9267,49 @@ fn monitor_scope_and_cleanup(
     mut args: ScopeMonitorArgs<'_>,
     sig_fd: i32,
 ) -> ! {
-    let mut exit_code = 0;
+    let watchdog_fd = watchdog_fd_raw(args.watchdog.as_ref());
+    let unscoped = resolve_scope_name(cfg).is_none();
 
-    if let Ok(cgroup_path) = env::var("MY_CGROUP")
+    let exit_action = if let Ok(cgroup_path) = env::var("MY_CGROUP")
         && let Some(reason) = monitor_cgroup_until_exit(
             &cgroup_path,
             args.child,
             args.migrator_listener,
             args.initial_seen,
             sig_fd,
-        )
-    {
-        if let MonitorExit::Signal(sig) = reason {
-            exit_code = 128 + sig;
-        }
-        if resolve_scope_name(cfg).is_none() {
+            watchdog_fd,
+        ) {
+        let action = match reason {
+            MonitorExit::Normal => SessionExit::Code(0),
+            MonitorExit::Signal(sig) => SessionExit::Code(128 + sig),
+            MonitorExit::WatchdogDied => {
+                let status = args
+                    .watchdog
+                    .take()
+                    .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
+                SessionExit::Watchdog(status)
+            }
+        };
+        if unscoped {
             let _ = args.child.kill();
             let _ = args.child.wait();
         }
+        action
     } else {
-        let status =
-            wait_for_child_or_signal(args.child, sig_fd, resolve_scope_name(cfg).is_none());
-        if status >= 128 {
-            exit_code = status;
+        match wait_for_child_or_signal(args.child, sig_fd, watchdog_fd, unscoped) {
+            ChildWaitOutcome::Exited(status) => {
+                SessionExit::Code(if status >= 128 { status } else { 0 })
+            }
+            ChildWaitOutcome::Signal(sig) => SessionExit::Code(128 + sig),
+            ChildWaitOutcome::WatchdogDied => {
+                let status = args
+                    .watchdog
+                    .take()
+                    .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
+                SessionExit::Watchdog(status)
+            }
         }
-    }
+    };
 
     cleanup_session(
         cfg,
@@ -8806,7 +9318,15 @@ fn monitor_scope_and_cleanup(
         args.seccomp_mon.as_mut(),
         args.portal.as_mut(),
     );
-    exit(exit_code);
+    match exit_action {
+        SessionExit::Code(code) => {
+            if let Some(wd) = args.watchdog {
+                wd.disarm_and_reap();
+            }
+            exit(code);
+        }
+        SessionExit::Watchdog(wd_exit) => exit_with_watchdog_status(wd_exit),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10464,10 +10984,60 @@ fn write_bwrap_info(app_id: &str, data: &[u8]) {
 }
 
 fn read_info_fd_data(r_fd: i32) -> Vec<u8> {
+    read_info_fd_data_interruptible(r_fd, -1, -1).unwrap_or_default()
+}
+
+fn read_info_fd_data_interruptible(
+    r_fd: i32,
+    sig_fd: i32,
+    watchdog_fd: i32,
+) -> Result<Vec<u8>, SupervisorInterrupt> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 256];
     while !data.contains(&b'}') {
+        if sig_fd >= 0 || watchdog_fd >= 0 {
+            let mut pfds = [
+                PollFd {
+                    fd: r_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: sig_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: watchdog_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+            if res < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
+                unsafe { close(r_fd) };
+                return Err(SupervisorInterrupt::Signal(
+                    read_signal_from_fd(sig_fd).unwrap_or(SIGTERM),
+                ));
+            }
+            if watchdog_fd >= 0 && pfds[2].revents != 0 {
+                unsafe { close(r_fd) };
+                return Err(SupervisorInterrupt::WatchdogDied);
+            }
+            if pfds[0].revents == 0 {
+                continue;
+            }
+        }
         let n = unsafe { read(r_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -10476,21 +11046,29 @@ fn read_info_fd_data(r_fd: i32) -> Vec<u8> {
         }
     }
     unsafe { close(r_fd) };
-    data
+    Ok(data)
 }
 
 fn handle_pasta_sync(
     pasta_sync_fds: Option<([i32; 2], [i32; 2])>,
     cfg: &SandboxConfig,
-) -> (Option<Child>, u32) {
+    sig_fd: i32,
+    watchdog_fd: i32,
+) -> Result<(Option<Child>, u32), SupervisorInterrupt> {
     let Some(([r_block, w_block], [r_info, w_info])) = pasta_sync_fds else {
-        return (None, 0);
+        return Ok((None, 0));
     };
     unsafe {
         close(r_block);
         close(w_info);
     };
-    let data = read_info_fd_data(r_info);
+    let data = match read_info_fd_data_interruptible(r_info, sig_fd, watchdog_fd) {
+        Ok(d) => d,
+        Err(interrupt) => {
+            unsafe { close(w_block) };
+            return Err(interrupt);
+        }
+    };
     let runner_pid = parse_child_pid_from_info(&data).unwrap_or(0);
     if runner_pid > 0 {
         write_bwrap_info(&cfg.app_id, &data);
@@ -10502,7 +11080,7 @@ fn handle_pasta_sync(
     };
     let _ = unsafe { write(w_block, b"x".as_ptr().cast(), 1) };
     unsafe { close(w_block) };
-    (pasta_child, runner_pid)
+    Ok((pasta_child, runner_pid))
 }
 
 #[derive(Clone)]
@@ -10807,7 +11385,12 @@ fn ensure_start_time() {
     }
 }
 
-fn wait_ready_pipe_or_signal(ready_pipe: &Path, child: &Child, sig_fd: i32) -> Result<(), i32> {
+fn wait_ready_pipe_or_signal(
+    ready_pipe: &Path,
+    child: &Child,
+    sig_fd: i32,
+    watchdog_fd: i32,
+) -> Result<(), SupervisorInterrupt> {
     let Ok(c_pipe) = CString::new(ready_pipe.as_os_str().as_bytes()) else {
         return Ok(());
     };
@@ -10839,6 +11422,11 @@ fn wait_ready_pipe_or_signal(ready_pipe: &Path, child: &Child, sig_fd: i32) -> R
                 events: POLLIN,
                 revents: 0,
             },
+            PollFd {
+                fd: watchdog_fd,
+                events: POLLIN,
+                revents: 0,
+            },
         ];
         let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
         if res < 0 {
@@ -10848,7 +11436,13 @@ fn wait_ready_pipe_or_signal(ready_pipe: &Path, child: &Child, sig_fd: i32) -> R
             break;
         }
         if sig_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
-            result = Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
+            result = Err(SupervisorInterrupt::Signal(
+                read_signal_from_fd(sig_fd).unwrap_or(SIGTERM),
+            ));
+            break;
+        }
+        if watchdog_fd >= 0 && pfds[3].revents != 0 {
+            result = Err(SupervisorInterrupt::WatchdogDied);
             break;
         }
         if (pfds[0].revents & POLLIN) != 0 {
@@ -10875,7 +11469,8 @@ fn spawn_bwrap_session(
     has_seccomp_socket: bool,
     helpers: &mut HelperProcesses,
     sig_fd: i32,
-) -> Result<(Child, u32), (Child, i32)> {
+    watchdog_fd: i32,
+) -> Result<(Child, u32), (Child, SupervisorInterrupt)> {
     let pasta_sync_fds = if cfg.network == "sandboxed" {
         let mut block_fds = [0i32; 2];
         let mut info_fds = [0i32; 2];
@@ -10912,20 +11507,29 @@ fn spawn_bwrap_session(
         cleanup_token_for_app(&cfg.app_id);
         fail_exit(&format!("failed to spawn bwrap: {err}"));
     });
-    let extra_runner_pid = extra_info_r.map_or(0, |r_fd| {
+    let extra_runner_pid = if let Some(r_fd) = extra_info_r {
         if let Some(w) = extra_info_w {
             unsafe { close(w) };
         }
-        let data = read_info_fd_data(r_fd);
+        let data = match read_info_fd_data_interruptible(r_fd, sig_fd, watchdog_fd) {
+            Ok(d) => d,
+            Err(interrupt) => return Err((child, interrupt)),
+        };
         if data.is_empty() {
             0
         } else {
             write_bwrap_info(&cfg.app_id, &data);
             parse_child_pid_from_info(&data).unwrap_or(0)
         }
-    });
+    } else {
+        0
+    };
 
-    let (pasta_child, pasta_runner_pid) = handle_pasta_sync(pasta_sync_fds, cfg);
+    let (pasta_child, pasta_runner_pid) =
+        match handle_pasta_sync(pasta_sync_fds, cfg, sig_fd, watchdog_fd) {
+            Ok(res) => res,
+            Err(interrupt) => return Err((child, interrupt)),
+        };
     helpers.pasta = pasta_child;
     let runner_pid = if pasta_runner_pid > 0 {
         pasta_runner_pid
@@ -10933,10 +11537,10 @@ fn spawn_bwrap_session(
         extra_runner_pid
     };
 
-    let ready_res = wait_ready_pipe_or_signal(&paths.ready_pipe, &child, sig_fd);
+    let ready_res = wait_ready_pipe_or_signal(&paths.ready_pipe, &child, sig_fd, watchdog_fd);
     let _ = fs::remove_file(&paths.ready_pipe);
-    if let Err(sig) = ready_res {
-        return Err((child, sig));
+    if let Err(interrupt) = ready_res {
+        return Err((child, interrupt));
     }
 
     if let Ok(cgroup) = env::var("MY_CGROUP")
@@ -10969,7 +11573,8 @@ fn migrate_first_process(
     sig_fd: i32,
     stop_fd: i32,
     child_pfd: i32,
-) -> Result<bool, i32> {
+    watchdog_fd: i32,
+) -> Result<bool, SupervisorInterrupt> {
     let inside_procs = env::var("MY_CGROUP")
         .ok()
         .map(|cg| PathBuf::from(format!("{cg}/inside/cgroup.procs")));
@@ -10995,6 +11600,11 @@ fn migrate_first_process(
                 events: POLLIN,
                 revents: 0,
             },
+            PollFd {
+                fd: watchdog_fd,
+                events: POLLIN,
+                revents: 0,
+            },
         ];
         loop {
             let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
@@ -11005,7 +11615,12 @@ fn migrate_first_process(
                 return Ok(false);
             }
             if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
-                return Err(read_signal_from_fd(sig_fd).unwrap_or(SIGTERM));
+                return Err(SupervisorInterrupt::Signal(
+                    read_signal_from_fd(sig_fd).unwrap_or(SIGTERM),
+                ));
+            }
+            if watchdog_fd >= 0 && pfds[4].revents != 0 {
+                return Err(SupervisorInterrupt::WatchdogDied);
             }
             if stop_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
                 return Ok(false);
@@ -11135,6 +11750,7 @@ struct SessionResources {
     helpers: HelperProcesses,
     seccomp_mon: Option<SeccompMonitorHandle>,
     portal: Option<FlatpakPortalHandle>,
+    watchdog: Option<WatchdogHandle>,
 }
 
 fn teardown_session_resources(
@@ -11142,7 +11758,7 @@ fn teardown_session_resources(
     paths: &SandboxPaths,
     mut res: SessionResources,
     kill_child: bool,
-    exit_code: i32,
+    exit_action: SessionExit,
 ) -> ! {
     if kill_child && resolve_scope_name(cfg).is_none() {
         let _ = res.child.kill();
@@ -11155,7 +11771,34 @@ fn teardown_session_resources(
         res.seccomp_mon.as_mut(),
         res.portal.as_mut(),
     );
-    exit(exit_code);
+    match exit_action {
+        SessionExit::Code(code) => {
+            if let Some(wd) = res.watchdog {
+                wd.disarm_and_reap();
+            }
+            exit(code);
+        }
+        SessionExit::Watchdog(wd_exit) => exit_with_watchdog_status(wd_exit),
+    }
+}
+
+fn teardown_for_interrupt(
+    cfg: &SandboxConfig,
+    paths: &SandboxPaths,
+    mut res: SessionResources,
+    interrupt: SupervisorInterrupt,
+) -> ! {
+    let exit_action = match interrupt {
+        SupervisorInterrupt::Signal(sig) => SessionExit::Code(128 + sig),
+        SupervisorInterrupt::WatchdogDied => {
+            let status = res
+                .watchdog
+                .take()
+                .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
+            SessionExit::Watchdog(status)
+        }
+    };
+    teardown_session_resources(cfg, paths, res, true, exit_action);
 }
 
 fn run_commandless_session(
@@ -11164,12 +11807,21 @@ fn run_commandless_session(
     mut res: SessionResources,
     sig_fd: i32,
 ) -> ! {
-    let mut status =
-        wait_for_child_or_signal(&mut res.child, sig_fd, resolve_scope_name(cfg).is_none());
-    if status < 0 {
-        status = 1;
-    }
-    teardown_session_resources(cfg, paths, res, false, status);
+    let watchdog_fd = watchdog_fd_raw(res.watchdog.as_ref());
+    let unscoped = resolve_scope_name(cfg).is_none();
+    let exit_action = match wait_for_child_or_signal(&mut res.child, sig_fd, watchdog_fd, unscoped)
+    {
+        ChildWaitOutcome::Exited(status) => SessionExit::Code(if status < 0 { 1 } else { status }),
+        ChildWaitOutcome::Signal(sig) => SessionExit::Code(128 + sig),
+        ChildWaitOutcome::WatchdogDied => {
+            let status = res
+                .watchdog
+                .take()
+                .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
+            SessionExit::Watchdog(status)
+        }
+    };
+    teardown_session_resources(cfg, paths, res, false, exit_action);
 }
 
 fn run_cli_session(
@@ -11177,7 +11829,7 @@ fn run_cli_session(
     paths: &SandboxPaths,
     seccomp_bpf: Option<&[u8]>,
     migrator_listener: Option<UnixListener>,
-    res: SessionResources,
+    mut res: SessionResources,
 ) -> ! {
     let (migrator_stop, migrator_thread) = migrator_listener.map_or((None, None), |l| {
         let stop_efd = {
@@ -11187,12 +11839,13 @@ fn run_cli_session(
         let stop_clone = stop_efd.clone();
         let handle = thread::spawn(move || {
             let stop_raw = stop_clone.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-            migrate_first_process(Some(&l), -1, stop_raw, -1)
+            migrate_first_process(Some(&l), -1, stop_raw, -1, -1)
         });
         (stop_efd, Some(handle))
     });
-    let exit_code =
-        try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).unwrap_or(1);
+    let watchdog_fd = watchdog_fd_raw(res.watchdog.as_ref());
+    let wait_res =
+        try_connect_running_sandbox_watched(&paths.ipc_sock, cfg, seccomp_bpf, false, watchdog_fd);
     if let Some(efd) = migrator_stop {
         let val = 1u64.to_ne_bytes();
         let _ = unsafe { write(efd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
@@ -11200,7 +11853,30 @@ fn run_cli_session(
     if let Some(h) = migrator_thread {
         let _ = h.join();
     }
-    teardown_session_resources(cfg, paths, res, true, exit_code);
+    let exit_action = match wait_res {
+        Some(CliWaitResult::Exited(code)) => SessionExit::Code(code),
+        Some(CliWaitResult::WatchdogDied) => {
+            let status = res
+                .watchdog
+                .take()
+                .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
+            SessionExit::Watchdog(status)
+        }
+        None => {
+            if let Some(wd) = res.watchdog.take() {
+                match wd.try_reap_if_dead() {
+                    Ok(status) => SessionExit::Watchdog(status),
+                    Err(alive_wd) => {
+                        res.watchdog = Some(alive_wd);
+                        SessionExit::Code(1)
+                    }
+                }
+            } else {
+                SessionExit::Code(1)
+            }
+        }
+    };
+    teardown_session_resources(cfg, paths, res, true, exit_action);
 }
 
 fn migrate_initial_process(
@@ -11210,7 +11886,8 @@ fn migrate_initial_process(
     migrator_listener: Option<&UnixListener>,
     sig_fd: i32,
     child_pid: u32,
-) -> Result<bool, i32> {
+    watchdog_fd: i32,
+) -> Result<bool, SupervisorInterrupt> {
     if try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).is_none() {
         return Ok(false);
     }
@@ -11223,6 +11900,7 @@ fn migrate_initial_process(
         sig_fd,
         -1,
         pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        watchdog_fd,
     )
 }
 
@@ -11232,22 +11910,25 @@ fn run_supervisor_session(
     seccomp_bpf: Option<&[u8]>,
     seccomp_mon: Option<SeccompMonitorHandle>,
     sig_fd: i32,
+    watchdog: Option<WatchdogHandle>,
 ) -> ! {
+    let watchdog_fd = watchdog_fd_raw(watchdog.as_ref());
     let mut helpers = spawn_initial_helpers(cfg, paths);
     let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime, cfg);
 
     let auth_token = create_token_for_app(&cfg.app_id);
     let token_hex = bytes_to_hex(&auth_token);
-    let (mut child, runner_pid) = match spawn_bwrap_session(
+    let (child, runner_pid) = match spawn_bwrap_session(
         cfg,
         paths,
         &token_hex,
         seccomp_mon.is_some(),
         &mut helpers,
         sig_fd,
+        watchdog_fd,
     ) {
         Ok(res) => res,
-        Err((c, sig)) => teardown_session_resources(
+        Err((c, interrupt)) => teardown_for_interrupt(
             cfg,
             paths,
             SessionResources {
@@ -11255,9 +11936,9 @@ fn run_supervisor_session(
                 helpers,
                 seccomp_mon,
                 portal: None,
+                watchdog,
             },
-            true,
-            128 + sig,
+            interrupt,
         ),
     };
     let flatpak_portal = start_flatpak_portal(
@@ -11272,33 +11953,18 @@ fn run_supervisor_session(
         helpers.bridges = setup_bridges(cfg, &paths.runtime, &paths.ipc_sock);
     }
 
+    let mut res = SessionResources {
+        child,
+        helpers,
+        seccomp_mon,
+        portal: flatpak_portal,
+        watchdog,
+    };
     if cfg.command.is_empty() {
-        run_commandless_session(
-            cfg,
-            paths,
-            SessionResources {
-                child,
-                helpers,
-                seccomp_mon,
-                portal: flatpak_portal,
-            },
-            sig_fd,
-        );
+        run_commandless_session(cfg, paths, res, sig_fd);
     }
-
     if (cfg.flags & CFG_IS_CLI) != 0 {
-        run_cli_session(
-            cfg,
-            paths,
-            seccomp_bpf,
-            migrator_listener,
-            SessionResources {
-                child,
-                helpers,
-                seccomp_mon,
-                portal: flatpak_portal,
-            },
-        );
+        run_cli_session(cfg, paths, seccomp_bpf, migrator_listener, res);
     }
 
     let initial_seen = match migrate_initial_process(
@@ -11307,31 +11973,22 @@ fn run_supervisor_session(
         seccomp_bpf,
         migrator_listener.as_ref(),
         sig_fd,
-        child.id(),
+        res.child.id(),
+        watchdog_fd,
     ) {
         Ok(seen) => seen,
-        Err(sig) => teardown_session_resources(
-            cfg,
-            paths,
-            SessionResources {
-                child,
-                helpers,
-                seccomp_mon,
-                portal: flatpak_portal,
-            },
-            true,
-            128 + sig,
-        ),
+        Err(interrupt) => teardown_for_interrupt(cfg, paths, res, interrupt),
     };
 
     monitor_scope_and_cleanup(
         cfg,
         paths,
         ScopeMonitorArgs {
-            helpers,
-            seccomp_mon,
-            portal: flatpak_portal,
-            child: &mut child,
+            helpers: res.helpers,
+            seccomp_mon: res.seccomp_mon,
+            portal: res.portal,
+            watchdog: res.watchdog,
+            child: &mut res.child,
             migrator_listener: migrator_listener.as_ref(),
             initial_seen,
         },
@@ -11362,9 +12019,17 @@ fn main() {
 
     let sig_owned = install_supervisor_signals(&cfg);
     let sig_fd = sig_owned.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let watchdog = spawn_mutual_watchdog(&cfg, &paths, sig_fd);
 
     let seccomp_mon = start_seccomp_monitor_if_needed(&cfg, &paths, syscall_table, seccomp_policy);
-    run_supervisor_session(&cfg, &paths, seccomp_bpf.as_deref(), seccomp_mon, sig_fd);
+    run_supervisor_session(
+        &cfg,
+        &paths,
+        seccomp_bpf.as_deref(),
+        seccomp_mon,
+        sig_fd,
+        watchdog,
+    );
 }
 
 unsafe extern "C" {
@@ -11402,6 +12067,9 @@ unsafe extern "C" {
     fn sigprocmask(how: i32, set: *const SigSet, oldset: *mut SigSet) -> i32;
     fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
+    fn fork() -> i32;
+    fn setsid() -> i32;
+    fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn getsockopt(
@@ -11411,6 +12079,12 @@ unsafe extern "C" {
         optval: *mut c_void,
         optlen: *mut u32,
     ) -> i32;
+}
+
+#[repr(C)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
 }
 
 #[repr(C)]
@@ -11530,5 +12204,22 @@ mod tests {
         assert!(!is_pipe_peer_closed(w.as_raw_fd()));
         drop(r);
         assert!(is_pipe_peer_closed(w.as_raw_fd()));
+    }
+
+    #[test]
+    fn test_decode_wait_status() {
+        assert_eq!(decode_wait_status(0), WatchdogExit::Code(0));
+        assert_eq!(decode_wait_status(42 << 8), WatchdogExit::Code(42));
+        assert_eq!(decode_wait_status(255 << 8), WatchdogExit::Code(255));
+        assert_eq!(decode_wait_status(SIGTERM), WatchdogExit::Signal(SIGTERM));
+        assert_eq!(decode_wait_status(SIGKILL), WatchdogExit::Signal(SIGKILL));
+        assert_eq!(
+            decode_wait_status(0x80 | SIGABRT),
+            WatchdogExit::Signal(SIGABRT)
+        );
+        assert_eq!(
+            decode_wait_status((SIGTRAP << 8) | 0x7f),
+            WatchdogExit::Unknown
+        );
     }
 }
