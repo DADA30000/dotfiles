@@ -415,7 +415,7 @@ let
       spidermonkey = pkgs.fetchzip {
         name = "spidermonkey-${spidermonkeyVersion}-linux-${targetArch}-gnu";
         url = "https://github.com/Mag1cFall/firefox/releases/download/${spidermonkeyVersion}/spidermonkey-${spidermonkeyVersion}-linux-${targetArch}-gnu.tar.gz";
-        hash = "sha256-bxQhqD3+REqItpPT5tvYDiyfj1D7Tn9VVH2X3ul8vts=";
+        hash = "sha256-vpsnQu6DG/piA8XYTTPRZzPa1O1FgWCyaTW8LmnXSN8=";
         stripRoot = false;
       };
 
