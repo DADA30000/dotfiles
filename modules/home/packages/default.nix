@@ -591,7 +591,7 @@ let
           src = "${src}/web";
           pnpm = pkgs.pnpm_11;
           fetcherVersion = 5;
-          hash = "sha256-EEUElV1920w3ETC+wxN2kadZqx/qTLwZEWjOKRZly7M=";
+          hash = "sha256-i9iwwTjzTouBRTHU08Kx+eMDjJ5j96PqDQPP4xSJ+UM=";
         };
 
         buildPhase = ''
@@ -622,7 +622,7 @@ let
 
             patches = [ ../../../stuff/patches/gemini-web2api-chunk-long-prompt.patch ];
 
-            vendorHash = "sha256-7jMTRpOvnVnQPBaBSHnysrUdXjTaV1JOC156mLpom70=";
+            vendorHash = "sha256-Momz8ZnfRb7JRl3INEZW1dnk9VuGi2OpUZ40da0Wjmc=";
             overrideModAttrs = _: {
               name = "gemini-web2api-go-modules-${
                 builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -759,7 +759,7 @@ let
           src = "${src}/web";
           pnpm = pkgs.pnpm_11;
           fetcherVersion = 5;
-          hash = "sha256-9AwX6scQJLubFOfPXfYdsbuKMtyK2YAqeWd8ZAwWwi8=";
+          hash = "sha256-7y8Nx2zNzdfsfAgdOy81XG8gbbwOlC5qLo9UWuvElH4=";
         };
 
         buildPhase = ''
@@ -780,7 +780,7 @@ let
         inherit version src;
 
         proxyVendor = true;
-        vendorHash = "sha256-buOyNNsLaCSYC4Jy4/PPlTT0mf9RGAggsc7jrWkcPG8=";
+        vendorHash = "sha256-bFxyAUhkO/sQq7EnsPWQzl7az/9Bv6ot5Yhdp5uufcI=";
 
         overrideModAttrs = _: {
           name = "antigravity2api-go-modules-${
