@@ -145,7 +145,12 @@ let
   targetDirs = [ ../../../stuff/system/packages ];
   excludeList = [
     "rust-helpers"
+    "u-log-helper.py"
   ];
+
+  uLogHelper = pkgs.writers.writePython3 "u-log-helper" { } (
+    builtins.readFile ../../../stuff/system/packages/u-log-helper.py
+  );
 
   rustHelpersPkg = pkgs.rustPlatform.buildRustPackage {
     pname = "system-ui-helpers";
@@ -217,6 +222,7 @@ let
       path:
       pkgs.writeShellScriptBin (stripExtension (baseNameOf path)) (evalAndSubstitute {
         string = builtins.readFile path;
+        scope = { inherit uLogHelper; };
       });
     py =
       path:
