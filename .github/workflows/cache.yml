@@ -2,7 +2,7 @@ name: Build & Push Nix Cache
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       loop_interval_minutes:
@@ -25,6 +25,15 @@ on:
         required: false
         default: "20"
         type: string
+      auto_retrigger:
+        description: "Dispatch next run automatically on clean exit"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
 
 concurrency:
   group: nix-cache-builder
@@ -214,7 +223,8 @@ jobs:
               idx=0
               batch_num=0
               while (( idx < TOTAL )); do
-                if (( $(elapsed_sec) >= MAX_RUNTIME_SEC )); then
+                BUILD_TIMEOUT=$(( MAX_RUNTIME_SEC - $(elapsed_sec) ))
+                if (( BUILD_TIMEOUT <= 0 )); then
                   echo "==> Time budget reached mid-iteration; stopping further batches cleanly."
                   break
                 fi
@@ -223,11 +233,12 @@ jobs:
                 batch=( "${ALL_TARGETS[@]:idx:BATCH_SIZE}" )
                 idx=$(( idx + BATCH_SIZE ))
 
-                echo "--- Batch #${batch_num} (${#batch[@]} target(s), free disk: $(free_gb) GiB) ---"
+                echo "--- Batch #${batch_num} (${#batch[@]} target(s), free disk: $(free_gb) GiB, budget: $(( BUILD_TIMEOUT / 60 ))m) ---"
                 BATCH_OUT="$(mktemp)"
                 BUILT_PATHS=()
                 build_rc=0
-                nix build \
+                timeout --signal=INT --kill-after=30s "$BUILD_TIMEOUT" \
+                  nix build \
                   --no-link \
                   --keep-going \
                   --fallback \
@@ -253,11 +264,17 @@ jobs:
                   echo "==> No outputs produced in batch #${batch_num}."
                 fi
 
-                if (( build_rc != 0 )); then
+                if (( build_rc == 124 || build_rc == 137 )); then
+                  echo "==> Batch #${batch_num} hit time budget (exit ${build_rc}); pushed ${#BUILT_PATHS[@]} completed output path(s)."
+                elif (( build_rc != 0 )); then
                   echo "::warning::Batch #${batch_num} had build failure(s) (exit ${build_rc}); pushed ${#BUILT_PATHS[@]} succeeded output path(s)."
                 fi
 
                 rm -f "$BATCH_OUT"
+                if (( $(elapsed_sec) >= MAX_RUNTIME_SEC )); then
+                  echo "==> Time budget reached; skipping GC and exiting batch loop cleanly."
+                  break
+                fi
                 maybe_gc
               done
 
@@ -271,7 +288,6 @@ jobs:
             fi
 
             rm -f "${TARGETS_FILE:-}" "${META_FILE:-}" "${PATHINFO_FILE:-}"
-            maybe_gc
 
             REMAINING=$(( MAX_RUNTIME_SEC - $(elapsed_sec) ))
             if (( REMAINING <= LOOP_INTERVAL_SEC )); then
@@ -279,6 +295,37 @@ jobs:
               break
             fi
 
+            maybe_gc
             echo "==> Iteration #${ITER} complete. Waiting ${LOOP_INTERVAL_MINUTES} minute(s) before next check..."
             sleep "$LOOP_INTERVAL_SEC"
           done
+
+      - name: Dispatch next run
+        if: success() && inputs.auto_retrigger != false && inputs.auto_retrigger != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
+
+          PENDING_COUNT="$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow cache.yml \
+            --limit 20 \
+            --json databaseId,status \
+            --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and (.status == \"queued\" or .status == \"waiting\" or .status == \"pending\" or .status == \"requested\"))] | length")"
+
+          if (( PENDING_COUNT > 0 )); then
+            echo "==> Another cache.yml run is already pending (${PENDING_COUNT}); skipping self-dispatch."
+            exit 0
+          fi
+
+          echo "==> Dispatching next cache.yml run on branch ${TARGET_BRANCH}..."
+          gh workflow run cache.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$TARGET_BRANCH" \
+            -f "loop_interval_minutes=${LOOP_INTERVAL_MINUTES}" \
+            -f "max_runtime_minutes=${MAX_RUNTIME_MINUTES}" \
+            -f "hosts=${HOSTS}" \
+            -f "batch_size=${BATCH_SIZE}" \
+            -f "auto_retrigger=true"
