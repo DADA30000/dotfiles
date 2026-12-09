@@ -893,7 +893,6 @@ in
         SOUND_POWER_SAVE_ON_AC = 0;
         USB_EXCLUDE_AUDIO = 0;
         USB_AUTOSUSPEND = 1;
-        USB_ALLOWLIST = "0414:8104";
       };
     };
 
