@@ -1,5 +1,5 @@
 diff --git a/src/shell/bar/widgets/sysmon_widget.cpp b/src/shell/bar/widgets/sysmon_widget.cpp
-index 99434b8..c03508f 100644
+index 8668d91..fb1c4d1 100644
 --- a/src/shell/bar/widgets/sysmon_widget.cpp
 +++ b/src/shell/bar/widgets/sysmon_widget.cpp
 @@ -1149,6 +1149,9 @@ std::optional<std::string> SysmonWidget::formatValueFor(SysmonStat stat, const S
@@ -13,29 +13,29 @@ index 99434b8..c03508f 100644
      }
      return std::nullopt;
 diff --git a/src/system/cpu_freq.cpp b/src/system/cpu_freq.cpp
-index 751cddd..2610f47 100644
+index 348ad13..7106650 100644
 --- a/src/system/cpu_freq.cpp
 +++ b/src/system/cpu_freq.cpp
-@@ -31,6 +31,7 @@ namespace noctalia::system::cpu_freq {
-   CpuFreqs readFreqs(const std::filesystem::path& root) {
+@@ -89,6 +89,7 @@ namespace noctalia::system::cpu_freq {
+ 
      CpuFreqs freqs;
      double totalMhz = 0.0;
 +    double maxCurMhz = 0.0;
      std::size_t count = 0;
      std::uint64_t best = 0;
-     std::error_code ec;
-@@ -40,7 +41,9 @@ namespace noctalia::system::cpu_freq {
-       }
-       const auto base = entry.path() / "cpufreq";
-       if (const auto kHz = readUintFile(base / "scaling_cur_freq"); kHz.has_value() && *kHz != 0) {
--        totalMhz += static_cast<double>(*kHz) / 1000.0;
-+        const double mhz = static_cast<double>(*kHz) / 1000.0;
-+        totalMhz += mhz;
-+        maxCurMhz = std::max(maxCurMhz, mhz);
-         ++count;
-       }
-       if (const auto maxKhz = readUintFile(base / "scaling_max_freq"); maxKhz.has_value()) {
-@@ -49,6 +52,7 @@ namespace noctalia::system::cpu_freq {
+     bool failed = false;
+@@ -97,7 +98,9 @@ namespace noctalia::system::cpu_freq {
+       switch (readUintFd(core.curFd, kHz)) {
+       case ReadStatus::Ok:
+         if (kHz != 0) {
+-          totalMhz += static_cast<double>(kHz) / 1000.0;
++          const double mhz = static_cast<double>(kHz) / 1000.0;
++          totalMhz += mhz;
++          maxCurMhz = std::max(maxCurMhz, mhz);
+           ++count;
+         }
+         break;
+@@ -125,6 +128,7 @@ namespace noctalia::system::cpu_freq {
      }
      if (count > 0) {
        freqs.curMhz = totalMhz / static_cast<double>(count);
@@ -44,10 +44,10 @@ index 751cddd..2610f47 100644
      if (best > 0) {
        freqs.maxMhz = static_cast<double>(best) / 1000.0;
 diff --git a/src/system/cpu_freq.h b/src/system/cpu_freq.h
-index 209dfd7..c6f8a42 100644
+index 6b9ed00..a5f3c65 100644
 --- a/src/system/cpu_freq.h
 +++ b/src/system/cpu_freq.h
-@@ -10,6 +10,7 @@ namespace noctalia::system::cpu_freq {
+@@ -11,6 +11,7 @@ namespace noctalia::system::cpu_freq {
    // Both nullopt when nothing readable exists (no cpufreq driver). `root` is a test seam.
    struct CpuFreqs {
      std::optional<double> curMhz;
@@ -56,10 +56,10 @@ index 209dfd7..c6f8a42 100644
    };
  
 diff --git a/src/system/system_monitor_service.cpp b/src/system/system_monitor_service.cpp
-index 21b1bb7..0f23f4d 100644
+index d8ef980..110d09a 100644
 --- a/src/system/system_monitor_service.cpp
 +++ b/src/system/system_monitor_service.cpp
-@@ -1366,6 +1366,7 @@ void SystemMonitorService::samplingLoop() {
+@@ -1375,6 +1375,7 @@ void SystemMonitorService::samplingLoop() {
          std::scoped_lock lock{m_statsMutex};
          m_latest.cpuFreqAvailable = freq.curMhz.has_value();
          m_latest.cpuFreqMhz = freq.curMhz.value_or(0.0);
@@ -68,7 +68,7 @@ index 21b1bb7..0f23f4d 100644
        }
        statsTouched = true;
 diff --git a/src/system/system_monitor_service.h b/src/system/system_monitor_service.h
-index 984172a..2d92c4d 100644
+index 9153d98..9e8ced2 100644
 --- a/src/system/system_monitor_service.h
 +++ b/src/system/system_monitor_service.h
 @@ -37,6 +37,7 @@ struct SystemStats {

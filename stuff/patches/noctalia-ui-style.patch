@@ -1,9 +1,8 @@
 diff --git a/lib/ui/builders.cpp b/lib/ui/builders.cpp
-index 8dcff16..4d1a8a0 100644
+index 49f05c6..202de18 100644
 --- a/lib/ui/builders.cpp
 +++ b/lib/ui/builders.cpp
-@@ -392,11 +392,13 @@ namespace ui {
-     if (props.gap.has_value()) {
+@@ -438,9 +438,11 @@ namespace ui {
        control->setGap(*props.gap);
      }
      if (props.styleRadius.has_value()) {
@@ -17,7 +16,6 @@ index 8dcff16..4d1a8a0 100644
      }
      applyNodeProps(*control, props);
      if (props.configure) {
-       props.configure(*control);
 diff --git a/lib/ui/controls/box.cpp b/lib/ui/controls/box.cpp
 index c2ac7a2..30f3bb7 100644
 --- a/lib/ui/controls/box.cpp
@@ -55,10 +53,10 @@ index c2ac7a2..30f3bb7 100644
  void Box::setCardStyle(float scale, float fillOpacity, bool showBorder) {
    setFill(colorSpecFromRole(ColorRole::SurfaceContainer, fillOpacity));
 diff --git a/lib/ui/controls/button.cpp b/lib/ui/controls/button.cpp
-index ab9e0fb..5533248 100644
+index 9aa14c9..ed25e90 100644
 --- a/lib/ui/controls/button.cpp
 +++ b/lib/ui/controls/button.cpp
-@@ -36,18 +36,18 @@ namespace {
+@@ -37,18 +37,18 @@ namespace {
        return Button::ButtonPalette{
            .borderWidth = Style::borderWidth,
            .normal = makeState(
@@ -83,7 +81,7 @@ index ab9e0fb..5533248 100644
                colorSpecFromRole(ColorRole::OnSurface, Style::disabledAlpha)
            ),
            .selected = selectedState(),
-@@ -113,7 +113,7 @@ namespace {
+@@ -114,7 +114,7 @@ namespace {
        return Button::ButtonPalette{
            .borderWidth = Style::borderWidth,
            .normal = makeState(
@@ -92,7 +90,7 @@ index ab9e0fb..5533248 100644
                colorSpecFromRole(ColorRole::OnSurface)
            ),
            .hover =
-@@ -123,7 +123,7 @@ namespace {
+@@ -124,7 +124,7 @@ namespace {
                colorSpecFromRole(ColorRole::OnPrimary)
            ),
            .disabled = makeState(
@@ -101,7 +99,7 @@ index ab9e0fb..5533248 100644
                colorSpecFromRole(ColorRole::OutlineVariant, Style::disabledOutlineAlpha),
                colorSpecFromRole(ColorRole::OnSurface, Style::disabledAlpha)
            ),
-@@ -136,7 +136,7 @@ namespace {
+@@ -137,7 +137,7 @@ namespace {
            .hover =
                makeState(colorSpecFromRole(ColorRole::Hover), clearColorSpec(), colorSpecFromRole(ColorRole::OnHover)),
            .pressed = makeState(
@@ -110,7 +108,7 @@ index ab9e0fb..5533248 100644
            ),
            .disabled = makeState(
                clearColorSpec(), clearColorSpec(), colorSpecFromRole(ColorRole::OnSurface, Style::disabledAlpha)
-@@ -150,7 +150,7 @@ namespace {
+@@ -151,7 +151,7 @@ namespace {
            .hover =
                makeState(colorSpecFromRole(ColorRole::Hover), clearColorSpec(), colorSpecFromRole(ColorRole::OnHover)),
            .pressed = makeState(
@@ -119,7 +117,7 @@ index ab9e0fb..5533248 100644
            ),
            .disabled = makeState(clearColorSpec(), clearColorSpec(), colorSpecFromRole(ColorRole::OnSurface)),
            .selected = std::nullopt,
-@@ -186,7 +186,7 @@ Button::Button() {
+@@ -188,7 +188,7 @@ Button::Button() {
    setAlign(FlexAlign::Center);
    setMinHeight(Style::controlHeightSm);
    setPadding(Style::spaceSm);
@@ -128,10 +126,10 @@ index ab9e0fb..5533248 100644
  
    auto area = std::make_unique<InputArea>();
    area->setOnEnter([this](const InputArea::PointerData& /*data*/) {
-@@ -507,7 +507,11 @@ void Button::setSurfaceOpacity(float opacity) {
- 
- void Button::applyVariant() {
-   m_palette = m_customPalette.value_or(paletteForVariant(m_variant));
+@@ -513,7 +513,11 @@ void Button::applyVariant() {
+   m_palette = m_customPalette.value_or(
+       m_variant == ButtonVariant::Tab && m_selected ? selectedTabPalette() : paletteForVariant(m_variant)
+   );
 -  if (m_surfaceOpacity < 1.0F) {
 +  if (m_variant == ButtonVariant::Default) {
 +    const float effectiveOpacity = m_surfaceOpacity < 1.0F ? m_surfaceOpacity : Style::cardOpacity();
@@ -142,10 +140,10 @@ index ab9e0fb..5533248 100644
      m_palette.disabled.bg.alpha *= m_surfaceOpacity;
    }
 diff --git a/lib/ui/controls/input.h b/lib/ui/controls/input.h
-index f94be23..56a5e9f 100644
+index 0277d10..edb63f5 100644
 --- a/lib/ui/controls/input.h
 +++ b/lib/ui/controls/input.h
-@@ -273,7 +273,7 @@ private:
+@@ -284,7 +284,7 @@ private:
    bool m_frameVisible = true;
    bool m_embeddedOnSolidPrimary = false;
    ColorRole m_surfaceRole = ColorRole::SurfaceContainer;
@@ -153,7 +151,7 @@ index f94be23..56a5e9f 100644
 +  float m_surfaceOpacity = 0.30F;
    float m_frameRadius = Style::radiusMd;
    bool m_enabled = true;
-   TextInputService* m_textInputService = nullptr;
+   // Retained from doLayout() (same surface-stable lifetime contract as Image::m_renderer) so pointer
 diff --git a/lib/ui/controls/progress_bar.cpp b/lib/ui/controls/progress_bar.cpp
 index df37b2e..3eba34c 100644
 --- a/lib/ui/controls/progress_bar.cpp
@@ -168,12 +166,12 @@ index df37b2e..3eba34c 100644
    setStyleRadius(Style::radiusSm);
    m_paletteConn = paletteChanged().connect([this] { applyPalette(); });
 diff --git a/lib/ui/controls/range_slider.cpp b/lib/ui/controls/range_slider.cpp
-index a0918c0..e59af49 100644
+index b25b3dc..392ef21 100644
 --- a/lib/ui/controls/range_slider.cpp
 +++ b/lib/ui/controls/range_slider.cpp
-@@ -362,7 +362,8 @@ void RangeSlider::applyVisualState() {
-   const bool hovering = m_inputArea != nullptr && m_inputArea->hovered();
-   const bool focused = m_inputArea != nullptr && m_inputArea->focused();
+@@ -368,7 +368,8 @@ void RangeSlider::applyVisualState() {
+   // Keys move only the active thumb, so the focus ring marks that thumb alone.
+   const bool focused = m_inputArea != nullptr && m_inputArea->focused() && InputDispatcher::keyboardModality();
  
 -  Color trackColor = resolved(ColorRole::OutlineVariant);
 +  const float trackAlpha = std::clamp(Style::cardOpacity() + 0.10F, 0.0F, 1.0F);
@@ -181,20 +179,20 @@ index a0918c0..e59af49 100644
    Color fillColor = resolved(ColorRole::Primary);
    Color thumbColor = resolved(ColorRole::OnPrimary);
    Color thumbBorder = resolved(ColorRole::OutlineVariant);
-@@ -371,7 +372,7 @@ void RangeSlider::applyVisualState() {
+@@ -377,7 +378,7 @@ void RangeSlider::applyVisualState() {
    m_highThumb->setVisible(m_enabled);
  
    if (!m_enabled) {
 -    trackColor = resolved(ColorRole::OutlineVariant, Style::disabledOutlineAlpha);
 +    trackColor = resolved(ColorRole::SurfaceContainer, trackAlpha * Style::disabledOutlineAlpha);
      fillColor = resolved(ColorRole::Primary, 0.5F);
-   } else if (focused) {
-     thumbBorder = resolveColorSpec(focusRingColorSpec());
+   } else if (hovering) {
+     thumbBorder = resolved(ColorRole::Hover);
 diff --git a/lib/ui/controls/segmented.h b/lib/ui/controls/segmented.h
-index 7fd8e76..32caf51 100644
+index 2575b1c..f07cb31 100644
 --- a/lib/ui/controls/segmented.h
 +++ b/lib/ui/controls/segmented.h
-@@ -70,7 +70,7 @@ private:
+@@ -72,7 +72,7 @@ private:
    bool m_equalSegmentWidths = false;
    bool m_compact = false;
    float m_outerPadding = 0.0F;
@@ -202,12 +200,12 @@ index 7fd8e76..32caf51 100644
 +  float m_surfaceOpacity = 0.30F;
    ColorRole m_surfaceRole = ColorRole::SurfaceContainer;
    bool m_enabled = true;
- };
+   bool m_radiiMirrored = false;
 diff --git a/lib/ui/controls/select.h b/lib/ui/controls/select.h
-index 0223857..9089e3a 100644
+index ee0649a..7587e3d 100644
 --- a/lib/ui/controls/select.h
 +++ b/lib/ui/controls/select.h
-@@ -70,7 +70,7 @@ private:
+@@ -71,7 +71,7 @@ private:
    std::vector<std::string> m_options;
    std::size_t m_selectedIndex = npos;
    std::string m_placeholder;
@@ -217,12 +215,12 @@ index 0223857..9089e3a 100644
    bool m_open = false;
    float m_caretProgress = 0.0F;
 diff --git a/lib/ui/controls/slider.cpp b/lib/ui/controls/slider.cpp
-index 0cd42b0..d069892 100644
+index d7f4652..921e846 100644
 --- a/lib/ui/controls/slider.cpp
 +++ b/lib/ui/controls/slider.cpp
-@@ -297,7 +297,8 @@ void Slider::applyVisualState() {
+@@ -302,7 +302,8 @@ void Slider::applyVisualState() {
    const bool pressing = m_inputArea != nullptr && m_inputArea->pressed();
-   const bool focused = m_inputArea != nullptr && m_inputArea->focused();
+   const bool focused = m_inputArea != nullptr && m_inputArea->focused() && InputDispatcher::keyboardModality();
  
 -  Color trackColor = resolved(ColorRole::OutlineVariant);
 +  const float trackAlpha = std::clamp(Style::cardOpacity() + 0.10F, 0.0F, 1.0F);
@@ -230,7 +228,7 @@ index 0cd42b0..d069892 100644
    Color fillColor = resolved(ColorRole::Primary);
    Color thumbColor = resolved(ColorRole::OnPrimary);
    Color thumbBorder = resolved(ColorRole::OutlineVariant);
-@@ -305,7 +306,7 @@ void Slider::applyVisualState() {
+@@ -310,7 +311,7 @@ void Slider::applyVisualState() {
    m_thumb->setVisible(m_enabled);
  
    if (!m_enabled) {
@@ -253,19 +251,21 @@ index b192015..9d14d62 100644
    float m_scale = 1.0F;
    int m_repeatDirection = 0;
 diff --git a/lib/ui/controls/toggle.cpp b/lib/ui/controls/toggle.cpp
-index 182610e..64e2846 100644
+index eaf5d1c..a9bab1b 100644
 --- a/lib/ui/controls/toggle.cpp
 +++ b/lib/ui/controls/toggle.cpp
-@@ -175,7 +175,8 @@ void Toggle::applyState() { applyAnimatedState(m_checked ? 1.0F : 0.0F); }
- 
- void Toggle::applyAnimatedState(float t) {
-   m_animationProgress = t;
--  const Color trackColor = lerpColor(colorForRole(ColorRole::OutlineVariant), colorForRole(ColorRole::Primary), t);
+@@ -180,8 +180,10 @@ void Toggle::applyAnimatedState(float t) {
+   // Focus on a checked toggle recolors its filled track; on an unchecked one it draws a ring.
+   const bool focused =
+       m_enabled && m_inputArea != nullptr && m_inputArea->focused() && InputDispatcher::keyboardModality();
 +  const float inactiveAlpha = std::clamp(Style::cardOpacity() + 0.05F, 0.0F, 1.0F);
-+  const Color trackColor = lerpColor(colorForRole(ColorRole::SurfaceContainer, inactiveAlpha), colorForRole(ColorRole::Primary), t);
-   const Color thumbColor = lerpColor(colorForRole(ColorRole::OnPrimary), colorForRole(ColorRole::OnPrimary), t);
-   const float thumbX = m_inset + m_travel * (Style::rtl() ? 1.0F - t : t);
-   ColorSpec borderColor = colorSpecFromRole(ColorRole::OutlineVariant);
+   const Color trackColor = lerpColor(
+-      colorForRole(ColorRole::OutlineVariant), colorForRole(focused ? ColorRole::Secondary : ColorRole::Primary), t
++      colorForRole(ColorRole::SurfaceContainer, inactiveAlpha),
++      colorForRole(focused ? ColorRole::Secondary : ColorRole::Primary), t
+   );
+   const Color thumbColor = lerpColor(
+       colorForRole(ColorRole::OnPrimary), colorForRole(focused ? ColorRole::OnSecondary : ColorRole::OnPrimary), t
 diff --git a/lib/ui/popup_chrome.cpp b/lib/ui/popup_chrome.cpp
 index 17c076e..2fd0d9d 100644
 --- a/lib/ui/popup_chrome.cpp
@@ -324,10 +324,10 @@ index 16533a8..122dc18 100644
    void setButtonBordersEnabled(bool enabled);
    Signal<>& buttonBordersChanged();
 diff --git a/src/app/application_services.cpp b/src/app/application_services.cpp
-index 6b2ef24..1730126 100644
+index 2e8b770..bbb6131 100644
 --- a/src/app/application_services.cpp
 +++ b/src/app/application_services.cpp
-@@ -576,6 +576,14 @@ void Application::initStyleThemeAndWayland() {
+@@ -598,6 +598,14 @@ void Application::initStyleThemeAndWayland() {
      Style::setPopupShadowsEnabled(m_configService.config().shell.popupShadows);
      Style::setCardBordersEnabled(m_configService.config().shell.cardBorders);
      Style::setCloseButtonsEnabled(m_configService.config().shell.showCloseButtons);
@@ -343,10 +343,10 @@ index 6b2ef24..1730126 100644
    auto applyPasswordMaskStyle = [this] {
      const auto style = m_configService.config().shell.passwordMaskStyle == PasswordMaskStyle::RandomIcons
 diff --git a/src/config/config_types.h b/src/config/config_types.h
-index b0316e8..2e914a2 100644
+index c8b71a3..062342f 100644
 --- a/src/config/config_types.h
 +++ b/src/config/config_types.h
-@@ -1151,6 +1151,8 @@ struct ShellConfig {
+@@ -1147,6 +1147,8 @@ struct ShellConfig {
  
    struct PanelConfig {
      PanelTransparencyMode transparencyMode = PanelTransparencyMode::Solid;
@@ -356,7 +356,7 @@ index b0316e8..2e914a2 100644
      ColorSpec borderColor = colorSpecFromRole(ColorRole::OutlineVariant);
      float borderWidth = Style::borderWidth;
 diff --git a/src/config/schema/config_schema_shell.cpp b/src/config/schema/config_schema_shell.cpp
-index a185f5b..94d1b62 100644
+index 568796f..5a9e8a5 100644
 --- a/src/config/schema/config_schema_shell.cpp
 +++ b/src/config/schema/config_schema_shell.cpp
 @@ -103,6 +103,8 @@ namespace noctalia::config::schema {
@@ -368,8 +368,21 @@ index a185f5b..94d1b62 100644
            field(&ShellConfig::PanelConfig::borders, "borders"),
            colorField(&ShellConfig::PanelConfig::borderColor, "border_color"),
            field(&ShellConfig::PanelConfig::borderWidth, "border_width", kPanelBorderWidthRange),
+diff --git a/src/shell/control_center/tab.cpp b/src/shell/control_center/tab.cpp
+index a63c213..63e96c5 100644
+--- a/src/shell/control_center/tab.cpp
++++ b/src/shell/control_center/tab.cpp
+@@ -45,7 +45,7 @@ namespace control_center {
+   void applyExpandableRowStyle(Collapsible& row, float scale) {
+     row.setScale(scale);
+     row.setStyleRadius(Style::radiusMd, scale);
+-    row.setFill(colorSpecFromRole(ColorRole::Surface));
++    row.setFill(clearColorSpec());
+     row.clearBorder();
+   }
+ 
 diff --git a/src/shell/control_center/tabs/audio_tab.cpp b/src/shell/control_center/tabs/audio_tab.cpp
-index f93864d..ec7f8a1 100644
+index c5e90af..2dd044b 100644
 --- a/src/shell/control_center/tabs/audio_tab.cpp
 +++ b/src/shell/control_center/tabs/audio_tab.cpp
 @@ -866,7 +866,7 @@ namespace {
@@ -423,7 +436,7 @@ index f93864d..ec7f8a1 100644
                        card.clearBorder();
                      },
              },
-@@ -1797,7 +1797,7 @@ std::unique_ptr<Flex> AudioTab::createDeviceVolumeCard(DeviceVolumeCardSpec card
+@@ -1780,7 +1780,7 @@ std::unique_ptr<Flex> AudioTab::createDeviceVolumeCard(DeviceVolumeCardSpec card
                    .out = &card.state.muteButton,
                    .glyph = std::string(card.muteGlyph),
                    .glyphSize = Style::fontSizeBody * scale,
@@ -432,7 +445,7 @@ index f93864d..ec7f8a1 100644
                    .minWidth = Style::controlHeightSm * scale,
                    .minHeight = Style::controlHeightSm * scale,
                    .padding = Style::spaceXs * scale,
-@@ -2057,7 +2057,7 @@ void AudioTab::doUpdate(Renderer& renderer) {
+@@ -2040,7 +2040,7 @@ void AudioTab::doUpdate(Renderer& renderer) {
      const bool outputMuted = sink != nullptr && sink->muted;
      m_outputDeviceVolume.muteButton->setEnabled(sink != nullptr);
      m_outputDeviceVolume.muteButton->setGlyph(outputMuted ? "volume-mute" : "volume-high");
@@ -441,7 +454,7 @@ index f93864d..ec7f8a1 100644
    }
  
    if (m_inputDeviceVolume.slider != nullptr) {
-@@ -2079,7 +2079,7 @@ void AudioTab::doUpdate(Renderer& renderer) {
+@@ -2062,7 +2062,7 @@ void AudioTab::doUpdate(Renderer& renderer) {
      const bool inputMuted = source != nullptr && source->muted;
      m_inputDeviceVolume.muteButton->setEnabled(source != nullptr);
      m_inputDeviceVolume.muteButton->setGlyph(inputMuted ? "microphone-mute" : "microphone");
@@ -450,24 +463,11 @@ index f93864d..ec7f8a1 100644
    }
  }
  
-diff --git a/src/shell/control_center/tabs/bluetooth_tab.cpp b/src/shell/control_center/tabs/bluetooth_tab.cpp
-index d982b77..da1540f 100644
---- a/src/shell/control_center/tabs/bluetooth_tab.cpp
-+++ b/src/shell/control_center/tabs/bluetooth_tab.cpp
-@@ -152,7 +152,7 @@ public:
-       : m_device(std::move(device)), m_service(service) {
-     setScale(scale);
-     setStyleRadius(Style::radiusMd, scale);
--    setFill(colorSpecFromRole(ColorRole::Surface));
-+    setFill(clearColorSpec());
-     clearBorder();
- 
-     auto header = ui::row(
 diff --git a/src/shell/control_center/tabs/network_tab.cpp b/src/shell/control_center/tabs/network_tab.cpp
-index ab9c873..5b77d3f 100644
+index 26ad4a6..8bde5ba 100644
 --- a/src/shell/control_center/tabs/network_tab.cpp
 +++ b/src/shell/control_center/tabs/network_tab.cpp
-@@ -200,7 +200,7 @@ namespace {
+@@ -204,7 +204,7 @@ namespace {
          .align = FlexAlign::Center,
          .paddingV = Style::spaceXs * 0.5F * scale,
          .paddingH = Style::spaceSm * scale,
@@ -476,25 +476,7 @@ index ab9c873..5b77d3f 100644
          .styleRadius = Style::radiusSm,
          .styleRadiusScale = scale,
      });
-@@ -249,7 +249,7 @@ public:
-     setPadding(Style::spaceSm * scale, Style::spaceMd * scale);
-     setMinHeight(kRowMinHeight * scale);
-     setStyleRadius(Style::radiusMd, scale);
--    setFill(colorSpecFromRole(ColorRole::Surface));
-+    setFill(clearColorSpec());
-     clearBorder();
- 
-     addChild(
-@@ -379,7 +379,7 @@ private:
-         m_title->setColor(colorSpecFromRole(ColorRole::OnPrimary));
-       }
-     } else {
--      setFill(colorSpecFromRole(ColorRole::Surface));
-+      setFill(hov ? colorSpecFromRole(ColorRole::Hover, 0.20F) : clearColorSpec());
-       if (hov) {
-         setBorder(colorSpecFromRole(ColorRole::Hover), Style::borderWidth);
-       } else {
-@@ -515,7 +515,7 @@ namespace {
+@@ -475,7 +475,7 @@ namespace {
          }
          return;
        }
@@ -503,8 +485,17 @@ index ab9c873..5b77d3f 100644
        if (hov) {
          setBorder(colorSpecFromRole(ColorRole::Hover), Style::borderWidth);
        } else {
+@@ -509,7 +509,7 @@ public:
+     setPadding(Style::spaceSm * scale, Style::spaceMd * scale);
+     setMinHeight(kRowMinHeight * scale);
+     setStyleRadius(Style::radiusMd, scale);
+-    setFill(colorSpecFromRole(ColorRole::Surface));
++    setFill(clearColorSpec());
+     clearBorder();
+ 
+     addChild(
 diff --git a/src/shell/dialogs/file_dialog_view.cpp b/src/shell/dialogs/file_dialog_view.cpp
-index 7ded613..03ae9d4 100644
+index ad4c5eb..5041581 100644
 --- a/src/shell/dialogs/file_dialog_view.cpp
 +++ b/src/shell/dialogs/file_dialog_view.cpp
 @@ -266,8 +266,8 @@ void FileDialogView::create() {
@@ -527,7 +518,7 @@ index 7ded613..03ae9d4 100644
            .flexGrow = 1.0F,
            .onSelectionChanged = [this](std::optional<std::size_t>) { syncGridSelection(); },
 diff --git a/src/shell/dialogs/file_entry_tile.cpp b/src/shell/dialogs/file_entry_tile.cpp
-index d58fee0..2cb229f 100644
+index 9b8bb53..69ccd54 100644
 --- a/src/shell/dialogs/file_entry_tile.cpp
 +++ b/src/shell/dialogs/file_entry_tile.cpp
 @@ -53,6 +53,7 @@ FileEntryTile::FileEntryTile(float scale, ThumbnailService* thumbnails) : m_scal
@@ -576,10 +567,10 @@ index 6a3e457..85ad363 100644
                box.setRadius(0.0F);
              },
 diff --git a/src/shell/settings/settings_window_scene.cpp b/src/shell/settings/settings_window_scene.cpp
-index f191429..26e524d 100644
+index 323e9ea..d03aa28 100644
 --- a/src/shell/settings/settings_window_scene.cpp
 +++ b/src/shell/settings/settings_window_scene.cpp
-@@ -2269,7 +2269,7 @@ void SettingsWindow::buildScene(std::uint32_t width, std::uint32_t height) {
+@@ -2270,7 +2270,7 @@ void SettingsWindow::buildScene(std::uint32_t width, std::uint32_t height) {
      m_sceneRoot->setPopupContext(m_selectPopup.get());
    }
  
@@ -608,13 +599,13 @@ index d927620..304b964 100644
    );
  
 diff --git a/src/shell/wallpaper/panel/wallpaper_tile.cpp b/src/shell/wallpaper/panel/wallpaper_tile.cpp
-index 7cb856a..d390691 100644
+index b6f6549..8ca88d0 100644
 --- a/src/shell/wallpaper/panel/wallpaper_tile.cpp
 +++ b/src/shell/wallpaper/panel/wallpaper_tile.cpp
-@@ -638,7 +638,7 @@ void WallpaperTile::applyVisualState() {
-                                      : colorSpecFromRole(ColorRole::OutlineVariant);
+@@ -609,7 +609,7 @@ void WallpaperTile::applyVisualState() {
+   const ColorSpec borderColor = itemStateBorder(m_current, m_selected, m_hoveredVisual);
    ColorSpec labelColor =
-       m_current ? colorSpecFromRole(ColorRole::Secondary) : colorSpecFromRole(ColorRole::OnSurfaceVariant);
+       m_current ? colorSpecFromRole(ColorRole::Primary) : colorSpecFromRole(ColorRole::OnSurfaceVariant);
 -  ColorSpec frameBg = colorSpecFromRole(ColorRole::SurfaceContainer);
 +  ColorSpec frameBg = colorSpecFromRole(ColorRole::SurfaceContainer, 0.25F);
    m_label->setColor(labelColor);
