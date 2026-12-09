@@ -86,7 +86,6 @@ with lib;
 
     # Lightweight user bridge forwarding session env -> hardened wivrn@%u.service
     systemd.user.services.wivrn = {
-      wantedBy = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       after = [ "graphical-session.target" ];
       serviceConfig = {

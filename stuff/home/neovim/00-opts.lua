@@ -26,8 +26,7 @@ _G.OPTS = {
 		normal_opacity = 0.2,
 		floating_blur = 8.0,
 		floating_shadow = false,
-		no_vsync = true,
-		idle_timer = 0,
+		no_vsync = false,
 	},
 
 	-- General Editor & Indentation Options

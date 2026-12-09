@@ -22,6 +22,8 @@
 let
   cfg = config.neovim;
   neovide-config = (pkgs.formats.toml { }).generate "neovide-config" {
+    vsync = true;
+    idle = true;
     font = {
       normal = [
         "JetBrainsMono NF"

@@ -352,7 +352,6 @@ if vim.g.neovide then
 	vim.keymap.set({ "i", "c" }, "<C-S-v>", "<C-r><C-o>+", { desc = "Paste system clipboard" })
 	vim.keymap.set("c", "<C-v>", "<C-r><C-o>+", { desc = "Paste system clipboard" })
 	vim.g.neovide_no_vsync = _G.OPTS.neovide.no_vsync
-	vim.g.neovide_idle_timer = _G.OPTS.neovide.idle_timer
 	vim.g.neovide_scroll_animation_length = _G.OPTS.neovide.scroll_animation_length
 	vim.g.neovide_cursor_animation_length = _G.OPTS.neovide.cursor_animation_length
 	vim.g.neovide_cursor_trail_size = _G.OPTS.neovide.cursor_trail_size

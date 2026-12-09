@@ -8,7 +8,13 @@ _: {
       position = "auto";
       scale = "auto";
       bitdepth = 10;
-      cm = "hdr";
+    }
+    {
+      output = "eDP-2";
+      mode = "highres";
+      position = "auto";
+      scale = "auto";
+      bitdepth = 10;
     }
   ];
 }

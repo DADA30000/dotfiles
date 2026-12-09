@@ -33,6 +33,52 @@ let
     inherit (config.system) modulesTree;
   };
   verifiedKernelPath = "${verifiedKernel}/${config.system.boot.loader.kernelFile}";
+
+  ryzenSmuHardening = {
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    ProtectClock = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    ProtectProc = "invisible";
+    PrivateNetwork = true;
+    IPAddressDeny = "any";
+    PrivateIPC = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    KeyringMode = "private";
+    InaccessiblePaths = [
+      "-/run/dbus/system_bus_socket"
+      "-/run/systemd/private"
+    ];
+    CapabilityBoundingSet = [
+      "CAP_SYS_RAWIO"
+      "CAP_SYS_ADMIN"
+      "CAP_DAC_OVERRIDE"
+      "CAP_FOWNER"
+    ];
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    SystemCallArchitectures = "native";
+    SystemCallErrorNumber = "EPERM";
+    SystemCallFilter = [
+      "@system-service"
+      "~@mount"
+      "~@module"
+      "~@reboot"
+      "~@swap"
+      "~@clock"
+      "~@obsolete"
+      "~@cpu-emulation"
+    ];
+    UMask = "0077";
+  };
 in
 {
   disabledModules = [ "profiles/base.nix" ];
@@ -247,6 +293,10 @@ in
       "wacom"
     ];
 
+    extraModprobeConfig = ''
+      options rtw89_core disable_ps_mode=Y
+    '';
+
     zfs.forceImportRoot = false;
 
     tmp.useTmpfs = true;
@@ -368,6 +418,12 @@ in
 
   systemd = {
 
+    paths.tlp-profile-extras = lib.mkIf config.services.tlp.enable {
+      description = "Watch TLP active profile state for extra power-saver tuning";
+      wantedBy = [ "multi-user.target" ];
+      pathConfig.PathChanged = "/run/tlp/last_pwr";
+    };
+
     slices = {
       "-".sliceConfig.ManagedOOMMemoryPressure = "kill";
       system.sliceConfig.ManagedOOMMemoryPressure = "kill";
@@ -470,60 +526,55 @@ in
           pkgs.ryzenadj
           pkgs.coreutils
         ];
-        serviceConfig = {
+        serviceConfig = ryzenSmuHardening // {
           Type = "simple";
           ExecStart = "/run/current-system/sw/bin/hardware-control-daemon";
           Restart = "always";
           RestartSec = "2s";
-
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          ProtectClock = true;
-          ProtectHostname = true;
-          ProtectKernelLogs = true;
-          ProtectKernelModules = true;
-          ProtectControlGroups = true;
-          ProtectProc = "invisible";
-          PrivateNetwork = true;
-          IPAddressDeny = "any";
-          PrivateIPC = true;
-          LockPersonality = true;
-          MemoryDenyWriteExecute = true;
-          RestrictNamespaces = true;
-          RestrictRealtime = true;
-          RestrictSUIDSGID = true;
-          KeyringMode = "private";
           ReadWritePaths = [
             "/sys"
             "/dev"
             "/run"
           ];
-          InaccessiblePaths = [
-            "-/run/dbus/system_bus_socket"
-            "-/run/systemd/private"
+        };
+      };
+
+      tlp-profile-extras = lib.mkIf config.services.tlp.enable {
+        description = "Apply Ryzen SMU and ZFS TXG settings for active TLP profile";
+        wantedBy = [ "tlp.service" ];
+        after = [ "tlp.service" ];
+        path = [
+          pkgs.ryzenadj
+          pkgs.coreutils
+        ];
+        serviceConfig = ryzenSmuHardening // {
+          Type = "oneshot";
+          ExecStart = pkgs.writeShellScript "tlp-profile-extras" ''
+            set -euo pipefail
+            state_file="/run/tlp/last_pwr"
+            [ -r "$state_file" ] || exit 0
+            read -r profile _ < "$state_file" || exit 0
+
+            if [ "$profile" = "2" ]; then
+              if [ -d /sys/kernel/ryzen_smu_drv ] || [ -d /sys/kernel/ryzen_smu ]; then
+                ryzenadj --power-saving || true
+              fi
+              if [ -w /sys/module/zfs/parameters/zfs_txg_timeout ]; then
+                echo 30 > /sys/module/zfs/parameters/zfs_txg_timeout
+              fi
+            else
+              if [ -d /sys/kernel/ryzen_smu_drv ] || [ -d /sys/kernel/ryzen_smu ]; then
+                ryzenadj --max-performance || true
+              fi
+              if [ -w /sys/module/zfs/parameters/zfs_txg_timeout ]; then
+                echo 5 > /sys/module/zfs/parameters/zfs_txg_timeout
+              fi
+            fi
+          '';
+          ReadWritePaths = [
+            "/sys"
+            "/dev"
           ];
-          CapabilityBoundingSet = [
-            "CAP_SYS_RAWIO"
-            "CAP_SYS_ADMIN"
-            "CAP_DAC_OVERRIDE"
-            "CAP_FOWNER"
-          ];
-          RestrictAddressFamilies = [ "AF_UNIX" ];
-          SystemCallArchitectures = "native";
-          SystemCallErrorNumber = "EPERM";
-          SystemCallFilter = [
-            "@system-service"
-            "~@mount"
-            "~@module"
-            "~@reboot"
-            "~@swap"
-            "~@clock"
-            "~@obsolete"
-            "~@cpu-emulation"
-          ];
-          UMask = "0077";
         };
       };
 
@@ -837,10 +888,12 @@ in
 
         PCIE_ASPM_ON_SAV = "powersupersave";
         AMDGPU_ABM_LEVEL_ON_BAT = 0;
-        AMDGPU_ABM_LEVEL_ON_SAV = 0;
+        AMDGPU_ABM_LEVEL_ON_SAV = 4;
+        WIFI_PWR_ON_BAT = "off";
         SOUND_POWER_SAVE_ON_AC = 0;
         USB_EXCLUDE_AUDIO = 0;
-        USB_AUTOSUSPEND = 0;
+        USB_AUTOSUSPEND = 1;
+        USB_ALLOWLIST = "0414:8104";
       };
     };
 
