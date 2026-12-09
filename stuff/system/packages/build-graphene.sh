@@ -3,7 +3,7 @@
 
 DEVICE="${DEVICE:-tokay}"
 KERNEL_CODENAME="${KERNEL_CODENAME:-caimito}"
-TAG="${TAG:-2026113000}"
+TAG="${TAG:-2026120600}"
 UPDATE_URL="${UPDATE_URL:-https://update.sanic.space/}"
 OS_DIR="${OS_DIR:-$HOME/Documents/grapheneos}"
 KERNEL_DIR="${KERNEL_DIR:-$HOME/Downloads/kernel_pixel_6.1}"
@@ -157,12 +157,12 @@ kernel_build() {
 }
 
 keys_generate() {
-  cd "$OS_DIR" && mkdir -p "keys/$DEVICE" && cd "keys/$DEVICE" && CN=GrapheneOS && ../../development/tools/make_key releasekey "/CN=$CN/" && ../../development/tools/make_key platform "/CN=$CN/" && ../../development/tools/make_key shared "/CN=$CN/" && ../../development/tools/make_key media "/CN=$CN/" && ../../development/tools/make_key networkstack "/CN=$CN/" && ../../development/tools/make_key bluetooth "/CN=$CN/" && ../../development/tools/make_key sdk_sandbox "/CN=$CN/" && ../../development/tools/make_key gmscompat_lib "/CN=$CN/" && ../../development/tools/make_key nfc "/CN=$CN/" && openssl genrsa 4096 | openssl pkcs8 -topk8 -scrypt -out avb.pem && ../../external/avb/avbtool.py extract_public_key --key avb.pem --output avb_pkmd.bin && cd ../.. && ssh-keygen -t ed25519 -f "keys/$DEVICE/id_ed25519" -N ""
+  cd "$OS_DIR" && mkdir -p "keys/$DEVICE" && cd "keys/$DEVICE" && CN=GrapheneOS && ../../development/tools/make_key releasekey "/CN=$CN/" && ../../development/tools/make_key platform "/CN=$CN/" && ../../development/tools/make_key shared "/CN=$CN/" && ../../development/tools/make_key media "/CN=$CN/" && ../../development/tools/make_key networkstack "/CN=$CN/" && ../../development/tools/make_key bluetooth "/CN=$CN/" && ../../development/tools/make_key sdk_sandbox "/CN=$CN/" && ../../development/tools/make_key gmscompat_lib "/CN=$CN/" && ../../development/tools/make_key nfc "/CN=$CN/" && openssl genrsa 4096 | openssl pkcs8 -topk8 -scrypt -out avb.pem && ../../external/avb/avbtool.py extract_public_key --key avb.pem --output avb_pkmd.bin && cd ../.. && ssh-keygen -t ecdsa -b 521 -f "keys/$DEVICE/id_ecdsa" -N ""
 }
 
 os_build() {
   # shellcheck disable=SC1091
-  cd "$OS_DIR" && export BUILD_NUMBER="$TAG" && export OFFICIAL_BUILD=true && source build/envsetup.sh && lunch "$DEVICE-cur-user" && m installclean && m -j4 vendorbootimage vendorkernelbootimage target-files-package otatools-package && script/finalize.sh && export TMPDIR="$PWD/out/tmp" && mkdir -p "$TMPDIR" && script/generate-release.sh "$DEVICE" "$TAG"
+  cd "$OS_DIR" && export BUILD_NUMBER="$TAG" && export OFFICIAL_BUILD=true && source build/envsetup.sh && lunch "$DEVICE-cur-user" && m installclean && m -j4 --force-low-j target-files-package otatools-package && script/finalize.sh && export TMPDIR="$PWD/out/tmp" && mkdir -p "$TMPDIR" && script/generate-release.sh "$DEVICE" "$TAG"
 }
 
 # ==============================================================================
