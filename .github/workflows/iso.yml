@@ -5,6 +5,9 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
 
+env:
+  CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -63,6 +66,18 @@ jobs:
         with:
           extra-conf: |
             auto-optimise-store = true
+            connect-timeout = 10
+
+      - name: Setup Cachix
+        if: ${{ vars.CACHIX_CACHE_NAME != '' }}
+        uses: cachix/cachix-action@v18
+        with:
+          name: ${{ env.CACHIX_CACHE_NAME }}
+          skipPush: true
+
+      - name: Verify active substituters
+        run: |
+          nix config show | grep -E '^(extra-)?(substituters|trusted-public-keys)' || true
 
       - name: Build ISO
         run: |
