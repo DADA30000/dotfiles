@@ -139,6 +139,23 @@ index 9aa14c9..ed25e90 100644
      m_palette.normal.bg.alpha *= m_surfaceOpacity;
      m_palette.disabled.bg.alpha *= m_surfaceOpacity;
    }
+diff --git a/lib/ui/controls/context_menu.cpp b/lib/ui/controls/context_menu.cpp
+index ee36eac..efb9be9 100644
+--- a/lib/ui/controls/context_menu.cpp
++++ b/lib/ui/controls/context_menu.cpp
+@@ -603,11 +603,7 @@ void ContextMenuControl::rebuildRows(Renderer& renderer) {
+             : focused ? highlightedItemColors()
+                       : itemStateColors(false, hovered, rest);
+         rowBgPtr->setFill(state.fill);
+-        if (focused) {
+-          rowBgPtr->setBorder(focusRingColorSpec(), Style::focusRingWidth);
+-        } else {
+-          rowBgPtr->clearBorder();
+-        }
++        rowBgPtr->clearBorder();
+         const auto foreground = state.label;
+         if (separator || header) {
+           labelPtr->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
 diff --git a/lib/ui/controls/input.h b/lib/ui/controls/input.h
 index 0277d10..edb63f5 100644
 --- a/lib/ui/controls/input.h
@@ -368,6 +385,23 @@ index 568796f..5a9e8a5 100644
            field(&ShellConfig::PanelConfig::borders, "borders"),
            colorField(&ShellConfig::PanelConfig::borderColor, "border_color"),
            field(&ShellConfig::PanelConfig::borderWidth, "border_width", kPanelBorderWidthRange),
+diff --git a/src/shell/clipboard/clipboard_panel.cpp b/src/shell/clipboard/clipboard_panel.cpp
+index 3a98537..a4cf084 100644
+--- a/src/shell/clipboard/clipboard_panel.cpp
++++ b/src/shell/clipboard/clipboard_panel.cpp
+@@ -471,11 +471,7 @@ namespace {
+                 {m_listItemBackground.value_or(clearColorSpec()), colorSpecFromRole(ColorRole::OnSurface)}
+             );
+       m_background->setFill(colors.fill);
+-      if (m_selected) {
+-        m_background->setBorder(focusRingColorSpec(), Style::focusRingWidth);
+-      } else {
+-        m_background->clearBorder();
+-      }
++      m_background->clearBorder();
+ 
+       const bool active = m_selected || m_hovered;
+       m_glyph->setColor(
 diff --git a/src/shell/control_center/tab.cpp b/src/shell/control_center/tab.cpp
 index a63c213..63e96c5 100644
 --- a/src/shell/control_center/tab.cpp
@@ -494,6 +528,23 @@ index 26ad4a6..8bde5ba 100644
      clearBorder();
  
      addChild(
+diff --git a/src/shell/controls/search_picker.cpp b/src/shell/controls/search_picker.cpp
+index df6d0b0..83897b1 100644
+--- a/src/shell/controls/search_picker.cpp
++++ b/src/shell/controls/search_picker.cpp
+@@ -173,11 +173,7 @@ namespace {
+           ? highlightedItemColors()
+           : itemStateColors(selected, hovered, {clearColorSpec(), restLabel});
+       setFill(colors.fill);
+-      if (highlighted) {
+-        setBorder(focusRingColorSpec(), Style::focusRingWidth);
+-      } else {
+-        clearBorder();
+-      }
++      clearBorder();
+       if (highlighted || selected || hovered) {
+         return {colors.label, colors.label};
+       }
 diff --git a/src/shell/dialogs/file_dialog_view.cpp b/src/shell/dialogs/file_dialog_view.cpp
 index ad4c5eb..5041581 100644
 --- a/src/shell/dialogs/file_dialog_view.cpp
@@ -529,6 +580,28 @@ index 9b8bb53..69ccd54 100644
    });
    m_preview = static_cast<Box*>(addChild(std::move(preview)));
  
+diff --git a/src/shell/launcher/launcher_panel.cpp b/src/shell/launcher/launcher_panel.cpp
+index 70b9a50..aa0adb0 100644
+--- a/src/shell/launcher/launcher_panel.cpp
++++ b/src/shell/launcher/launcher_panel.cpp
+@@ -452,8 +452,6 @@ namespace {
+       m_row->setFill(colors.fill);
+       if (m_reorderTarget) {
+         m_row->setBorder(colorSpecFromRole(ColorRole::Primary), Style::focusRingWidth);
+-      } else if (m_selected) {
+-        m_row->setBorder(focusRingColorSpec(), Style::focusRingWidth);
+       } else {
+         m_row->clearBorder();
+       }
+@@ -706,8 +704,6 @@ namespace {
+       m_col->setFill(colors.fill);
+       if (m_reorderTarget) {
+         m_col->setBorder(colorSpecFromRole(ColorRole::Primary), Style::focusRingWidth);
+-      } else if (m_selected) {
+-        m_col->setBorder(focusRingColorSpec(), Style::focusRingWidth);
+       } else {
+         m_col->clearBorder();
+       }
 diff --git a/src/shell/panel/panel_surface_style.h b/src/shell/panel/panel_surface_style.h
 index 69d39b5..fd17e0c 100644
 --- a/src/shell/panel/panel_surface_style.h
@@ -612,10 +685,10 @@ index b6f6549..8ca88d0 100644
  
    m_thumbHost->setFill(frameBg);
 diff --git a/src/theme/theme_service.cpp b/src/theme/theme_service.cpp
-index 007a470..cbff444 100644
+index 007a470..065d7a0 100644
 --- a/src/theme/theme_service.cpp
 +++ b/src/theme/theme_service.cpp
-@@ -91,9 +91,13 @@ namespace noctalia::theme {
+@@ -91,9 +91,17 @@ namespace noctalia::theme {
            .light = parsed.light,
        };
        const GeneratedPalette generated = expandBuiltinPalette(bp);
@@ -623,6 +696,10 @@ index 007a470..cbff444 100644
 +      const auto& modeFixed = shellMode == "light" ? parsed.light : parsed.dark;
 +      pal.outlineVariant = modeFixed.palette.outlineVariant;
 +      pal.hover = modeFixed.palette.hover;
++      pal.primaryContainer = Color{pal.primary.r, pal.primary.g, pal.primary.b, 0.40F};
++      pal.onPrimaryContainer = pal.onPrimary;
++      pal.secondaryContainer = Color{pal.primary.r, pal.primary.g, pal.primary.b, 0.45F};
++      pal.onSecondaryContainer = pal.onPrimary;
        return {
            .generated = generated,
 -          .palette = mapGeneratedPaletteMode(shellMode == "light" ? generated.light : generated.dark),
