@@ -1,7 +1,6 @@
 {
   lib,
   pkgs,
-  inputs,
   config,
   osConfig,
   ...
@@ -221,73 +220,75 @@ let
     EOF
   '';
 
-  waylandProtocolsJson = pkgs.runCommand "sb-wayland-protocols.json" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    python3 - "${pkgs.wayland.src}" "${pkgs.wayland-protocols}/share/wayland-protocols" "${pkgs.hyprland-protocols}/share/hyprland-protocols" "$out" << 'EOF'
-    import json, os, sys, tarfile, xml.etree.ElementTree as ET
+  waylandProtocolsJson =
+    pkgs.runCommand "sb-wayland-protocols.json" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        python3 - "${pkgs.wayland.src}" "${pkgs.wayland-protocols}/share/wayland-protocols" "${pkgs.hyprland-protocols}/share/hyprland-protocols" "$out" << 'EOF'
+        import json, os, sys, tarfile, xml.etree.ElementTree as ET
 
-    wayland_tar, wp_dir, hp_dir, out_path = sys.argv[1:5]
-    xml_docs = []
-    with tarfile.open(wayland_tar) as tf:
-        for m in tf.getmembers():
-            if m.name.endswith("/protocol/wayland.xml"):
-                xml_docs.append(ET.fromstring(tf.extractfile(m).read()))
-                break
+        wayland_tar, wp_dir, hp_dir, out_path = sys.argv[1:5]
+        xml_docs = []
+        with tarfile.open(wayland_tar) as tf:
+            for m in tf.getmembers():
+                if m.name.endswith("/protocol/wayland.xml"):
+                    xml_docs.append(ET.fromstring(tf.extractfile(m).read()))
+                    break
 
-    for root_dir in (wp_dir, hp_dir):
-        if os.path.isdir(root_dir):
-            for cur, _, files in sorted(os.walk(root_dir)):
-                for fn in sorted(files):
-                    if fn.endswith(".xml"):
-                        xml_docs.append(ET.parse(os.path.join(cur, fn)).getroot())
+        for root_dir in (wp_dir, hp_dir):
+            if os.path.isdir(root_dir):
+                for cur, _, files in sorted(os.walk(root_dir)):
+                    for fn in sorted(files):
+                        if fn.endswith(".xml"):
+                            xml_docs.append(ET.parse(os.path.join(cur, fn)).getroot())
 
-    def encode_msg(msg):
-        flags = "D" if msg.attrib.get("type") == "destructor" else ""
-        parts = []
-        for arg in msg.findall("arg"):
-            t = arg.attrib["type"]
-            if t in ("int", "uint", "fixed", "object"):
-                parts.append("4")
-            elif t == "string":
-                parts.append("s")
-            elif t == "array":
-                parts.append("a")
-            elif t == "fd":
-                parts.append("h")
-            elif t == "new_id":
-                iface = arg.attrib.get("interface", "")
-                parts.append(f"n:{iface}" if iface else "N")
-            else:
-                raise ValueError(f"Unknown arg type {t}")
-        return f"{flags}|{','.join(parts)}"
+        def encode_msg(msg):
+            flags = "D" if msg.attrib.get("type") == "destructor" else ""
+            parts = []
+            for arg in msg.findall("arg"):
+                t = arg.attrib["type"]
+                if t in ("int", "uint", "fixed", "object"):
+                    parts.append("4")
+                elif t == "string":
+                    parts.append("s")
+                elif t == "array":
+                    parts.append("a")
+                elif t == "fd":
+                    parts.append("h")
+                elif t == "new_id":
+                    iface = arg.attrib.get("interface", "")
+                    parts.append(f"n:{iface}" if iface else "N")
+                else:
+                    raise ValueError(f"Unknown arg type {t}")
+            return f"{flags}|{','.join(parts)}"
 
-    ifaces = {}
-    for root in xml_docs:
-        for iface in root.findall("interface"):
-            name = iface.attrib["name"]
-            if name in ifaces:
-                continue
-            ifaces[name] = {
-                "req": [encode_msg(r) for r in iface.findall("request")],
-                "ev": [encode_msg(e) for e in iface.findall("event")],
-            }
+        ifaces = {}
+        for root in xml_docs:
+            for iface in root.findall("interface"):
+                name = iface.attrib["name"]
+                if name in ifaces:
+                    continue
+                ifaces[name] = {
+                    "req": [encode_msg(r) for r in iface.findall("request")],
+                    "ev": [encode_msg(e) for e in iface.findall("event")],
+                }
 
-    ifaces.setdefault("wl_drm", {
-        "req": ["|4", "|n:wl_buffer,4,4,4,4,4", "|n:wl_buffer,4,4,4,4,4,4,4,4,4,4", "|n:wl_buffer,h,4,4,4,4,4,4,4,4,4"],
-        "ev": ["|s", "|4", "|", "|4"],
-    })
-    ifaces.setdefault("org_kde_kwin_server_decoration_manager", {
-        "req": ["|n:org_kde_kwin_server_decoration,4"],
-        "ev": ["|4"],
-    })
-    ifaces.setdefault("org_kde_kwin_server_decoration", {
-        "req": ["D|", "|4"],
-        "ev": ["|4"],
-    })
+        ifaces.setdefault("wl_drm", {
+            "req": ["|4", "|n:wl_buffer,4,4,4,4,4", "|n:wl_buffer,4,4,4,4,4,4,4,4,4,4", "|n:wl_buffer,h,4,4,4,4,4,4,4,4,4"],
+            "ev": ["|s", "|4", "|", "|4"],
+        })
+        ifaces.setdefault("org_kde_kwin_server_decoration_manager", {
+            "req": ["|n:org_kde_kwin_server_decoration,4"],
+            "ev": ["|4"],
+        })
+        ifaces.setdefault("org_kde_kwin_server_decoration", {
+            "req": ["D|", "|4"],
+            "ev": ["|4"],
+        })
 
-    with open(out_path, "w") as out:
-        json.dump({"interfaces": ifaces}, out, separators=(",", ":"), sort_keys=True)
-    EOF
-  '';
+        with open(out_path, "w") as out:
+            json.dump({"interfaces": ifaces}, out, separators=(",", ":"), sort_keys=True)
+        EOF
+      '';
 
   portal-xdg-open = pkgs.writeShellScriptBin "xdg-open" ''
     set -euo pipefail
@@ -694,9 +695,15 @@ let
             "off"
             "sandboxed"
             "passthrough"
+            "dir"
           ];
           default = "off";
           description = "X11 display access mode.";
+        };
+        x11_dir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Host X11 socket directory (.X11-unix) mounted read-only at /tmp/.X11-unix with DISPLAY=:0 when x11 = \"dir\".";
         };
         pulse = lib.mkOption {
           type = lib.types.enum [
@@ -746,18 +753,32 @@ let
         shm = lib.mkOption {
           type = lib.types.enum [
             "sandboxed"
+            "tmpfs"
             "passthrough"
+            "dir"
           ];
           default = "sandboxed";
           description = "/dev/shm isolation mode.";
         };
+        shm_dir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Host directory bind-mounted at /dev/shm when shm = \"dir\".";
+        };
         tmp = lib.mkOption {
           type = lib.types.enum [
             "sandboxed"
+            "tmpfs"
             "passthrough"
+            "dir"
           ];
           default = "sandboxed";
           description = "/tmp isolation mode.";
+        };
+        tmp_dir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Host directory bind-mounted at /tmp when tmp = \"dir\".";
         };
         gpu = lib.mkOption {
           type = lib.types.bool;
@@ -767,7 +788,7 @@ let
         gamepad = lib.mkOption {
           type = lib.types.bool;
           default = false;
-          description = "Enable /dev/input and /dev/uinput gamepad binds.";
+          description = "Enable /dev/input gamepad binds.";
         };
         landlock = lib.mkOption {
           type = lib.types.bool;
@@ -808,11 +829,6 @@ let
           type = lib.types.bool;
           default = false;
           description = "Enable org.freedesktop.portal.Flatpak sub-sandbox portal support.";
-        };
-        scope = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = "Run inside a dedicated app2unit systemd scope with cgroup migration.";
         };
         cli = lib.mkOption {
           type = lib.types.bool;
@@ -1579,7 +1595,6 @@ let
       ];
       gamepad_dev_nodes = [
         "/dev/input"
-        "/dev/uinput"
       ];
       webcam_sys_path = "/sys/class/video4linux";
       portal_etc_paths = [

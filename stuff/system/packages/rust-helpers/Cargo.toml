@@ -54,3 +54,7 @@ path = "src/bin/notify_trunc.rs"
 [[bin]]
 name = "manage-running-prefix"
 path = "src/bin/manage_running_prefix.rs"
+
+[[bin]]
+name = "scan-umu-for-lnk"
+path = "src/bin/scan_umu_for_lnk.rs"

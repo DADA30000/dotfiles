@@ -282,6 +282,11 @@ let
               default = false;
               description = "Default Steam overlay toggle state.";
             };
+            steam_sandboxed = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Bridge Steam-enabled UMU runs into sandboxed Steam instead of host passthrough.";
+            };
             vpn = lib.mkOption {
               type = lib.types.bool;
               default = false;

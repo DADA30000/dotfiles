@@ -58,7 +58,6 @@ const CFG_PORTALS: u32 = 1 << 6;
 const CFG_USE_VPNIFY: u32 = 1 << 7;
 const CFG_SYSTEM_DBUS: u32 = 1 << 8;
 const CFG_FLATPAK_INFO: u32 = 1 << 9;
-const CFG_SCOPE: u32 = 1 << 10;
 const CFG_SECCOMP: u32 = 1 << 11;
 const CFG_EDIT_SINGBOX: u32 = 1 << 12;
 const CFG_SECCOMP_LIST: u32 = 1 << 13;
@@ -1391,13 +1390,16 @@ struct SandboxConfig {
     wayland_mode: String,
     clipboard_filter: ClipboardFilterConfig,
     x11_mode: String,
+    x11_dir: Option<PathBuf>,
     pulse_mode: String,
     pipewire_mode: String,
     microphone: AudioGateMode,
     stream_audio: AudioGateMode,
     dbus_mode: String,
     shm_mode: String,
+    shm_dir: Option<PathBuf>,
     tmp_mode: String,
+    tmp_dir: Option<PathBuf>,
     bridges: Vec<BridgeRule>,
     subsystems: u32,
     flags: u32,
@@ -1466,8 +1468,7 @@ struct SandboxConfig {
 
 impl SandboxConfig {
     fn defaults() -> Self {
-        let mut flags =
-            CFG_DBUS | CFG_LANDLOCK | CFG_SECCOMP | CFG_PORTALS | CFG_FLATPAK_INFO | CFG_SCOPE;
+        let mut flags = CFG_DBUS | CFG_LANDLOCK | CFG_SECCOMP | CFG_PORTALS | CFG_FLATPAK_INFO;
         if env::var("SB_RUN_VERBOSE").as_deref() == Ok("1") {
             flags |= CFG_VERBOSE;
         }
@@ -1479,13 +1480,16 @@ impl SandboxConfig {
             wayland_mode: "sandboxed".into(),
             clipboard_filter: ClipboardFilterConfig::defaults(),
             x11_mode: "off".into(),
+            x11_dir: None,
             pulse_mode: "sandboxed".into(),
             pipewire_mode: "sandboxed".into(),
             microphone: AudioGateMode::Off,
             stream_audio: AudioGateMode::Off,
             dbus_mode: "sandboxed".into(),
             shm_mode: "sandboxed".into(),
+            shm_dir: None,
             tmp_mode: "sandboxed".into(),
+            tmp_dir: None,
             bridges: Vec::new(),
             subsystems: 0,
             flags,
@@ -1571,7 +1575,6 @@ impl SandboxConfig {
         set_flag("vpnify", CFG_USE_VPNIFY);
         set_flag("flatpak_info", CFG_FLATPAK_INFO);
         set_flag("flatpak_portal", CFG_FLATPAK_PORTAL);
-        set_flag("scope", CFG_SCOPE);
         set_flag("cli", CFG_IS_CLI);
 
         if let Some(b) = root.opt_bool("gpu", "config") {
@@ -1838,6 +1841,41 @@ impl SandboxConfig {
         }
     }
 
+    fn expand_config_paths(&mut self, root: &JsonValue) {
+        let vars: Vec<String> = if self.allowed_env_vars.is_empty() {
+            ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        } else {
+            self.allowed_env_vars.clone()
+        };
+        let expand = |p: &Path| -> PathBuf {
+            let raw = p.to_string_lossy();
+            if raw.is_empty() {
+                return p.to_path_buf();
+            }
+            PathBuf::from(expand_env_path(&raw, &vars))
+        };
+        self.singbox_config = expand(&self.singbox_config);
+        self.syscalls_file = expand(&self.syscalls_file);
+        self.wayland_protocols_file = expand(&self.wayland_protocols_file);
+        for (key, dir_slot, mode_slot) in [
+            ("x11_dir", &mut self.x11_dir, &mut self.x11_mode),
+            ("shm_dir", &mut self.shm_dir, &mut self.shm_mode),
+            ("tmp_dir", &mut self.tmp_dir, &mut self.tmp_mode),
+        ] {
+            *dir_slot = root
+                .opt_str(key, "config")
+                .map(|v| v.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .map(|t| expand(Path::new(&t)));
+            if dir_slot.is_some() {
+                *mode_slot = "dir".into();
+            }
+        }
+    }
+
     fn from_optional_json(opt: Option<&JsonValue>) -> Self {
         let mut cfg = Self::defaults();
         let Some(root) = opt else {
@@ -1891,24 +1929,7 @@ impl SandboxConfig {
         cfg.apply_json_seccomp(root);
         cfg.apply_json_bins_and_paths(root);
 
-        let expand_cfg_path = |p: &Path| -> PathBuf {
-            let raw = p.to_string_lossy();
-            if raw.is_empty() {
-                return p.to_path_buf();
-            }
-            let vars: Vec<String> = if cfg.allowed_env_vars.is_empty() {
-                ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            } else {
-                cfg.allowed_env_vars.clone()
-            };
-            PathBuf::from(expand_env_path(&raw, &vars))
-        };
-        cfg.singbox_config = expand_cfg_path(&cfg.singbox_config);
-        cfg.syscalls_file = expand_cfg_path(&cfg.syscalls_file);
-        cfg.wayland_protocols_file = expand_cfg_path(&cfg.wayland_protocols_file);
+        cfg.expand_config_paths(root);
 
         for raw in root.opt_str_list("bridges", "config") {
             if let Some(rule) = parse_bridge_arg(&raw) {
@@ -2146,6 +2167,7 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
             *i += 1;
         }
         "--x11" => {
+            cfg.x11_dir = None;
             if has_next && !args[*i + 1].starts_with('-') {
                 cfg.x11_mode.clone_from(&args[*i + 1]);
                 *i += 2;
@@ -2155,8 +2177,17 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
             }
         }
         "--no-x11" => {
+            cfg.x11_dir = None;
             cfg.x11_mode = "off".into();
             *i += 1;
+        }
+        "--x11-dir" if has_next => {
+            set_dir_override(&mut cfg.x11_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            cfg.x11_mode = if cfg.x11_dir.is_some() {
+                "dir".into()
+            } else {
+                "off".into()
+            };
         }
         _ => return false,
     }
@@ -2282,7 +2313,47 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
     true
 }
 
+fn parse_runtime_dir_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    let has_next = *i + 1 < args.len();
+    if !has_next {
+        return false;
+    }
+    match args[*i].as_str() {
+        "--shm" => {
+            cfg.shm_dir = None;
+            cfg.shm_mode.clone_from(&args[*i + 1]);
+            *i += 2;
+        }
+        "--tmp" => {
+            cfg.tmp_dir = None;
+            cfg.tmp_mode.clone_from(&args[*i + 1]);
+            *i += 2;
+        }
+        "--shm-dir" => {
+            set_dir_override(&mut cfg.shm_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            cfg.shm_mode = if cfg.shm_dir.is_some() {
+                "dir".into()
+            } else {
+                "sandboxed".into()
+            };
+        }
+        "--tmp-dir" => {
+            set_dir_override(&mut cfg.tmp_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            cfg.tmp_mode = if cfg.tmp_dir.is_some() {
+                "dir".into()
+            } else {
+                "sandboxed".into()
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    if parse_runtime_dir_arg(cfg, args, i) {
+        return true;
+    }
     let has_next = *i + 1 < args.len();
     match args[*i].as_str() {
         "--dbus" => {
@@ -2321,14 +2392,6 @@ fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
             cfg.flags &= !CFG_SHARE_IPC;
             *i += 1;
         }
-        "--shm" if has_next => {
-            cfg.shm_mode.clone_from(&args[*i + 1]);
-            *i += 2;
-        }
-        "--tmp" if has_next => {
-            cfg.tmp_mode.clone_from(&args[*i + 1]);
-            *i += 2;
-        }
         "--portals" => {
             cfg.flags |= CFG_PORTALS;
             *i += 1;
@@ -2347,14 +2410,6 @@ fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
         }
         "--no-tmpfs" => {
             cfg.flags &= !CFG_TMPFS;
-            *i += 1;
-        }
-        "--scope" => {
-            cfg.flags |= CFG_SCOPE;
-            *i += 1;
-        }
-        "--no-scope" => {
-            cfg.flags &= !CFG_SCOPE;
             *i += 1;
         }
         "--share-pid" => {
@@ -2376,6 +2431,12 @@ fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
         _ => return false,
     }
     true
+}
+
+fn set_dir_override(slot: &mut Option<PathBuf>, raw: &str, allowed_env: &[String], i: &mut usize) {
+    let expanded = expand_env_path(raw.trim(), allowed_env);
+    *slot = (!expanded.is_empty()).then(|| PathBuf::from(expanded));
+    *i += 2;
 }
 
 fn parse_bind_arg(
@@ -2716,7 +2777,11 @@ fn validate_subsystem_modes(cfg: &SandboxConfig) {
         &cfg.wayland_mode,
         &["sandboxed", "passthrough", "off"],
     );
-    check_mode("x11", &cfg.x11_mode, &["sandboxed", "passthrough", "off"]);
+    check_mode(
+        "x11",
+        &cfg.x11_mode,
+        &["sandboxed", "passthrough", "dir", "off"],
+    );
     check_mode(
         "pulse",
         &cfg.pulse_mode,
@@ -2728,8 +2793,25 @@ fn validate_subsystem_modes(cfg: &SandboxConfig) {
         &["sandboxed", "passthrough", "off"],
     );
     check_mode("dbus", &cfg.dbus_mode, &["sandboxed", "passthrough", "off"]);
-    check_mode("shm", &cfg.shm_mode, &["sandboxed", "passthrough"]);
-    check_mode("tmp", &cfg.tmp_mode, &["sandboxed", "passthrough"]);
+    check_mode(
+        "shm",
+        &cfg.shm_mode,
+        &["sandboxed", "tmpfs", "passthrough", "dir"],
+    );
+    check_mode(
+        "tmp",
+        &cfg.tmp_mode,
+        &["sandboxed", "tmpfs", "passthrough", "dir"],
+    );
+    if cfg.x11_mode == "dir" && cfg.x11_dir.is_none() {
+        fail_exit("x11 == \"dir\" requires --x11-dir <PATH>");
+    }
+    if cfg.shm_mode == "dir" && cfg.shm_dir.is_none() {
+        fail_exit("shm == \"dir\" requires --shm-dir <PATH>");
+    }
+    if cfg.tmp_mode == "dir" && cfg.tmp_dir.is_none() {
+        fail_exit("tmp == \"dir\" requires --tmp-dir <PATH>");
+    }
     check_mode(
         "seccomp.notify_settings.urgency",
         &cfg.seccomp_notify_settings.urgency,
@@ -2910,8 +2992,34 @@ fn validate_required_binaries(cfg: &SandboxConfig) {
             require_binary(&cfg.gdbus_bin, "gdbus");
         }
     }
-    if cfg.x11_mode == "sandboxed" {
+    if cfg.x11_mode == "dir" {
+        if let Some(ref xdir) = cfg.x11_dir
+            && !xdir.is_dir()
+        {
+            fail_exit(&format!(
+                "--x11-dir '{}' does not exist or is not a directory",
+                xdir.display()
+            ));
+        }
+    } else if cfg.x11_mode == "sandboxed" {
         require_binary(&cfg.xwayland_satellite_bin, "xwayland-satellite");
+    }
+    for (mode, flag, dir_opt) in [
+        (&cfg.shm_mode, "--shm-dir", &cfg.shm_dir),
+        (&cfg.tmp_mode, "--tmp-dir", &cfg.tmp_dir),
+    ] {
+        if mode == "dir"
+            && let Some(dir) = dir_opt
+        {
+            if let Err(err) = fs::create_dir_all(dir)
+                && !dir.is_dir()
+            {
+                fail_exit(&format!("{flag} '{}' failed: {err}", dir.display()));
+            }
+            if !dir.is_dir() {
+                fail_exit(&format!("{flag} '{}' is not a directory", dir.display()));
+            }
+        }
     }
     if cfg.dbus_mode == "sandboxed" || (cfg.flags & CFG_SYSTEM_DBUS) != 0 {
         require_binary(&cfg.dbus_proxy_bin, "xdg-dbus-proxy");
@@ -2925,10 +3033,8 @@ fn validate_required_binaries(cfg: &SandboxConfig) {
     if cfg.webcam == WebcamMode::Portal {
         require_binary(&cfg.pw_v4l2_bin, "pw-v4l2");
     }
-    if (cfg.flags & CFG_SCOPE) != 0 {
-        require_binary(&cfg.app2unit_bin, "app2unit");
-        require_binary(&cfg.systemctl_bin, "systemctl");
-    }
+    require_binary(&cfg.app2unit_bin, "app2unit");
+    require_binary(&cfg.systemctl_bin, "systemctl");
     if (cfg.flags & CFG_SECCOMP) != 0
         && (cfg.syscalls_file.as_os_str().is_empty() || !cfg.syscalls_file.is_file())
     {
@@ -4380,7 +4486,9 @@ fn collect_subsystem_env_rules(
         }
         _ => rules.push(("WAYLAND_DISPLAY", None)),
     }
-    if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
+    if cfg.x11_mode == "dir" {
+        rules.push(("DISPLAY", Some(":0".into())));
+    } else if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
         let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
         rules.push(("DISPLAY", Some(disp)));
     } else if cfg.x11_mode == "sandboxed" {
@@ -4736,7 +4844,8 @@ fn print_help_and_exit() -> ! {
         "  --clipboard-notify-portal / --no-clipboard-notify-portal     Toggle portal-unlocked notify\n",
         "  --clipboard-notify-combo / --no-clipboard-notify-combo       Toggle combo-unlocked notify\n",
         "  --clipboard-notify-self / --no-clipboard-notify-self         Toggle self-paste notify\n",
-        "  --x11 <MODE> / --no-x11           X11: sandboxed | passthrough | off\n",
+        "  --x11 <MODE> / --no-x11           X11: sandboxed | passthrough | dir | off\n",
+        "  --x11-dir <PATH>                  Host X11 socket dir (.X11-unix) for x11=dir\n",
         "  --webcam <MODE>                   Webcam: auto | portal | off | <nodes>\n",
         "  --dbus <MODE> / --no-dbus         Session D-Bus: sandboxed | passthrough | off\n",
         "  --dbus-talk/own/see/call <V>      Session D-Bus filter rules (--dbus-arg <ARG>)\n",
@@ -4746,11 +4855,11 @@ fn print_help_and_exit() -> ! {
         "  --share-ipc / --unshare-ipc       Share or isolate host IPC namespace\n",
         "  --share-pid / --unshare-pid       Share or isolate host PID namespace\n",
         "  --tmpfs / --no-tmpfs              Toggle ephemeral runtime home cleaned up on exit\n",
-        "  --scope / --no-scope              Toggle app2unit systemd scope migration\n",
         "  --portals / --no-portals          Toggle XDG portals\n",
         "  --flatpak-info                    Mount /.flatpak-info metadata\n",
         "  --flatpak-portal / --no-flatpak-portal Toggle Flatpak sub-sandbox portal\n",
-        "  --shm <MODE> / --tmp <MODE>       sandboxed | passthrough\n",
+        "  --shm <MODE> / --tmp <MODE>       sandboxed | tmpfs | passthrough | dir\n",
+        "  --shm-dir <PATH> / --tmp-dir <P>  Host directory for shm=dir or tmp=dir\n",
         "  --ro / --rw / --dev <PATH>        Bind mounts (accepts SRC:DST); --mkdir <PATH>\n",
         "  --fhs-env <SPEC.json>             Host-side buildFHSEnv spec JSON path\n",
         "  --inside-init <CMD>               Shell command run inside sandbox before exec\n",
@@ -5101,7 +5210,12 @@ fn add_audio_display_binds(
         }
     }
 
-    if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
+    if cfg.x11_mode == "dir"
+        && let Some(ref xdir) = cfg.x11_dir
+    {
+        cmd.arg("--ro-bind").arg(xdir).arg("/tmp/.X11-unix");
+        cmd.arg("--setenv").arg("DISPLAY").arg(":0");
+    } else if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
         cmd.arg("--ro-bind")
             .arg("/tmp/.X11-unix")
             .arg("/tmp/.X11-unix");
@@ -5164,21 +5278,65 @@ fn add_gamepad_binds(cmd: &mut Command, cfg: &SandboxConfig) {
     }
 }
 
+enum RuntimeDirBind {
+    Host,
+    Tmpfs,
+    Dir(PathBuf),
+}
+
+fn resolve_runtime_dir_bind(
+    custom: Option<&Path>,
+    mode: &str,
+    sandbox_runtime: &Path,
+    subdir: &str,
+) -> RuntimeDirBind {
+    match mode {
+        "passthrough" => RuntimeDirBind::Host,
+        "tmpfs" => RuntimeDirBind::Tmpfs,
+        "dir" => custom.map_or_else(
+            || RuntimeDirBind::Dir(sandbox_runtime.join(subdir)),
+            |dir| RuntimeDirBind::Dir(dir.to_path_buf()),
+        ),
+        _ => RuntimeDirBind::Dir(sandbox_runtime.join(subdir)),
+    }
+}
+
+fn bind_runtime_dir_mount(cmd: &mut Command, bind: RuntimeDirBind, target: &str) {
+    match bind {
+        RuntimeDirBind::Host => {
+            cmd.arg("--bind-try").arg(target).arg(target);
+        }
+        RuntimeDirBind::Tmpfs => {
+            cmd.arg("--tmpfs").arg(target);
+        }
+        RuntimeDirBind::Dir(dir) => {
+            let _ = fs::create_dir_all(&dir);
+            cmd.arg("--bind-try").arg(&dir).arg(target);
+        }
+    }
+}
+
 fn add_shared_runtime_binds(cmd: &mut Command, cfg: &SandboxConfig, sandbox_runtime: &Path) {
-    if cfg.shm_mode == "passthrough" {
-        cmd.arg("--bind-try").arg("/dev/shm").arg("/dev/shm");
-    } else {
-        let shm_dir = sandbox_runtime.join("shm");
-        let _ = fs::create_dir_all(&shm_dir);
-        cmd.arg("--bind-try").arg(&shm_dir).arg("/dev/shm");
-    }
-    if cfg.tmp_mode == "passthrough" {
-        cmd.arg("--bind-try").arg("/tmp").arg("/tmp");
-    } else {
-        let tmp_dir = sandbox_runtime.join("tmp");
-        let _ = fs::create_dir_all(&tmp_dir);
-        cmd.arg("--bind-try").arg(&tmp_dir).arg("/tmp");
-    }
+    bind_runtime_dir_mount(
+        cmd,
+        resolve_runtime_dir_bind(
+            cfg.shm_dir.as_deref(),
+            &cfg.shm_mode,
+            sandbox_runtime,
+            "shm",
+        ),
+        "/dev/shm",
+    );
+    bind_runtime_dir_mount(
+        cmd,
+        resolve_runtime_dir_bind(
+            cfg.tmp_dir.as_deref(),
+            &cfg.tmp_mode,
+            sandbox_runtime,
+            "tmp",
+        ),
+        "/tmp",
+    );
 }
 
 fn add_session_dbus_binds(
@@ -5507,14 +5665,9 @@ fn add_bwrap_executor_args(
         .arg("--ready-pipe")
         .arg(format!("{runtime}/ready_pipe"))
         .arg("--token")
-        .arg(auth_token_hex);
-
-    if (cfg.flags & CFG_SCOPE) != 0 {
-        cmd.arg("--migrator-socket")
-            .arg(format!("{runtime}/migrator.sock"));
-    } else {
-        cmd.arg("--no-scope");
-    }
+        .arg(auth_token_hex)
+        .arg("--migrator-socket")
+        .arg(format!("{runtime}/migrator.sock"));
 
     if has_seccomp {
         cmd.arg("--seccomp-socket")
@@ -5561,9 +5714,6 @@ struct BwrapLaunchOpts {
 
 fn add_bwrap_ns_and_user_args(cmd: &mut Command, cfg: &SandboxConfig) {
     let disable_userns = (cfg.flags & CFG_FLATPAK_PORTAL) != 0 && !seccomp_allows_userns(cfg);
-    if (cfg.flags & CFG_SCOPE) == 0 {
-        cmd.arg("--die-with-parent");
-    }
     if let Some(uid) = cfg.custom_uid {
         cmd.arg("--unshare-user").arg("--uid").arg(uid.to_string());
         if let Some(gid) = cfg.custom_gid {
@@ -5683,16 +5833,12 @@ fn build_bwrap_command(
 // Helpers, Bridges, D-Bus Proxies, Way-Secure, Pasta
 // ---------------------------------------------------------------------------
 
-fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path, no_scope: bool) -> Option<Child> {
+fn spawn_host_bridge(bin: &Path, args: &[&str], host_sock: &Path) -> Option<Child> {
     let mut cmd = Command::new(bin);
     cmd.args(args).arg("-s").arg(host_sock);
-    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
-        cmd.pre_exec(move || {
+        cmd.pre_exec(|| {
             restore_child_signals_pre_exec();
-            if no_scope {
-                prctl(1, pdeath, 0, 0, 0);
-            }
             Ok(())
         });
     }
@@ -5703,7 +5849,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
     if cfg.network == "passthrough" {
         return Vec::new();
     }
-    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let mut children = Vec::new();
     let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
 
@@ -5720,7 +5865,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     &cfg.rust_bridge_bin,
                     &["-r", "pass", "--address", &addr_spec],
                     &host_sock,
-                    no_scope,
                 ) {
                     children.push(c);
                 }
@@ -5752,7 +5896,6 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     &cfg.rust_bridge_bin,
                     &["-r", "listen", "--address", &addr_spec],
                     &host_sock,
-                    no_scope,
                 ) {
                     children.push(c);
                 }
@@ -5771,13 +5914,16 @@ impl SandboxConfig {
             wayland_mode: parent.wayland_mode.clone(),
             clipboard_filter: parent.clipboard_filter.clone(),
             x11_mode: parent.x11_mode.clone(),
+            x11_dir: parent.x11_dir.clone(),
             pulse_mode: parent.pulse_mode.clone(),
             pipewire_mode: parent.pipewire_mode.clone(),
             microphone: parent.microphone,
             stream_audio: parent.stream_audio,
             dbus_mode: parent.dbus_mode.clone(),
             shm_mode: parent.shm_mode.clone(),
+            shm_dir: parent.shm_dir.clone(),
             tmp_mode: parent.tmp_mode.clone(),
+            tmp_dir: parent.tmp_dir.clone(),
             bridges: Vec::new(),
             subsystems: 0,
             flags: CFG_HELPER_REQ | (parent.flags & CFG_VERBOSE),
@@ -8193,14 +8339,10 @@ fn spawn_dbus_proxy_bwrap(
     sandbox_marker: &Path,
     extra_rules: &[String],
 ) -> Option<DbusProxyHandle> {
-    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let _ = fs::remove_file(proxy_sock);
     let (sync_r, sync_w) = create_cloexec_pipe();
     let sync_w_fd = sync_w.as_raw_fd();
     let mut proxy_cmd = Command::new(&cfg.bwrap_bin);
-    if no_scope {
-        proxy_cmd.arg("--die-with-parent");
-    }
     proxy_cmd
         .args(["--ro-bind", "/etc", "/etc"])
         .args(["--ro-bind", "/nix/store", "/nix/store"])
@@ -8226,13 +8368,9 @@ fn spawn_dbus_proxy_bwrap(
     if (cfg.flags & CFG_VERBOSE) == 0 {
         proxy_cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
         proxy_cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
-            if no_scope {
-                prctl(1, pdeath, 0, 0, 0);
-            }
             let _ = fcntl(sync_w_fd, F_SETFD, 0);
             Ok(())
         });
@@ -8349,20 +8487,15 @@ fn start_pasta(cfg: &SandboxConfig, child_pid: u32) -> Option<Child> {
     if cfg.network != "sandboxed" {
         return None;
     }
-    let no_scope = (cfg.flags & CFG_SCOPE) == 0;
     let mut cmd = Command::new(&cfg.pasta_bin);
     if (cfg.flags & CFG_VERBOSE) == 0 {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
     cmd.args(&cfg.pasta_args);
     cmd.arg(child_pid.to_string());
-    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
     unsafe {
-        cmd.pre_exec(move || {
+        cmd.pre_exec(|| {
             restore_child_signals_pre_exec();
-            if no_scope {
-                prctl(1, pdeath, 0, 0, 0);
-            }
             Ok(())
         });
     }
@@ -8470,16 +8603,8 @@ fn stop_systemd_scope(systemctl_bin: &Path, scope: &str) -> bool {
 
 fn resolve_verified_scope_cgroup(scope: &str) -> Option<PathBuf> {
     let candidate = env::var("MY_CGROUP").ok().map(PathBuf::from).or_else(|| {
-        let content = fs::read_to_string("/proc/self/cgroup").ok()?;
-        let line = content.lines().next().unwrap_or("");
-        let mut rel = line.strip_prefix("0::").unwrap_or(line).trim();
-        while let Some(parent) = rel.strip_suffix("/helpers") {
-            rel = parent;
-        }
-        while let Some(parent) = rel.strip_suffix("/inside") {
-            rel = parent;
-        }
-        (!rel.is_empty() && rel != "/").then(|| PathBuf::from(format!("/sys/fs/cgroup{rel}")))
+        let rel = read_self_scope_rel_path()?;
+        Some(PathBuf::from(format!("/sys/fs/cgroup{rel}")))
     })?;
     if candidate.starts_with("/sys/fs/cgroup/")
         && candidate.file_name().and_then(|n| n.to_str()) == Some(scope)
@@ -8511,32 +8636,29 @@ fn cleanup_session(
     if let Some(mut wp) = helpers.wayland_proxy.take() {
         wp.shutdown();
     }
-    let scope = resolve_scope_name(cfg);
-    if scope.is_none() {
-        for p in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(pid_i32) = i32::try_from(p.child.id()) {
-                unsafe {
-                    kill(-pid_i32, 15);
-                    kill(pid_i32, 15);
-                }
+    for p in [&mut helpers.dbus_proxy, &mut helpers.system_dbus_proxy]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(pid_i32) = i32::try_from(p.child.id()) {
+            unsafe {
+                kill(-pid_i32, 15);
+                kill(pid_i32, 15);
             }
-            let _ = p.child.kill();
-            let _ = p.child.wait();
         }
-        for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
-            .into_iter()
-            .flatten()
-            .chain(&mut helpers.bridges)
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+    }
+    for c in [&mut helpers.singbox_bridge, &mut helpers.pasta]
+        .into_iter()
+        .flatten()
+        .chain(&mut helpers.bridges)
+    {
+        let _ = c.kill();
+        let _ = c.wait();
     }
     cleanup_runtime_artifacts(&RuntimeCleanupSpec::from_session(cfg, paths));
-    if let Some(scope) = scope {
+    if let Some(scope) = resolve_scope_name(cfg) {
         let _ = stop_systemd_scope(&cfg.systemctl_bin, &scope);
     }
 }
@@ -8687,7 +8809,7 @@ struct MonitorContext<'a> {
     migrator_fd: i32,
     sig_fd: i32,
     watchdog_fd: i32,
-    migrator_listener: Option<&'a UnixListener>,
+    migrator_listener: &'a UnixListener,
     procs_path: &'a Path,
 }
 
@@ -9139,12 +9261,7 @@ fn read_signal_from_fd(sig_fd: RawFd) -> Option<i32> {
     i32::try_from(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])).ok()
 }
 
-fn wait_for_child_or_signal(
-    child: &mut Child,
-    sig_fd: i32,
-    watchdog_fd: i32,
-    kill_child_on_sig: bool,
-) -> ChildWaitOutcome {
+fn wait_for_child_or_signal(child: &mut Child, sig_fd: i32, watchdog_fd: i32) -> ChildWaitOutcome {
     if sig_fd < 0 && watchdog_fd < 0 {
         return ChildWaitOutcome::Exited(child.wait().map_or(1, |s| s.code().unwrap_or(1)));
     }
@@ -9184,17 +9301,9 @@ fn wait_for_child_or_signal(
         }
         if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
             let sig = read_signal_from_fd(sig_fd).unwrap_or(SIGTERM);
-            if kill_child_on_sig {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
             break ChildWaitOutcome::Signal(sig);
         }
         if watchdog_fd >= 0 && pfds[2].revents != 0 {
-            if kill_child_on_sig {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
             break ChildWaitOutcome::WatchdogDied;
         }
         if pfds[0].revents != 0 {
@@ -9228,9 +9337,8 @@ fn process_epoll_events(
         if fd == ctx.child_fd {
             return Some(MonitorExit::Normal);
         }
-        if ctx.migrator_fd >= 0 && fd == ctx.migrator_fd {
-            if let Some(l) = ctx.migrator_listener
-                && let Some(pid) = handle_migration(l, Some(ctx.procs_path))
+        if fd == ctx.migrator_fd {
+            if let Some(pid) = handle_migration(ctx.migrator_listener, Some(ctx.procs_path))
                 && let Some(pfd) = pidfd_open(pid)
             {
                 if ctx.epoll.add(pfd) {
@@ -9264,14 +9372,14 @@ struct ScopeMonitorArgs<'a> {
     portal: Option<FlatpakPortalHandle>,
     watchdog: Option<WatchdogHandle>,
     child: &'a mut Child,
-    migrator_listener: Option<&'a UnixListener>,
+    migrator_listener: &'a UnixListener,
     initial_seen: bool,
 }
 
 fn monitor_cgroup_until_exit(
     cgroup_path: &str,
     child: &Child,
-    migrator_listener: Option<&UnixListener>,
+    migrator_listener: &UnixListener,
     mut has_seen_apps: bool,
     sig_fd: i32,
     watchdog_fd: i32,
@@ -9299,7 +9407,7 @@ fn monitor_cgroup_until_exit(
     if child_fd >= 0 {
         epoll.add(child_fd);
     }
-    let migrator_fd = migrator_listener.map_or(-1, AsRawFd::as_raw_fd);
+    let migrator_fd = migrator_listener.as_raw_fd();
     if migrator_fd >= 0 {
         epoll.add(migrator_fd);
     }
@@ -9325,7 +9433,7 @@ fn monitor_cgroup_until_exit(
 
     loop {
         let inside_pids = read_pids_from_file(&procs_path);
-        if (has_seen_apps || migrator_listener.is_some()) && inside_pids.is_empty() {
+        if inside_pids.is_empty() && has_seen_apps {
             break;
         }
         for &pid in &inside_pids {
@@ -9366,7 +9474,6 @@ fn monitor_scope_and_cleanup(
     sig_fd: i32,
 ) -> ! {
     let watchdog_fd = watchdog_fd_raw(args.watchdog.as_ref());
-    let unscoped = resolve_scope_name(cfg).is_none();
 
     let exit_action = if let Ok(cgroup_path) = env::var("MY_CGROUP")
         && let Some(reason) = monitor_cgroup_until_exit(
@@ -9377,7 +9484,7 @@ fn monitor_scope_and_cleanup(
             sig_fd,
             watchdog_fd,
         ) {
-        let action = match reason {
+        match reason {
             MonitorExit::Normal => SessionExit::Code(0),
             MonitorExit::Signal(sig) => SessionExit::Code(128 + sig),
             MonitorExit::WatchdogDied => {
@@ -9387,14 +9494,9 @@ fn monitor_scope_and_cleanup(
                     .map_or(WatchdogExit::Unknown, WatchdogHandle::reap_status);
                 SessionExit::Watchdog(status)
             }
-        };
-        if unscoped {
-            let _ = args.child.kill();
-            let _ = args.child.wait();
         }
-        action
     } else {
-        match wait_for_child_or_signal(args.child, sig_fd, watchdog_fd, unscoped) {
+        match wait_for_child_or_signal(args.child, sig_fd, watchdog_fd) {
             ChildWaitOutcome::Exited(status) => {
                 SessionExit::Code(if status >= 128 { status } else { 0 })
             }
@@ -9788,17 +9890,21 @@ fn sandbox_mount_pairs(ctx: &PortalContext) -> Vec<(String, String)> {
     let home = env::var("HOME").unwrap_or_else(|_| "/home/user".into());
     let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
     let mut pairs = Vec::new();
-    if ctx.cfg.tmp_mode != "passthrough" {
-        pairs.push((
-            ctx.paths.runtime.join("tmp").to_string_lossy().into_owned(),
-            "/tmp".into(),
-        ));
+    if let RuntimeDirBind::Dir(tmp_dir) = resolve_runtime_dir_bind(
+        ctx.cfg.tmp_dir.as_deref(),
+        &ctx.cfg.tmp_mode,
+        &ctx.paths.runtime,
+        "tmp",
+    ) {
+        pairs.push((tmp_dir.to_string_lossy().into_owned(), "/tmp".into()));
     }
-    if ctx.cfg.shm_mode != "passthrough" {
-        pairs.push((
-            ctx.paths.runtime.join("shm").to_string_lossy().into_owned(),
-            "/dev/shm".into(),
-        ));
+    if let RuntimeDirBind::Dir(shm_dir) = resolve_runtime_dir_bind(
+        ctx.cfg.shm_dir.as_deref(),
+        &ctx.cfg.shm_mode,
+        &ctx.paths.runtime,
+        "shm",
+    ) {
+        pairs.push((shm_dir.to_string_lossy().into_owned(), "/dev/shm".into()));
     }
     pairs.push((ctx.paths.runtime.to_string_lossy().into_owned(), runtime));
     pairs.push((ctx.paths.home.to_string_lossy().into_owned(), home));
@@ -10119,12 +10225,16 @@ fn add_portal_isolated_sandbox_binds(
     cmd.arg("--dir").arg(runtime);
     cmd.arg("--tmpfs").arg("/tmp");
     if (req.sandbox_flags & FLATPAK_SANDBOX_SHARE_SHM) != 0 {
-        if ctx.cfg.shm_mode == "passthrough" {
-            cmd.arg("--bind-try").arg("/dev/shm").arg("/dev/shm");
-        } else {
-            let shm_dir = ctx.paths.runtime.join("shm");
-            cmd.arg("--bind-try").arg(&shm_dir).arg("/dev/shm");
-        }
+        bind_runtime_dir_mount(
+            cmd,
+            resolve_runtime_dir_bind(
+                ctx.cfg.shm_dir.as_deref(),
+                &ctx.cfg.shm_mode,
+                &ctx.paths.runtime,
+                "shm",
+            ),
+            "/dev/shm",
+        );
     }
     if (req.sandbox_flags & FLATPAK_SANDBOX_SHARE_DISPLAY) != 0 {
         if ctx.cfg.wayland_mode == "sandboxed" {
@@ -10138,7 +10248,11 @@ fn add_portal_isolated_sandbox_binds(
             let ws = format!("{runtime}/{wd}");
             cmd.arg("--ro-bind-try").arg(&ws).arg(&ws);
         }
-        if ctx.cfg.x11_mode == "passthrough" {
+        if ctx.cfg.x11_mode == "dir"
+            && let Some(ref xdir) = ctx.cfg.x11_dir
+        {
+            cmd.arg("--ro-bind-try").arg(xdir).arg("/tmp/.X11-unix");
+        } else if ctx.cfg.x11_mode == "passthrough" {
             cmd.arg("--ro-bind-try")
                 .arg("/tmp/.X11-unix")
                 .arg("/tmp/.X11-unix");
@@ -10607,9 +10721,6 @@ fn prepare_portal_bwrap(
     if (ctx.cfg.flags & CFG_VERBOSE) == 0 {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
-    if (ctx.cfg.flags & CFG_SCOPE) == 0 {
-        cmd.arg("--die-with-parent");
-    }
     cmd.arg("--block-fd").arg(alloc_high_fd(
         block_r.as_raw_fd(),
         &mut high_next,
@@ -10739,9 +10850,6 @@ fn spawn_portal_bwrap(
             || ((ctx.cfg.flags & CFG_SHARE_PID) != 0
                 && (req.flags & FLATPAK_SPAWN_EXPOSE_PIDS) == 0));
 
-    let no_scope = (ctx.cfg.flags & CFG_SCOPE) == 0;
-    let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
-
     unsafe {
         setup.cmd.pre_exec(move || {
             restore_child_signals_pre_exec();
@@ -10758,9 +10866,6 @@ fn spawn_portal_bwrap(
             let _ = safe_dup2_pairs(&child_fd_pairs, next_scratch)?;
             if use_landlock {
                 apply_landlock_signal_scoping();
-            }
-            if no_scope {
-                prctl(1, pdeath, 0, 0, 0);
             }
             Ok(())
         });
@@ -11007,20 +11112,6 @@ fn run_portal_loop(listener: &UnixListener, stop_raw: i32, ctx: &PortalContext) 
             }
         }
     }
-
-    if (ctx.cfg.flags & CFG_SCOPE) == 0 {
-        let rem_pids: Vec<u32> = children.keys().copied().collect();
-        for pid in rem_pids {
-            remove_portal_child(
-                pid,
-                &epoll,
-                &mut children,
-                &mut pidfd_to_pid,
-                &mut client_to_pid,
-                true,
-            );
-        }
-    }
 }
 
 fn start_flatpak_portal(
@@ -11247,14 +11338,9 @@ fn spawn_initial_helpers(cfg: &SandboxConfig, paths: &SandboxPaths) -> HelperPro
         let mut bridge_cmd = Command::new(&cfg.rust_bridge_bin);
         bridge_cmd.args(["-r", "pass", "--address", "127.0.0.1:[1919,2121]", "-s"]);
         bridge_cmd.arg(&sb_bridge_sock);
-        let no_scope = (cfg.flags & CFG_SCOPE) == 0;
-        let pdeath = u64::try_from(SIGKILL).unwrap_or(9);
         unsafe {
-            bridge_cmd.pre_exec(move || {
+            bridge_cmd.pre_exec(|| {
                 restore_child_signals_pre_exec();
-                if no_scope {
-                    prctl(1, pdeath, 0, 0, 0);
-                }
                 Ok(())
             });
         }
@@ -11329,66 +11415,51 @@ fn systemd_unescape(s: &str) -> String {
     out
 }
 
+fn read_self_scope_rel_path() -> Option<String> {
+    let cgroup_content = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let line = cgroup_content.lines().next().unwrap_or("");
+    let mut rel = line.strip_prefix("0::").unwrap_or(line).trim();
+    while let Some(parent) = rel.strip_suffix("/helpers") {
+        rel = parent;
+    }
+    while let Some(parent) = rel.strip_suffix("/inside") {
+        rel = parent;
+    }
+    (!rel.is_empty() && rel != "/").then(|| rel.to_string())
+}
+
 fn scope_matches_app(scope_str: &str, cfg: &SandboxConfig) -> bool {
     systemd_unescape(scope_str).contains(&cfg.app_id)
 }
 
 fn resolve_scope_name(cfg: &SandboxConfig) -> Option<String> {
-    if (cfg.flags & CFG_SCOPE) == 0 {
-        return None;
-    }
     if let Ok(scope) = env::var("MY_SCOPE")
         && scope_matches_app(&scope, cfg)
     {
         return Some(scope);
     }
-    let cgroup_content = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let line = cgroup_content.lines().next().unwrap_or("");
-    let mut rel_path = line.strip_prefix("0::").unwrap_or(line).trim();
-    while let Some(parent) = rel_path.strip_suffix("/helpers") {
-        rel_path = parent;
-    }
-    while let Some(parent) = rel_path.strip_suffix("/inside") {
-        rel_path = parent;
-    }
-    let scope = Path::new(rel_path).file_name()?.to_str()?;
+    let rel_path = read_self_scope_rel_path()?;
+    let scope = Path::new(&rel_path).file_name()?.to_str()?;
     scope_matches_app(scope, cfg).then(|| scope.to_string())
 }
 
 fn ensure_app2unit_scope(cfg: &SandboxConfig) {
-    if (cfg.flags & CFG_SCOPE) == 0 || cfg.app_id.is_empty() {
-        return;
-    }
-    let Ok(cgroup_content) = fs::read_to_string("/proc/self/cgroup") else {
-        return;
-    };
-    let line = cgroup_content.lines().next().unwrap_or("");
-    let mut rel_path = line.strip_prefix("0::").unwrap_or(line).trim();
-    while let Some(parent) = rel_path.strip_suffix("/helpers") {
-        rel_path = parent;
-    }
-    while let Some(parent) = rel_path.strip_suffix("/inside") {
-        rel_path = parent;
-    }
-    if scope_matches_app(rel_path, cfg) {
+    if let Some(rel_path) = read_self_scope_rel_path()
+        && scope_matches_app(&rel_path, cfg)
+    {
         return;
     }
 
     let args: Vec<String> = env::args().collect();
     let current_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(&args[0]));
-    let Ok(c_app2unit) = CString::new(cfg.app2unit_bin.as_os_str().as_bytes()) else {
-        return;
-    };
-    let Ok(c_a) = CString::new("-a") else { return };
-    let Ok(c_app_id) = CString::new(cfg.app_id.as_bytes()) else {
-        return;
-    };
-    let Ok(c_dashdash) = CString::new("--") else {
-        return;
-    };
-    let Ok(c_exe) = CString::new(current_exe.as_os_str().as_bytes()) else {
-        return;
-    };
+    let c_app2unit = CString::new(cfg.app2unit_bin.as_os_str().as_bytes())
+        .unwrap_or_else(|_| fail_exit("invalid app2unit binary path"));
+    let c_a = CString::new("-a").unwrap_or_else(|_| fail_exit("invalid C string"));
+    let c_app_id = CString::new(cfg.app_id.as_bytes())
+        .unwrap_or_else(|_| fail_exit("invalid app_id containing NUL byte"));
+    let c_dashdash = CString::new("--").unwrap_or_else(|_| fail_exit("invalid C string"));
+    let c_exe = CString::new(current_exe.as_os_str().as_bytes())
+        .unwrap_or_else(|_| fail_exit("invalid current executable path"));
 
     let mut c_args = vec![c_app2unit.clone(), c_a, c_app_id.clone(), c_dashdash, c_exe];
     if (cfg.flags & CFG_VERBOSE) != 0
@@ -11411,38 +11482,35 @@ fn ensure_app2unit_scope(cfg: &SandboxConfig) {
     let mut c_ptrs: Vec<*const i8> = c_args.iter().map(|cs| cs.as_ptr()).collect();
     c_ptrs.push(std::ptr::null());
     unsafe { execvp(c_app2unit.as_ptr(), c_ptrs.as_ptr()) };
+    fail_exit(&format!(
+        "failed to execute app2unit '{}': {}",
+        cfg.app2unit_bin.display(),
+        std::io::Error::last_os_error()
+    ));
 }
 
 fn setup_cgroup_and_scope(cfg: &SandboxConfig) {
-    if (cfg.flags & CFG_SCOPE) == 0 {
+    if let (Ok(cg), Ok(sc)) = (env::var("MY_CGROUP"), env::var("MY_SCOPE"))
+        && scope_matches_app(&sc, cfg)
+        && Path::new(&cg).is_dir()
+    {
         return;
     }
-    if env::var("MY_CGROUP").is_ok() && env::var("MY_SCOPE").is_ok() {
-        return;
-    }
-    let Ok(cgroup_content) = fs::read_to_string("/proc/self/cgroup") else {
-        return;
+    let Some(rel_path) = read_self_scope_rel_path().filter(|p| scope_matches_app(p, cfg)) else {
+        fail_exit(&format!(
+            "sb-run requires a systemd .scope matching '{}'",
+            cfg.app_id
+        ));
     };
-    let line = cgroup_content.lines().next().unwrap_or("");
-    let mut rel_path = line.strip_prefix("0::").unwrap_or(line).trim();
-    if rel_path.is_empty() || rel_path == "/" {
-        return;
-    }
-    while let Some(parent) = rel_path.strip_suffix("/helpers") {
-        rel_path = parent;
-    }
-    while let Some(parent) = rel_path.strip_suffix("/inside") {
-        rel_path = parent;
-    }
-    if !scope_matches_app(rel_path, cfg) {
-        return;
-    }
 
     let cgroup_path = PathBuf::from(format!("/sys/fs/cgroup{rel_path}"));
     let scope_name = cgroup_path
         .file_name()
         .and_then(|n| n.to_str())
-        .map(String::from);
+        .map_or_else(
+            || fail_exit("invalid systemd .scope cgroup path"),
+            String::from,
+        );
 
     let helpers_dir = cgroup_path.join("helpers");
     let inside_dir = cgroup_path.join("inside");
@@ -11468,9 +11536,7 @@ fn setup_cgroup_and_scope(cfg: &SandboxConfig) {
 
     unsafe {
         env::set_var("MY_CGROUP", &cgroup_path);
-        if let Some(ref sc) = scope_name {
-            env::set_var("MY_SCOPE", sc);
-        }
+        env::set_var("MY_SCOPE", &scope_name);
     }
 }
 
@@ -11653,21 +11719,17 @@ fn spawn_bwrap_session(
     Ok((child, runner_pid))
 }
 
-fn setup_migrator_and_handle_initial(runtime: &Path, cfg: &SandboxConfig) -> Option<UnixListener> {
-    if (cfg.flags & CFG_SCOPE) == 0 {
-        return None;
-    }
+fn setup_migrator_and_handle_initial(runtime: &Path) -> UnixListener {
     let migrator_sock = runtime.join("migrator.sock");
     let _ = fs::remove_file(&migrator_sock);
-    let listener = UnixListener::bind(&migrator_sock).ok();
-    if let Some(ref l) = listener {
-        let _ = l.set_nonblocking(true);
-    }
+    let listener = UnixListener::bind(&migrator_sock)
+        .unwrap_or_else(|e| fail_exit(&format!("failed to bind migrator socket: {e}")));
+    let _ = listener.set_nonblocking(true);
     listener
 }
 
 fn migrate_first_process(
-    listener: Option<&UnixListener>,
+    listener: &UnixListener,
     sig_fd: i32,
     stop_fd: i32,
     child_pfd: i32,
@@ -11676,62 +11738,59 @@ fn migrate_first_process(
     let inside_procs = env::var("MY_CGROUP")
         .ok()
         .map(|cg| PathBuf::from(format!("{cg}/inside/cgroup.procs")));
-    if let Some(l) = listener {
-        let mut pfds = [
-            PollFd {
-                fd: l.as_raw_fd(),
-                events: POLLIN,
-                revents: 0,
-            },
-            PollFd {
-                fd: sig_fd,
-                events: POLLIN,
-                revents: 0,
-            },
-            PollFd {
-                fd: stop_fd,
-                events: POLLIN,
-                revents: 0,
-            },
-            PollFd {
-                fd: child_pfd,
-                events: POLLIN,
-                revents: 0,
-            },
-            PollFd {
-                fd: watchdog_fd,
-                events: POLLIN,
-                revents: 0,
-            },
-        ];
-        loop {
-            let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
-            if res < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(4) {
-                    continue;
-                }
-                return Ok(false);
+    let mut pfds = [
+        PollFd {
+            fd: listener.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: sig_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: stop_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: child_pfd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: watchdog_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let res = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), -1) };
+        if res < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+                continue;
             }
-            if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
-                return Err(SupervisorInterrupt::Signal(
-                    read_signal_from_fd(sig_fd).unwrap_or(SIGTERM),
-                ));
-            }
-            if watchdog_fd >= 0 && pfds[4].revents != 0 {
-                return Err(SupervisorInterrupt::WatchdogDied);
-            }
-            if stop_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
-                return Ok(false);
-            }
-            if (pfds[0].revents & POLLIN) != 0 {
-                return Ok(handle_migration(l, inside_procs.as_deref()).is_some());
-            }
-            if child_pfd >= 0 && (pfds[3].revents & (POLLIN | 0x0018)) != 0 {
-                return Ok(false);
-            }
+            return Ok(false);
+        }
+        if sig_fd >= 0 && (pfds[1].revents & POLLIN) != 0 {
+            return Err(SupervisorInterrupt::Signal(
+                read_signal_from_fd(sig_fd).unwrap_or(SIGTERM),
+            ));
+        }
+        if watchdog_fd >= 0 && pfds[4].revents != 0 {
+            return Err(SupervisorInterrupt::WatchdogDied);
+        }
+        if stop_fd >= 0 && (pfds[2].revents & POLLIN) != 0 {
+            return Ok(false);
+        }
+        if (pfds[0].revents & POLLIN) != 0 {
+            return Ok(handle_migration(listener, inside_procs.as_deref()).is_some());
+        }
+        if child_pfd >= 0 && (pfds[3].revents & (POLLIN | 0x0018)) != 0 {
+            return Ok(false);
         }
     }
-    Ok(false)
 }
 
 fn init_config(raw_args: &[String]) -> SandboxConfig {
@@ -11855,13 +11914,8 @@ fn teardown_session_resources(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     mut res: SessionResources,
-    kill_child: bool,
     exit_action: SessionExit,
 ) -> ! {
-    if kill_child && resolve_scope_name(cfg).is_none() {
-        let _ = res.child.kill();
-        let _ = res.child.wait();
-    }
     cleanup_session(
         cfg,
         paths,
@@ -11896,7 +11950,7 @@ fn teardown_for_interrupt(
             SessionExit::Watchdog(status)
         }
     };
-    teardown_session_resources(cfg, paths, res, true, exit_action);
+    teardown_session_resources(cfg, paths, res, exit_action);
 }
 
 fn run_commandless_session(
@@ -11906,9 +11960,7 @@ fn run_commandless_session(
     sig_fd: i32,
 ) -> ! {
     let watchdog_fd = watchdog_fd_raw(res.watchdog.as_ref());
-    let unscoped = resolve_scope_name(cfg).is_none();
-    let exit_action = match wait_for_child_or_signal(&mut res.child, sig_fd, watchdog_fd, unscoped)
-    {
+    let exit_action = match wait_for_child_or_signal(&mut res.child, sig_fd, watchdog_fd) {
         ChildWaitOutcome::Exited(status) => SessionExit::Code(if status < 0 { 1 } else { status }),
         ChildWaitOutcome::Signal(sig) => SessionExit::Code(128 + sig),
         ChildWaitOutcome::WatchdogDied => {
@@ -11919,27 +11971,24 @@ fn run_commandless_session(
             SessionExit::Watchdog(status)
         }
     };
-    teardown_session_resources(cfg, paths, res, false, exit_action);
+    teardown_session_resources(cfg, paths, res, exit_action);
 }
 
 fn run_cli_session(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     seccomp_bpf: Option<&[u8]>,
-    migrator_listener: Option<UnixListener>,
+    migrator_listener: UnixListener,
     mut res: SessionResources,
 ) -> ! {
-    let (migrator_stop, migrator_thread) = migrator_listener.map_or((None, None), |l| {
-        let stop_efd = {
-            let raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-            (raw >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(raw) }))
-        };
-        let stop_clone = stop_efd.clone();
-        let handle = thread::spawn(move || {
-            let stop_raw = stop_clone.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-            migrate_first_process(Some(&l), -1, stop_raw, -1, -1)
-        });
-        (stop_efd, Some(handle))
+    let stop_efd = {
+        let raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        (raw >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(raw) }))
+    };
+    let stop_clone = stop_efd.clone();
+    let migrator_thread = thread::spawn(move || {
+        let stop_raw = stop_clone.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        migrate_first_process(&migrator_listener, -1, stop_raw, -1, -1)
     });
     let watchdog_fd = watchdog_fd_raw(res.watchdog.as_ref());
     let wait_res = try_connect_running_sandbox_watched(
@@ -11950,13 +11999,11 @@ fn run_cli_session(
         watchdog_fd,
         false,
     );
-    if let Some(efd) = migrator_stop {
+    if let Some(efd) = stop_efd {
         let val = 1u64.to_ne_bytes();
         let _ = unsafe { write(efd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
     }
-    if let Some(h) = migrator_thread {
-        let _ = h.join();
-    }
+    let _ = migrator_thread.join();
     let exit_action = match wait_res {
         Some(CliWaitResult::Exited(code)) => SessionExit::Code(code),
         Some(CliWaitResult::WatchdogDied) => {
@@ -11980,14 +12027,14 @@ fn run_cli_session(
             }
         }
     };
-    teardown_session_resources(cfg, paths, res, true, exit_action);
+    teardown_session_resources(cfg, paths, res, exit_action);
 }
 
 fn migrate_initial_process(
     cfg: &SandboxConfig,
     paths: &SandboxPaths,
     seccomp_bpf: Option<&[u8]>,
-    migrator_listener: Option<&UnixListener>,
+    migrator_listener: &UnixListener,
     sig_fd: i32,
     child_pid: u32,
     watchdog_fd: i32,
@@ -12018,7 +12065,7 @@ fn run_supervisor_session(
 ) -> ! {
     let watchdog_fd = watchdog_fd_raw(watchdog.as_ref());
     let mut helpers = spawn_initial_helpers(cfg, paths);
-    let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime, cfg);
+    let migrator_listener = setup_migrator_and_handle_initial(&paths.runtime);
 
     let auth_token = create_token_for_app(&cfg.app_id);
     let token_hex = bytes_to_hex(&auth_token);
@@ -12075,7 +12122,7 @@ fn run_supervisor_session(
         cfg,
         paths,
         seccomp_bpf,
-        migrator_listener.as_ref(),
+        &migrator_listener,
         sig_fd,
         res.child.id(),
         watchdog_fd,
@@ -12093,7 +12140,7 @@ fn run_supervisor_session(
             portal: res.portal,
             watchdog: res.watchdog,
             child: &mut res.child,
-            migrator_listener: migrator_listener.as_ref(),
+            migrator_listener: &migrator_listener,
             initial_seen,
         },
         sig_fd,
@@ -12364,5 +12411,40 @@ mod tests {
                 .any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS="))
         );
         assert!(attach_env.iter().any(|e| e == "SB_SANDBOX=test.app"));
+    }
+
+    #[test]
+    fn test_custom_dir_overrides_and_env() {
+        let Ok(parsed) = parse_json(
+            r#"{
+                "x11": "off",
+                "x11_dir": "$XDG_RUNTIME_DIR/steam-x11",
+                "shm": "sandboxed",
+                "shm_dir": "$XDG_RUNTIME_DIR/steam-shm",
+                "tmp": "sandboxed",
+                "tmp_dir": "$XDG_RUNTIME_DIR/steam-tmp",
+                "allowed_env_vars": ["XDG_RUNTIME_DIR"]
+            }"#,
+        ) else {
+            panic!("valid json");
+        };
+        let cfg = SandboxConfig::from_optional_json(Some(&parsed));
+        assert_eq!(cfg.x11_mode, "dir");
+        assert_eq!(cfg.shm_mode, "dir");
+        assert_eq!(cfg.tmp_mode, "dir");
+        assert!(cfg.x11_dir.is_some());
+        assert!(cfg.shm_dir.is_some());
+        assert!(cfg.tmp_dir.is_some());
+        let rt = Path::new("/run/user/1000/.nixpak/test/runtime");
+        assert!(matches!(
+            resolve_runtime_dir_bind(cfg.shm_dir.as_deref(), &cfg.shm_mode, rt, "shm"),
+            RuntimeDirBind::Dir(ref p) if Some(p.as_path()) == cfg.shm_dir.as_deref()
+        ));
+        assert!(matches!(
+            resolve_runtime_dir_bind(cfg.tmp_dir.as_deref(), &cfg.tmp_mode, rt, "tmp"),
+            RuntimeDirBind::Dir(ref p) if Some(p.as_path()) == cfg.tmp_dir.as_deref()
+        ));
+        let attach_env = build_attach_env_vars(&cfg, "/run/user/1000");
+        assert!(attach_env.iter().any(|e| e == "DISPLAY=:0"));
     }
 }

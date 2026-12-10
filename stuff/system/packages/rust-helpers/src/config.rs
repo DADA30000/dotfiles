@@ -69,6 +69,7 @@ pub struct ShortcutPerfDefaults {
 pub struct ShortcutSteamDefaults {
     pub steam_integration: bool,
     pub steam_overlay: bool,
+    pub steam_sandboxed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

@@ -323,20 +323,67 @@ let
 
   steamSandbox =
     let
+      appId = "com.valvesoftware.Steam";
+      homeDir = config.home.homeDirectory;
+      xdgDataHome = config.xdg.dataHome;
+      sandboxHome = "${homeDir}/.nixpak/${appId}/home";
+      sandboxedDataHome = "${sandboxHome}${lib.removePrefix homeDir xdgDataHome}";
+      layerDir = "${sandboxedDataHome}/vulkan/implicit_layer.d";
+
       overriddenSteam = pkgs.steam.override {
         privateTmp = false;
         extraPkgs = _: steamExtraPackages;
       };
 
-      sandboxed = mkSandbox rec {
-        appId = "com.valvesoftware.Steam";
+      jsonFormat = pkgs.formats.json { };
+
+      mkSteamOverlayLayer =
+        {
+          fileArch,
+          layerArch,
+          rtDir,
+        }:
+        jsonFormat.generate "steamoverlay_${fileArch}.json" {
+          file_format_version = "1.0.0";
+          layer = {
+            name = "VK_LAYER_VALVE_steam_overlay_${layerArch}";
+            type = "GLOBAL";
+            library_path = "${xdgDataHome}/Steam/${rtDir}/steamoverlayvulkanlayer.so";
+            api_version = "1.3.207";
+            implementation_version = "1";
+            description = "Steam Overlay Layer";
+            enable_environment = {
+              ENABLE_VK_LAYER_VALVE_steam_overlay_1 = "1";
+            };
+            disable_environment = {
+              DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1";
+            };
+          };
+        };
+
+      overlayJson64 = mkSteamOverlayLayer {
+        fileArch = "x86_64";
+        layerArch = "64";
+        rtDir = "steamrt64";
+      };
+
+      overlayJson32 = mkSteamOverlayLayer {
+        fileArch = "i386";
+        layerArch = "32";
+        rtDir = "steamrt32";
+      };
+
+      sandboxed = mkSandbox {
+        inherit appId;
         network = "sandboxed";
         pulse = "sandboxed";
         gpu = true;
         wayland.mode = "sandboxed";
+        gamepad = true;
         landlock = false;
-        tmp = "passthrough";
-        shm = "passthrough";
+        x11 = "sandboxed";
+        tmp = "sandboxed";
+        shm = "sandboxed";
         share_pid = true;
         flatpak_portal = true;
         seccomp.allow = [
@@ -354,7 +401,6 @@ let
           talks = [ "com.feralinteractive.GameMode" ];
         };
         binds = {
-          dev = [ "/dev" ];
           mkdir = [
             "$XDG_CONFIG_HOME/openvr"
             "$XDG_CONFIG_HOME/openxr"
@@ -364,9 +410,6 @@ let
             "$XDG_CONFIG_HOME/openvr"
             "$XDG_CONFIG_HOME/openxr"
             "$XDG_RUNTIME_DIR/wivrn"
-          ];
-          rw = steamExtraLibraries ++ [
-            "/tmp"
             "/sys/class"
             "/sys/bus"
             "/sys/dev"
@@ -374,14 +417,24 @@ let
             "/sys/block"
             "/run/udev"
           ];
+          rw = steamExtraLibraries;
         };
         bridges = [ "to:127.0.0.1:[57343,27060]" ];
         additional_outside_commands = ''
-          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_DATA_HOME/vulkan"
-          SANDBOXED_XDG_DATA_HOME="$HOME/.nixpak/${appId}/home''${XDG_DATA_HOME#"$HOME"}"
-          ln -sf "$HOME/.nixpak/${appId}/home/.steam" "$HOME/.steam"
-          ln -sf "$SANDBOXED_XDG_DATA_HOME/Steam" "$XDG_DATA_HOME/Steam"
-          ln -sf "$SANDBOXED_XDG_DATA_HOME/vulkan/implicit_layer.d" "$XDG_DATA_HOME/vulkan/implicit_layer.d"
+          mkdir -p \
+            ${lib.escapeShellArg homeDir} \
+            ${lib.escapeShellArg "${xdgDataHome}/vulkan"} \
+            ${lib.escapeShellArg layerDir}
+
+          rm -f ${lib.escapeShellArg layerDir}/steamfossilize_*.json
+
+          ln -sfn ${overlayJson64} ${lib.escapeShellArg "${layerDir}/steamoverlay_x86_64.json"}
+          ln -sfn ${overlayJson32} ${lib.escapeShellArg "${layerDir}/steamoverlay_i386.json"}
+
+          ln -sfn ${lib.escapeShellArg "${sandboxHome}/.steam"} ${lib.escapeShellArg "${homeDir}/.steam"}
+          ln -sfn ${lib.escapeShellArg "${sandboxedDataHome}/Steam"} ${lib.escapeShellArg "${xdgDataHome}/Steam"}
+          ln -sfn ${lib.escapeShellArg layerDir} ${lib.escapeShellArg "${xdgDataHome}/vulkan/implicit_layer.d"}
+
           ${pkgs.python3}/bin/python3 ${../../../stuff/home/steam/sync-steam-libraries.py} ${lib.escapeShellArgs steamExtraLibraries}
         '';
         package = overriddenSteam;

@@ -434,14 +434,11 @@ let
 
   umuFhsSpec = mkFhsEnvSpec umu;
 
+  staticBwrapBin = "${pkgs.pkgsStatic.bubblewrap}/bin/bwrap";
+
   # ---------------------------------------------------------------------------
   # Helper Tools & Scripts
   # ---------------------------------------------------------------------------
-  create-desktop-with-umu = pkgs.writeShellScriptBin "create-desktop-with-umu" (evalAndSubstitute {
-    string = builtins.readFile ../../../stuff/home/umu/create-desktop-with-umu.sh;
-    scope = { inherit defaultProton; };
-  });
-
   umu-run-wrapper = pkgs.writeShellScriptBin "umu-run-wrapper" (evalAndSubstitute {
     string = builtins.readFile ../../../stuff/home/umu/umu-run-wrapper.sh;
     scope = {
@@ -451,6 +448,7 @@ let
         umu
         umuFhsSpec
         ;
+      bwrapBin = staticBwrapBin;
     };
   });
 
@@ -533,7 +531,6 @@ in
       pkgs.libnotify
       pkgs.winetricks
       pkgs.protontricks
-      create-desktop-with-umu
       umu-run-wrapper
     ];
   };

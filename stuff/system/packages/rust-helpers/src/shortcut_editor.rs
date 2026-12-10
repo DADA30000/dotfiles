@@ -41,6 +41,7 @@ impl Default for DisplayToggles {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SteamToggles {
     pub steam: bool,
+    pub steam_sandboxed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,6 +95,7 @@ impl UmuShortcutData {
             },
             steam: SteamToggles {
                 steam: d.steam.steam_integration,
+                steam_sandboxed: d.steam.steam_sandboxed,
             },
             isolation: IsolationToggles {
                 vpn: d.isolation.vpn,
@@ -104,6 +106,62 @@ impl UmuShortcutData {
             extra_paths: String::new(),
             lnk_path: String::new(),
             sandbox: None,
+        }
+    }
+}
+
+fn apply_seccomp_allow_block(
+    sb: &mut SandboxFormData,
+    decl: &SbRunConfig,
+    sec_allow: &str,
+    sec_block: &str,
+) {
+    if sec_allow.is_empty() && sec_block.is_empty() {
+        return;
+    }
+    let block_set: HashSet<&str> = sec_block
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut allowed: Vec<String> = decl
+        .seccomp
+        .allow
+        .iter()
+        .filter(|s| !block_set.contains(s.as_str()))
+        .cloned()
+        .collect();
+    for item in sec_allow
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !block_set.contains(item)
+            && decl.is_valid_seccomp_rule(item)
+            && !allowed.iter().any(|a| a == item)
+        {
+            allowed.push(item.to_string());
+        }
+    }
+    sb.seccomp_allowed = allowed;
+}
+
+fn apply_seccomp_deny_str(sb: &mut SandboxFormData, sec_deny: &str) {
+    if sec_deny.is_empty() {
+        return;
+    }
+    for entry in sec_deny.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = entry.splitn(3, ':');
+        if let (Some(n), Some(a), Some(csv)) = (parts.next(), parts.next(), parts.next()) {
+            let list = sb
+                .seccomp_deny
+                .entry((n.trim().to_string(), a.trim().to_string()))
+                .or_default();
+            for rule in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !list.iter().any(|x| x == rule) {
+                    list.push(rule.to_string());
+                }
+            }
         }
     }
 }
@@ -142,6 +200,9 @@ fn load_sandbox_from_desktop(
         ("X-UMU-DBus", &mut sb.dbus),
         ("X-UMU-SHM", &mut sb.shm),
         ("X-UMU-Tmp", &mut sb.tmp),
+        ("X-UMU-X11-Dir", &mut sb.x11_dir),
+        ("X-UMU-SHM-Dir", &mut sb.shm_dir),
+        ("X-UMU-Tmp-Dir", &mut sb.tmp_dir),
         ("X-UMU-Seccomp-Action", &mut sb.seccomp_action),
         ("X-UMU-Seccomp-Notify", &mut sb.seccomp_notify),
     ] {
@@ -149,6 +210,15 @@ fn load_sandbox_from_desktop(
         if !val.is_empty() {
             *field = val;
         }
+    }
+    if !sb.x11_dir.is_empty() {
+        sb.x11 = "dir".into();
+    }
+    if !sb.shm_dir.is_empty() {
+        sb.shm = "dir".into();
+    }
+    if !sb.tmp_dir.is_empty() {
+        sb.tmp = "dir".into();
     }
 
     sb.hw.gpu = read_bool("X-UMU-GPU", sb.hw.gpu);
@@ -160,53 +230,13 @@ fn load_sandbox_from_desktop(
     sb.runtime.tmpfs = read_bool("X-UMU-Tmpfs", sb.runtime.tmpfs);
     sb.runtime.vpnify = read_bool("X-UMU-Vpnify", sb.runtime.vpnify);
 
-    let sec_allow = read_str("X-UMU-Seccomp-Allow");
-    let sec_block = read_str("X-UMU-Seccomp-Block");
-    if !sec_allow.is_empty() || !sec_block.is_empty() {
-        let block_set: HashSet<&str> = sec_block
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut allowed: Vec<String> = decl
-            .seccomp
-            .allow
-            .iter()
-            .filter(|s| !block_set.contains(s.as_str()))
-            .cloned()
-            .collect();
-        for item in sec_allow
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !block_set.contains(item)
-                && decl.is_valid_seccomp_rule(item)
-                && !allowed.iter().any(|a| a == item)
-            {
-                allowed.push(item.to_string());
-            }
-        }
-        sb.seccomp_allowed = allowed;
-    }
-
-    let sec_deny = read_str("X-UMU-Seccomp-Deny");
-    if !sec_deny.is_empty() {
-        for entry in sec_deny.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            let mut parts = entry.splitn(3, ':');
-            if let (Some(n), Some(a), Some(csv)) = (parts.next(), parts.next(), parts.next()) {
-                let list = sb
-                    .seccomp_deny
-                    .entry((n.trim().to_string(), a.trim().to_string()))
-                    .or_default();
-                for rule in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if !list.iter().any(|x| x == rule) {
-                        list.push(rule.to_string());
-                    }
-                }
-            }
-        }
-    }
+    apply_seccomp_allow_block(
+        &mut sb,
+        decl,
+        &read_str("X-UMU-Seccomp-Allow"),
+        &read_str("X-UMU-Seccomp-Block"),
+    );
+    apply_seccomp_deny_str(&mut sb, &read_str("X-UMU-Seccomp-Deny"));
 
     let bridges_raw = read_str("X-UMU-Bridges");
     if !bridges_raw.is_empty() {
@@ -249,14 +279,20 @@ pub fn load_shortcut_from_desktop(
     let wayland = prop_bool("X-UMU-Wayland", d.wayland);
     let steam_int = prop_bool("X-UMU-Steam-Integration", d.steam.steam_integration);
     let overlay = prop_bool("X-UMU-Steam-Overlay", d.steam.steam_overlay);
+    let steam_sandboxed = prop_bool("X-UMU-Steam-Sandboxed", d.steam.steam_sandboxed);
     let vpn = prop_bool("X-UMU-VPN", d.isolation.vpn);
     let sandbox = prop_bool("X-UMU-Sandbox", d.isolation.sandbox);
     let gamepad = prop_bool("X-UMU-Gamepad", d.isolation.gamepad);
 
     let x11_prop = read_desktop_prop(desktop_path, "X-UMU-X11");
-    let xwayland_mode = match x11_prop.as_str() {
-        "sandboxed" | "off" | "passthrough" => x11_prop,
-        _ => d.x11.clone(),
+    let x11_dir_prop = read_desktop_prop(desktop_path, "X-UMU-X11-Dir");
+    let xwayland_mode = if x11_dir_prop.is_empty() {
+        match x11_prop.as_str() {
+            "sandboxed" | "off" | "passthrough" | "dir" => x11_prop,
+            _ => d.x11.clone(),
+        }
+    } else {
+        "dir".to_string()
     };
 
     let net_prop = read_desktop_prop(desktop_path, "X-UMU-Network");
@@ -308,7 +344,10 @@ pub fn load_shortcut_from_desktop(
             overlay,
             xwayland_mode,
         },
-        steam: SteamToggles { steam: steam_int },
+        steam: SteamToggles {
+            steam: steam_int,
+            steam_sandboxed,
+        },
         isolation: IsolationToggles {
             vpn,
             sandbox,
@@ -437,8 +476,13 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ("X-UMU-Mangohud", bool_str(ctx.data.perf.mangohud)),
         ("X-UMU-Wayland", bool_str(ctx.data.display.wayland)),
         ("X-UMU-X11", ctx.data.display.xwayland_mode.as_str()),
+        ("X-UMU-X11-Dir", sb.x11_dir.as_str()),
         ("X-UMU-Steam-Integration", bool_str(ctx.data.steam.steam)),
         ("X-UMU-Steam-Overlay", bool_str(ctx.data.display.overlay)),
+        (
+            "X-UMU-Steam-Sandboxed",
+            bool_str(ctx.data.steam.steam_sandboxed),
+        ),
         ("X-UMU-Steam-Ports", bool_str(use_steam_ports)),
         ("X-UMU-Proton-Type", ctx.data.proton.as_str()),
         ("X-UMU-VPN", bool_str(ctx.data.isolation.vpn)),
@@ -456,7 +500,9 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ("X-UMU-DBus", sb.dbus.as_str()),
         ("X-UMU-DBus-Args", sb.dbus_args.as_str()),
         ("X-UMU-SHM", sb.shm.as_str()),
+        ("X-UMU-SHM-Dir", sb.shm_dir.as_str()),
         ("X-UMU-Tmp", sb.tmp.as_str()),
+        ("X-UMU-Tmp-Dir", sb.tmp_dir.as_str()),
         ("X-UMU-Landlock", bool_str(sb.sec.landlock)),
         ("X-UMU-Seccomp", bool_str(sb.sec.seccomp)),
         ("X-UMU-Seccomp-Action", sb.seccomp_action.as_str()),
@@ -476,6 +522,212 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ("X-UMU-Lnk-Path", ctx.lnk_path),
     ];
     write_desktop_entry_file(ctx.target, &props)
+}
+
+/// Returns the per-prefix snapshot file path (`~/.umu/<prefix>/.prefix-settings`).
+#[must_use]
+pub fn prefix_settings_path(ui_cfg: &RustHelpersConfig, prefix_name: &str) -> PathBuf {
+    let pfx = if prefix_name.trim().is_empty() {
+        ui_cfg.shortcut_defaults.prefix.as_str()
+    } else {
+        prefix_name.trim()
+    };
+    ui_cfg.umu_dir().join(pfx).join(".prefix-settings")
+}
+
+/// Saves prefix configuration settings (`X-UMU-*` without target exe/name/icon/gameid).
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if creating the prefix directory or writing the file fails.
+pub fn save_prefix_settings(ui_cfg: &RustHelpersConfig, data: &UmuShortcutData) -> io::Result<()> {
+    let decl = SbRunConfig::load_or_exit();
+    let pfx_name = if data.prefix.trim().is_empty() {
+        ui_cfg.shortcut_defaults.prefix.as_str()
+    } else {
+        data.prefix.trim()
+    };
+    let target = prefix_settings_path(ui_cfg, pfx_name);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut snapshot = data.clone();
+    snapshot.name.clear();
+    snapshot.exe.clear();
+    snapshot.args.clear();
+    snapshot.gameid.clear();
+    snapshot.lnk_path.clear();
+    snapshot.extra_paths.clear();
+    if let Some(ref mut sb) = snapshot.sandbox {
+        sb.extra_paths.clear();
+    }
+    write_shortcut_desktop_file(&DesktopEntryWrite {
+        target: &target,
+        data: &snapshot,
+        decl: &decl,
+        ui_cfg,
+        actual_exe: "",
+        final_icon: "",
+        exe_dir: "",
+        lnk_path: "",
+    })
+}
+
+/// Loads saved per-prefix settings from `~/.umu/<prefix>/.prefix-settings` if present.
+#[must_use]
+pub fn load_prefix_settings(
+    ui_cfg: &RustHelpersConfig,
+    prefix_name: &str,
+) -> Option<UmuShortcutData> {
+    let path = prefix_settings_path(ui_cfg, prefix_name);
+    if !path.is_file() {
+        return None;
+    }
+    let path_str = path.to_string_lossy();
+    let mut data = load_shortcut_from_desktop(&path_str, ui_cfg);
+    data.prefix = prefix_name.to_string();
+    data.name.clear();
+    data.exe.clear();
+    data.args.clear();
+    data.gameid.clear();
+    data.lnk_path.clear();
+    Some(data)
+}
+
+fn read_env_str(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn apply_sandbox_env_overrides(sb: &mut SandboxFormData, decl: &SbRunConfig) {
+    let read_env_bool = |key: &str, cur: bool| -> bool {
+        std::env::var(key).map_or(cur, |v| if v.is_empty() { cur } else { v != "0" })
+    };
+    if let Some(v) = read_env_str("USE_NETWORK")
+        && matches!(v.as_str(), "off" | "passthrough" | "singbox" | "sandboxed")
+    {
+        sb.network = v;
+    }
+    for (mode_key, dir_key, mode_slot, dir_slot) in [
+        ("UMU_X11_MODE", "UMU_X11_DIR", &mut sb.x11, &mut sb.x11_dir),
+        ("UMU_SHM_MODE", "UMU_SHM_DIR", &mut sb.shm, &mut sb.shm_dir),
+        ("UMU_TMP_MODE", "UMU_TMP_DIR", &mut sb.tmp, &mut sb.tmp_dir),
+    ] {
+        if let Ok(m) = std::env::var(mode_key)
+            && !m.is_empty()
+        {
+            *mode_slot = m;
+            if *mode_slot != "dir" {
+                dir_slot.clear();
+            }
+        }
+        if let Ok(d) = std::env::var(dir_key) {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                if *mode_slot == "dir" {
+                    dir_slot.clear();
+                }
+            } else {
+                *dir_slot = trimmed.to_string();
+                *mode_slot = "dir".into();
+            }
+        }
+    }
+    for (key, field) in [
+        ("UMU_SINGBOX_CONFIG", &mut sb.singbox_config),
+        ("UMU_PULSE_MODE", &mut sb.pulse),
+        ("UMU_PIPEWIRE_MODE", &mut sb.pipewire),
+        ("UMU_MICROPHONE", &mut sb.microphone),
+        ("UMU_STREAM_AUDIO", &mut sb.stream_audio),
+        ("UMU_WEBCAM", &mut sb.webcam),
+        ("UMU_DBUS_MODE", &mut sb.dbus),
+        ("UMU_DBUS_ARGS", &mut sb.dbus_args),
+        ("UMU_SECCOMP_ACTION", &mut sb.seccomp_action),
+        ("UMU_SECCOMP_NOTIFY", &mut sb.seccomp_notify),
+        ("UMU_BWRAP_ARGS", &mut sb.bwrap_args),
+        ("UMU_SB_ENV", &mut sb.extra_env),
+        ("UMU_EXTRA_PATHS", &mut sb.extra_paths),
+    ] {
+        if let Some(v) = read_env_str(key) {
+            *field = v;
+        }
+    }
+    sb.hw.gpu = read_env_bool("UMU_SB_GPU", sb.hw.gpu);
+    sb.hw.gamepad = read_env_bool("USE_GAMEPAD", sb.hw.gamepad);
+    sb.sec.landlock = read_env_bool("UMU_LANDLOCK", sb.sec.landlock);
+    sb.sec.seccomp = read_env_bool("UMU_SECCOMP", sb.sec.seccomp);
+    sb.sec.portals = read_env_bool("UMU_PORTALS", sb.sec.portals);
+    sb.flatpak_portal = read_env_bool("UMU_FLATPAK_PORTAL", sb.flatpak_portal);
+    sb.runtime.share_pid = read_env_bool("UMU_SHARE_PID", sb.runtime.share_pid);
+    sb.runtime.tmpfs = read_env_bool("UMU_TMPFS", sb.runtime.tmpfs);
+    sb.runtime.vpnify = read_env_bool("UMU_VPNIFY", sb.runtime.vpnify);
+    if let Some(br) = read_env_str("UMU_BRIDGES") {
+        sb.bridges = br.split_whitespace().map(ToString::to_string).collect();
+    }
+    let sec_allow = read_env_str("UMU_SECCOMP_ALLOW").unwrap_or_default();
+    let sec_block = read_env_str("UMU_SECCOMP_BLOCK").unwrap_or_default();
+    apply_seccomp_allow_block(sb, decl, &sec_allow, &sec_block);
+    if let Some(deny) = read_env_str("UMU_SECCOMP_DENY") {
+        apply_seccomp_deny_str(sb, &deny);
+    }
+}
+
+/// Builds a [`UmuShortcutData`] template inheriting from `base` (or defaults) overlaid with env vars.
+#[must_use]
+pub fn shortcut_from_env(
+    ui_cfg: &RustHelpersConfig,
+    decl: &SbRunConfig,
+    base: Option<UmuShortcutData>,
+) -> UmuShortcutData {
+    let mut data = base.unwrap_or_else(|| UmuShortcutData::from_defaults(ui_cfg));
+    let read_env_bool = |key: &str, cur: bool| -> bool {
+        std::env::var(key).map_or(cur, |v| if v.is_empty() { cur } else { v != "0" })
+    };
+    if let Some(v) = read_env_str("UMU_PREFIX_NAME") {
+        data.prefix = v;
+    }
+    if let Some(v) = read_env_str("UMU_PROTON_TYPE") {
+        data.proton = v;
+    }
+    if let Some(v) = read_env_str("UMU_GPU_SELECT") {
+        data.gpu = v;
+    }
+    if let Some(v) = read_env_str("GAMEID") {
+        data.gameid = v;
+    }
+    data.perf.gamemode = read_env_bool("USE_GAMEMODE", data.perf.gamemode);
+    data.perf.mangohud = read_env_bool("USE_MANGOHUD", data.perf.mangohud);
+    data.display.wayland = read_env_bool("PROTON_ENABLE_WAYLAND", data.display.wayland);
+    data.display.overlay = read_env_bool("USE_STEAM_OVERLAY", data.display.overlay);
+    data.steam.steam = read_env_bool("USE_STEAM_INTEGRATION", data.steam.steam);
+    data.steam.steam_sandboxed = read_env_bool("USE_STEAM_SANDBOXED", data.steam.steam_sandboxed);
+    data.isolation.vpn = read_env_bool("USE_VPN", data.isolation.vpn);
+    data.isolation.sandbox = read_env_bool("USE_SANDBOX", data.isolation.sandbox);
+    data.isolation.gamepad = read_env_bool("USE_GAMEPAD", data.isolation.gamepad);
+
+    let mut sb = data
+        .sandbox
+        .take()
+        .unwrap_or_else(|| build_initial_sandbox_data(&data, decl, ui_cfg));
+    apply_sandbox_env_overrides(&mut sb, decl);
+    if data.isolation.vpn && read_env_str("USE_NETWORK").is_none() {
+        sb.network = "singbox".into();
+    }
+    data.network_mode.clone_from(&sb.network);
+    data.display.xwayland_mode.clone_from(&sb.x11);
+    data.extra_paths.clone_from(&sb.extra_paths);
+    data.sandbox = Some(sb);
+    data
+}
+
+/// Returns the deterministic `.desktop` filename (`umu-<8hex>.desktop`) for `(actual_exe, args)`.
+#[must_use]
+pub fn shortcut_desktop_filename(actual_exe: &str, args: &str) -> String {
+    let digest = crate::md5::compute(format!("{actual_exe}{args}").as_bytes());
+    let mut hash_hex = String::with_capacity(32);
+    for byte in digest {
+        let _ = write!(hash_hex, "{byte:02x}");
+    }
+    format!("umu-{}.desktop", &hash_hex[..8])
 }
 
 /// Saves the UMU configuration into a `.desktop` file.
@@ -499,13 +751,8 @@ pub fn save_shortcut_to_desktop(
         (data.exe.clone(), data.lnk_path.clone())
     };
 
-    let digest = crate::md5::compute(format!("{}{}", actual_exe, data.args).as_bytes());
-    let mut hash_hex = String::with_capacity(32);
-    for byte in digest {
-        let _ = write!(hash_hex, "{byte:02x}");
-    }
     let target_desktop = dest_path.map_or_else(
-        || desktop_dir.join(format!("umu-{}.desktop", &hash_hex[..8])),
+        || desktop_dir.join(shortcut_desktop_filename(&actual_exe, &data.args)),
         PathBuf::from,
     );
 
@@ -531,6 +778,7 @@ pub fn save_shortcut_to_desktop(
         exe_dir: &exe_dir,
         lnk_path: &lnk_path,
     })?;
+    let _ = save_prefix_settings(ui_cfg, data);
 
     let _ = Command::new(&ui_cfg.bins.notify_send)
         .args([
@@ -562,6 +810,7 @@ pub struct UmuOptionsWidget {
     pub chk_wayland: gtk4::CheckButton,
     pub chk_steam: gtk4::CheckButton,
     pub chk_overlay: gtk4::CheckButton,
+    pub chk_steam_sandboxed: gtk4::CheckButton,
     pub chk_vpn: gtk4::CheckButton,
     pub chk_sandbox: gtk4::CheckButton,
     pub sb_widget: SandboxOptionsWidget,
@@ -616,6 +865,7 @@ struct TogglesWidgets {
     wayland: gtk4::CheckButton,
     steam: gtk4::CheckButton,
     overlay: gtk4::CheckButton,
+    steam_sandboxed: gtk4::CheckButton,
     vpn: gtk4::CheckButton,
     sandbox: gtk4::CheckButton,
 }
@@ -641,13 +891,23 @@ fn build_main_toggles(grid: &gtk4::Grid, data: &UmuShortcutData) -> TogglesWidge
     chk_overlay.set_active(data.display.overlay);
     attach_grid_row(grid, 13, "Оверлей Steam", chk_overlay.upcast_ref());
 
+    let chk_steam_sandboxed = gtk4::CheckButton::new();
+    chk_steam_sandboxed.set_active(data.steam.steam_sandboxed);
+    chk_steam_sandboxed.set_sensitive(data.steam.steam || data.display.overlay);
+    attach_grid_row(
+        grid,
+        14,
+        "Steam в песочнице",
+        chk_steam_sandboxed.upcast_ref(),
+    );
+
     let chk_vpn = gtk4::CheckButton::new();
     chk_vpn.set_active(data.isolation.vpn);
-    attach_grid_row(grid, 14, "Через VPN", chk_vpn.upcast_ref());
+    attach_grid_row(grid, 15, "Через VPN", chk_vpn.upcast_ref());
 
     let chk_sandbox = gtk4::CheckButton::new();
     chk_sandbox.set_active(data.isolation.sandbox);
-    attach_grid_row(grid, 15, "Песочница", chk_sandbox.upcast_ref());
+    attach_grid_row(grid, 16, "Песочница", chk_sandbox.upcast_ref());
 
     TogglesWidgets {
         gamemode: chk_gamemode,
@@ -655,6 +915,7 @@ fn build_main_toggles(grid: &gtk4::Grid, data: &UmuShortcutData) -> TogglesWidge
         wayland: chk_wayland,
         steam: chk_steam,
         overlay: chk_overlay,
+        steam_sandboxed: chk_steam_sandboxed,
         vpn: chk_vpn,
         sandbox: chk_sandbox,
     }
@@ -794,6 +1055,7 @@ impl UmuOptionsWidget {
             Some(&init_sb),
         );
         sb_widget.combo_x11.set_sensitive(!data.display.wayland);
+        sb_widget.entry_x11_dir.set_sensitive(!data.display.wayland);
 
         let sandbox_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -809,7 +1071,13 @@ impl UmuOptionsWidget {
             &left.toggles.wayland,
             &left.toggles.overlay,
             &sb_widget.combo_x11,
+            &sb_widget.entry_x11_dir,
             data.display.overlay,
+        );
+        Self::connect_steam_sandboxed_sensitivity(
+            &left.toggles.steam,
+            &left.toggles.overlay,
+            &left.toggles.steam_sandboxed,
         );
         Self::connect_sandbox_expand(
             parent_window,
@@ -840,6 +1108,7 @@ impl UmuOptionsWidget {
             chk_wayland: left.toggles.wayland,
             chk_steam: left.toggles.steam,
             chk_overlay: left.toggles.overlay,
+            chk_steam_sandboxed: left.toggles.steam_sandboxed,
             chk_vpn: left.toggles.vpn,
             chk_sandbox: left.toggles.sandbox,
             sb_widget,
@@ -991,6 +1260,7 @@ impl UmuOptionsWidget {
         chk_wayland: &gtk4::CheckButton,
         chk_overlay: &gtk4::CheckButton,
         cmb_xwayland: &gtk4::ComboBoxText,
+        ent_x11_dir: &gtk4::Entry,
         initial_overlay: bool,
     ) {
         let lock_sig = Rc::new(RefCell::new(false));
@@ -1015,9 +1285,11 @@ impl UmuOptionsWidget {
             let ls = Rc::clone(&lock_sig);
             let o_chk = chk_overlay.clone();
             let cmb_x = cmb_xwayland.clone();
+            let ent_x = ent_x11_dir.clone();
             chk_wayland.connect_toggled(move |btn| {
                 let active = btn.is_active();
                 cmb_x.set_sensitive(!active);
+                ent_x.set_sensitive(!active);
                 if *ls.borrow() {
                     return;
                 }
@@ -1032,6 +1304,22 @@ impl UmuOptionsWidget {
             chk_wayland.set_active(false);
             chk_wayland.set_sensitive(false);
         }
+    }
+
+    fn connect_steam_sandboxed_sensitivity(
+        chk_steam: &gtk4::CheckButton,
+        chk_overlay: &gtk4::CheckButton,
+        chk_steam_sandboxed: &gtk4::CheckButton,
+    ) {
+        let update = {
+            let s = chk_steam.clone();
+            let o = chk_overlay.clone();
+            let ss = chk_steam_sandboxed.clone();
+            move || ss.set_sensitive(s.is_active() || o.is_active())
+        };
+        let u1 = update.clone();
+        chk_steam.connect_toggled(move |_| u1());
+        chk_overlay.connect_toggled(move |_| update());
     }
 
     fn connect_sandbox_expand(
@@ -1108,6 +1396,7 @@ impl UmuOptionsWidget {
             },
             steam: SteamToggles {
                 steam: self.chk_steam.is_active(),
+                steam_sandboxed: self.chk_steam_sandboxed.is_active(),
             },
             isolation: IsolationToggles {
                 vpn: self.chk_vpn.is_active(),
@@ -1144,6 +1433,7 @@ impl UmuOptionsWidget {
             bool_str(data.display.wayland).into(),
         );
         envs.insert("UMU_X11_MODE".into(), data.display.xwayland_mode);
+        envs.insert("UMU_X11_DIR".into(), sb.x11_dir.clone());
         envs.insert(
             "USE_STEAM_INTEGRATION".into(),
             bool_str(data.steam.steam).into(),
@@ -1151,6 +1441,10 @@ impl UmuOptionsWidget {
         envs.insert(
             "USE_STEAM_OVERLAY".into(),
             bool_str(data.display.overlay).into(),
+        );
+        envs.insert(
+            "USE_STEAM_SANDBOXED".into(),
+            bool_str(data.steam.steam_sandboxed).into(),
         );
         envs.insert("USE_VPN".into(), bool_str(data.isolation.vpn).into());
         envs.insert(
@@ -1180,7 +1474,9 @@ impl UmuOptionsWidget {
         envs.insert("UMU_DBUS_MODE".into(), sb.dbus);
         envs.insert("UMU_DBUS_ARGS".into(), sb.dbus_args);
         envs.insert("UMU_SHM_MODE".into(), sb.shm);
+        envs.insert("UMU_SHM_DIR".into(), sb.shm_dir);
         envs.insert("UMU_TMP_MODE".into(), sb.tmp);
+        envs.insert("UMU_TMP_DIR".into(), sb.tmp_dir);
         envs.insert("UMU_LANDLOCK".into(), bool_str(sb.sec.landlock).into());
         envs.insert("UMU_SECCOMP".into(), bool_str(sb.sec.seccomp).into());
         envs.insert("UMU_SECCOMP_ACTION".into(), sb.seccomp_action);

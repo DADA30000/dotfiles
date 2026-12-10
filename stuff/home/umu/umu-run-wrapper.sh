@@ -22,6 +22,7 @@ if [[ "${1:-}" == *.desktop && -f "$1" ]]; then
   export PROTON_ENABLE_WAYLAND="$(get_dprop 'X-UMU-Wayland')"
   export USE_STEAM_INTEGRATION="$(get_dprop 'X-UMU-Steam-Integration')"
   export USE_STEAM_OVERLAY="$(get_dprop 'X-UMU-Steam-Overlay')"
+  export USE_STEAM_SANDBOXED="$(get_dprop 'X-UMU-Steam-Sandboxed')"
   export USE_STEAM_PORTS="$(get_dprop 'X-UMU-Steam-Ports')"
   export USE_VPN="$(get_dprop 'X-UMU-VPN')"
   export GAMEID="$(get_dprop 'X-UMU-Game-ID')"
@@ -31,6 +32,7 @@ if [[ "${1:-}" == *.desktop && -f "$1" ]]; then
   export UMU_EXTRA_PATHS="$(get_dprop 'X-UMU-Extra-Paths')"
   export USE_BIND_CWD="$(get_dprop 'X-UMU-Bind-CWD')"
   export UMU_X11_MODE="$(get_dprop 'X-UMU-X11')"
+  export UMU_X11_DIR="$(get_dprop 'X-UMU-X11-Dir')"
   export UMU_SINGBOX_CONFIG="$(get_dprop 'X-UMU-Singbox-Config')"
   export UMU_PULSE_MODE="$(get_dprop 'X-UMU-Pulse')"
   export UMU_PIPEWIRE_MODE="$(get_dprop 'X-UMU-Pipewire')"
@@ -41,7 +43,9 @@ if [[ "${1:-}" == *.desktop && -f "$1" ]]; then
   export UMU_DBUS_MODE="$(get_dprop 'X-UMU-DBus')"
   export UMU_DBUS_ARGS="$(get_dprop 'X-UMU-DBus-Args')"
   export UMU_SHM_MODE="$(get_dprop 'X-UMU-SHM')"
+  export UMU_SHM_DIR="$(get_dprop 'X-UMU-SHM-Dir')"
   export UMU_TMP_MODE="$(get_dprop 'X-UMU-Tmp')"
+  export UMU_TMP_DIR="$(get_dprop 'X-UMU-Tmp-Dir')"
   export UMU_LANDLOCK="$(get_dprop 'X-UMU-Landlock')"
   export UMU_SECCOMP="$(get_dprop 'X-UMU-Seccomp')"
   export UMU_SECCOMP_ACTION="$(get_dprop 'X-UMU-Seccomp-Action')"
@@ -124,6 +128,10 @@ cleanup_all() {
   fi
   if [[ -n "${PREFIX_DIR:-}" ]]; then
     unshare -r rm -rf "$PREFIX_DIR/.work" 2>/dev/null || rm -rf "$PREFIX_DIR/.work" 2>/dev/null || true
+  fi
+
+  if [[ "${UMU_LAUNCHED:-0}" == "1" ]] && command -v scan-umu-for-lnk >/dev/null 2>&1; then
+    scan-umu-for-lnk --from-env --prefix "$prefix_name" >/dev/null 2>&1 || true
   fi
 
   if [[ $exit_code -eq 0 ]]; then
@@ -245,7 +253,12 @@ unset ALSOFT_DRIVERS
 export PROTON_DISCORD_BRIDGE=1
 export WINEDLLOVERRIDES="voices38,dxgi,winhttp,winmm,version=n,b;$WINEDLLOVERRIDES"
 export UMU_RUNTIME_UPDATE=0
-export PROTON_ENABLE_WAYLAND=${PROTON_ENABLE_WAYLAND:-1}
+if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
+  export PROTON_ENABLE_WAYLAND=0
+else
+  export PROTON_ENABLE_WAYLAND=${PROTON_ENABLE_WAYLAND:-1}
+fi
+export USE_STEAM_SANDBOXED=${USE_STEAM_SANDBOXED:-1}
 cd "$(dirname "$1")" &> /dev/null || true
 
 get_pci_id() {
@@ -324,7 +337,12 @@ fi
 STEAM_BINDS=()
 STEAM_BRIDGE=()
 STEAM_TMP_SHM=()
-if [[ "$USE_STEAM_PORTS" == "1" || "$USE_STEAM_INTEGRATION" == "1" || "$USE_STEAM_OVERLAY" == "1" ]]; then
+STEAM_UNSANDBOXED_WRAP=()
+USE_STEAM_ANY=0
+if [[ "${USE_STEAM_INTEGRATION:-0}" == "1" || "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
+  USE_STEAM_ANY=1
+fi
+if [[ "${USE_STEAM_PORTS:-0}" == "1" || "$USE_STEAM_ANY" == "1" ]]; then
   REAL_STEAM="$(readlink -f "$HOME/.steam" 2>/dev/null || echo "")"
   REAL_STEAM_SHARE="$(readlink -f "$HOME/.local/share/Steam" 2>/dev/null || echo "")"
   REAL_VULKAN_LAYERS="$(readlink -f "$HOME/.local/share/vulkan/implicit_layer.d" 2>/dev/null || echo "")"
@@ -365,12 +383,55 @@ if [[ "$USE_STEAM_PORTS" == "1" || "$USE_STEAM_INTEGRATION" == "1" || "$USE_STEA
   fi
 
   STEAM_BRIDGE+=(--bridge "from:127.0.0.1:57343,27060")
-  STEAM_TMP_SHM=()
-  if [[ "$USE_STEAM_INTEGRATION" == "1" || "$USE_STEAM_OVERLAY" == "1" ]]; then
-    STEAM_TMP_SHM+=(--share-pid)
-  fi
-  if [[ "$USE_STEAM_OVERLAY" == "1" ]]; then
-    STEAM_TMP_SHM+=(--tmp passthrough --shm passthrough --no-landlock)
+  if [[ "$USE_STEAM_ANY" == "1" ]]; then
+    if [[ "$USE_STEAM_SANDBOXED" == "1" ]]; then
+      STEAM_RT="$RUNTIME_ROOT/.nixpak/com.valvesoftware.Steam/runtime"
+      steam_scope_active=0
+      if systemctl --user list-units --state=running --plain --no-legend '*com.valvesoftware.Steam*' 2>/dev/null | grep -q .; then
+        steam_scope_active=1
+      fi
+      steam_ready=1
+      if [[ $steam_scope_active -eq 0 || ! -S "$STEAM_RT/ipc.sock" || ! -e "$STEAM_RT/shm/u${ORIG_UID}-ValveIPCSharedObj-Steam" ]]; then
+        steam_ready=0
+      fi
+      if [[ "${USE_STEAM_OVERLAY:-0}" == "1" && ! -S "$STEAM_RT/tmp/.X11-unix/X0" ]]; then
+        steam_ready=0
+      fi
+      if [[ $steam_ready -eq 0 ]]; then
+        %{{{pkgs.libnotify}}}/bin/notify-send -u critical "Steam Not Running" "Sandboxed Steam must be running for Steam integration/overlay."
+        echo "ERROR: Sandboxed Steam is not running ($STEAM_RT); launch Steam first or disable Steam sandbox bridging." >&2
+        exit 1
+      fi
+
+      if [[ "${USE_SANDBOX:-0}" != "0" ]]; then
+        STEAM_TMP_SHM+=(--share-pid --no-landlock --shm-dir "$STEAM_RT/shm")
+        if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
+          STEAM_TMP_SHM+=(--tmp-dir "$STEAM_RT/tmp" --x11-dir "$STEAM_RT/tmp/.X11-unix")
+        fi
+      else
+        STEAM_UNSANDBOXED_WRAP=(
+          %{{{bwrapBin}}}
+          --dev-bind / /
+          --bind /proc /proc
+          --unshare-user
+          --uid "$ORIG_UID"
+          --gid "$ORIG_GID"
+          --bind "$STEAM_RT/shm" /dev/shm
+        )
+        if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
+          STEAM_UNSANDBOXED_WRAP+=(
+            --bind "$STEAM_RT/tmp" /tmp
+            --ro-bind "$STEAM_RT/tmp/.X11-unix" /tmp/.X11-unix
+            --setenv DISPLAY :0
+          )
+        fi
+      fi
+    else
+      STEAM_TMP_SHM+=(--share-pid --no-landlock --shm passthrough)
+      if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
+        STEAM_TMP_SHM+=(--tmp passthrough --x11 passthrough)
+      fi
+    fi
   fi
 fi
 
@@ -401,9 +462,16 @@ fi
 
 DISPLAY_ARGS=()
 if [[ "$PROTON_ENABLE_WAYLAND" == "1" ]]; then
-  DISPLAY_ARGS+=(--wayland passthrough --x11 "${UMU_X11_MODE:-passthrough}")
+  DISPLAY_ARGS+=(--wayland passthrough)
 else
-  DISPLAY_ARGS+=(--no-wayland --x11 "${UMU_X11_MODE:-passthrough}")
+  DISPLAY_ARGS+=(--no-wayland)
+fi
+if [[ -n "${UMU_X11_DIR:-}" ]]; then
+  DISPLAY_ARGS+=(--x11-dir "$UMU_X11_DIR")
+elif [[ "${UMU_X11_MODE:-passthrough}" == "dir" ]]; then
+  DISPLAY_ARGS+=(--x11 off)
+else
+  DISPLAY_ARGS+=(--x11 "${UMU_X11_MODE:-passthrough}")
 fi
 
 EXTRA_SB_ARGS=()
@@ -431,8 +499,16 @@ else
   EXTRA_SB_ARGS+=(--webcam off)
 fi
 [[ -n "${UMU_DBUS_MODE:-}" ]] && EXTRA_SB_ARGS+=(--dbus "$UMU_DBUS_MODE")
-[[ -n "${UMU_SHM_MODE:-}" ]] && EXTRA_SB_ARGS+=(--shm "$UMU_SHM_MODE")
-[[ -n "${UMU_TMP_MODE:-}" ]] && EXTRA_SB_ARGS+=(--tmp "$UMU_TMP_MODE")
+if [[ -n "${UMU_SHM_DIR:-}" ]]; then
+  EXTRA_SB_ARGS+=(--shm-dir "$UMU_SHM_DIR")
+elif [[ -n "${UMU_SHM_MODE:-}" && "${UMU_SHM_MODE}" != "dir" ]]; then
+  EXTRA_SB_ARGS+=(--shm "$UMU_SHM_MODE")
+fi
+if [[ -n "${UMU_TMP_DIR:-}" ]]; then
+  EXTRA_SB_ARGS+=(--tmp-dir "$UMU_TMP_DIR")
+elif [[ -n "${UMU_TMP_MODE:-}" && "${UMU_TMP_MODE}" != "dir" ]]; then
+  EXTRA_SB_ARGS+=(--tmp "$UMU_TMP_MODE")
+fi
 if [[ "${UMU_LANDLOCK:-0}" == "1" ]]; then
   EXTRA_SB_ARGS+=(--landlock)
 else
@@ -509,10 +585,22 @@ if [[ "${USE_SANDBOX:-0}" != "0" ]]; then
     -- env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}"
   )
 else
-  OVERLAY_EXEC_CMD=(
-    unshare --user --map-user="$ORIG_UID" --map-group="$ORIG_GID" env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" app2unit -a "umu-$prefix_name" -d "UMU - $prefix_name" -- "${CMD[@]}"
-  )
+  if [[ ${#STEAM_UNSANDBOXED_WRAP[@]} -gt 0 ]]; then
+    OVERLAY_EXEC_CMD=(
+      "${STEAM_UNSANDBOXED_WRAP[@]}"
+      env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}"
+    )
+  else
+    OVERLAY_EXEC_CMD=(
+      unshare --user --map-user="$ORIG_UID" --map-group="$ORIG_GID" env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}"
+    )
+  fi
 fi
+
+if command -v scan-umu-for-lnk >/dev/null 2>&1; then
+  scan-umu-for-lnk --save-prefix-settings --prefix "$prefix_name" >/dev/null 2>&1 || true
+fi
+UMU_LAUNCHED=1
 
 run_overlay_app() {
   unshare -r -m bash -c '
@@ -527,7 +615,7 @@ if [[ "$USE_VPN" == "1" ]]; then
    export _VPN_LD_PRELOAD="$LD_PRELOAD"
    export _VPN_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
 
-   exec vpnify sh -c '
+   vpnify sh -c '
      export LD_PRELOAD="$_VPN_LD_PRELOAD"
      export LD_LIBRARY_PATH="$_VPN_LD_LIBRARY_PATH"
      "$0"

@@ -44,7 +44,6 @@ const SIGINT: i32 = 2;
 const SIGQUIT: i32 = 3;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
-const PR_SET_PDEATHSIG: i32 = 1;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const SYS_SECCOMP: i64 = 317;
 const SECCOMP_SET_MODE_FILTER: usize = 1;
@@ -961,23 +960,13 @@ fn signal_pipe(pipe_path: &str, msg: &str) {
     }
 }
 
-fn start_singbox_services(
-    bin_path: &str,
-    config_path: &str,
-    sock_path: &str,
-    bridge_addr: &str,
-    no_scope: bool,
-) {
-    let pdeath = usize::try_from(SIGKILL).unwrap_or(9);
+fn start_singbox_services(bin_path: &str, config_path: &str, sock_path: &str, bridge_addr: &str) {
     if !sock_path.is_empty() && !bridge_addr.is_empty() {
         let mut bridge_cmd = Command::new("rust-bridge");
         bridge_cmd.args(["-r", "listen", "-s", sock_path, "--address", bridge_addr]);
         unsafe {
             bridge_cmd.pre_exec(move || {
                 unblock_signals();
-                if no_scope {
-                    prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
-                }
                 Ok(())
             });
         }
@@ -995,9 +984,6 @@ fn start_singbox_services(
     unsafe {
         sb_cmd.pre_exec(move || {
             unblock_signals();
-            if no_scope {
-                prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
-            }
             Ok(())
         });
     }
@@ -1062,7 +1048,6 @@ struct ExecutorCli {
     xwayland_bin: String,
     user_id: u32,
     group_id: u32,
-    no_scope: bool,
 }
 
 fn parse_executor_cli() -> ExecutorCli {
@@ -1131,10 +1116,6 @@ fn parse_executor_cli() -> ExecutorCli {
                 cli.group_id = v.parse().unwrap_or(0);
                 i += 2;
             }
-            ("--no-scope", _) => {
-                cli.no_scope = true;
-                i += 1;
-            }
             _ => i += 1,
         }
     }
@@ -1166,7 +1147,6 @@ fn start_initial_services(cli: &ExecutorCli) {
             &cli.singbox_config,
             &cli.singbox_sock,
             &cli.singbox_bridge,
-            cli.no_scope,
         );
     }
 
@@ -1178,14 +1158,9 @@ fn start_initial_services(cli: &ExecutorCli) {
         };
         let mut x_cmd = Command::new(x_bin);
         x_cmd.args(["-nolisten", "local"]);
-        let no_scope = cli.no_scope;
-        let pdeath = usize::try_from(SIGKILL).unwrap_or(9);
         unsafe {
             x_cmd.pre_exec(move || {
                 unblock_signals();
-                if no_scope {
-                    prctl(PR_SET_PDEATHSIG, pdeath, 0, 0, 0);
-                }
                 Ok(())
             });
         }

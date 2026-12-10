@@ -46,6 +46,8 @@ struct SbConfigFile {
     network: String,
     wayland: SbWaylandSection,
     x11: String,
+    #[serde(default)]
+    x11_dir: Option<String>,
     pulse: String,
     pipewire: String,
     microphone: String,
@@ -53,7 +55,11 @@ struct SbConfigFile {
     stream_audio: String,
     webcam: Value,
     shm: String,
+    #[serde(default)]
+    shm_dir: Option<String>,
     tmp: String,
+    #[serde(default)]
+    tmp_dir: Option<String>,
     dbus: SbDbusSection,
     seccomp: SbSeccompSection,
     bins: BTreeMap<String, String>,
@@ -80,6 +86,7 @@ pub struct SbRunConfig {
     pub network: String,
     pub wayland: String,
     pub x11: String,
+    pub x11_dir: Option<String>,
     pub pulse: String,
     pub pipewire: String,
     pub microphone: String,
@@ -87,7 +94,9 @@ pub struct SbRunConfig {
     pub webcam: String,
     pub dbus: String,
     pub shm: String,
+    pub shm_dir: Option<String>,
     pub tmp: String,
+    pub tmp_dir: Option<String>,
     pub hw: SandboxHwFlags,
     pub sec: SandboxSecurityFlags,
     pub runtime: SandboxRuntimeFlags,
@@ -181,6 +190,33 @@ pub fn rule_syscall_name(raw: &str) -> &str {
         .map_or(after_prio, |(name, _)| name.trim())
 }
 
+fn norm_opt_dir(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn load_syscalls_set(syscalls_path: &Path) -> Result<BTreeSet<String>, String> {
+    let sys_raw = fs::read_to_string(syscalls_path)
+        .map_err(|e| format!("missing syscalls_file '{}': {e}", syscalls_path.display()))?;
+    let sys_val: Value = serde_json::from_str(&sys_raw)
+        .map_err(|e| format!("invalid syscalls JSON '{}': {e}", syscalls_path.display()))?;
+
+    let mut syscalls = BTreeSet::new();
+    for arch in ["x86_64", "i386"] {
+        if let Some(obj) = sys_val.get(arch).and_then(Value::as_object) {
+            for key in obj.keys() {
+                syscalls.insert(key.clone());
+            }
+        }
+    }
+    if syscalls.is_empty() {
+        return Err(format!(
+            "syscalls_file '{}' contains no syscalls",
+            syscalls_path.display()
+        ));
+    }
+    Ok(syscalls)
+}
+
 impl SbRunConfig {
     /// Loads the declarative `sb-run` configuration and syscall table.
     ///
@@ -206,26 +242,7 @@ impl SbRunConfig {
                 singbox_config_path.display()
             ));
         }
-        let syscalls_path = expand_path_vars(&parsed.syscalls_file);
-        let sys_raw = fs::read_to_string(&syscalls_path)
-            .map_err(|e| format!("missing syscalls_file '{}': {e}", syscalls_path.display()))?;
-        let sys_val: Value = serde_json::from_str(&sys_raw)
-            .map_err(|e| format!("invalid syscalls JSON '{}': {e}", syscalls_path.display()))?;
-
-        let mut syscalls = BTreeSet::new();
-        for arch in ["x86_64", "i386"] {
-            if let Some(obj) = sys_val.get(arch).and_then(Value::as_object) {
-                for key in obj.keys() {
-                    syscalls.insert(key.clone());
-                }
-            }
-        }
-        if syscalls.is_empty() {
-            return Err(format!(
-                "syscalls_file '{}' contains no syscalls",
-                syscalls_path.display()
-            ));
-        }
+        let syscalls = load_syscalls_set(&expand_path_vars(&parsed.syscalls_file))?;
 
         let bool_flag = |key: &str| -> Result<bool, String> {
             parsed
@@ -244,10 +261,19 @@ impl SbRunConfig {
             }
         }
 
+        let x11_dir = norm_opt_dir(parsed.x11_dir);
+        let shm_dir = norm_opt_dir(parsed.shm_dir);
+        let tmp_dir = norm_opt_dir(parsed.tmp_dir);
+
         Ok(Self {
             network: parsed.network,
             wayland: parsed.wayland.mode,
-            x11: parsed.x11,
+            x11: if x11_dir.is_some() {
+                "dir".into()
+            } else {
+                parsed.x11
+            },
+            x11_dir,
             pulse: parsed.pulse,
             pipewire: parsed.pipewire,
             microphone: parsed.microphone,
@@ -258,8 +284,18 @@ impl SbRunConfig {
                 _ => "off".into(),
             },
             dbus: parsed.dbus.mode,
-            shm: parsed.shm,
-            tmp: parsed.tmp,
+            shm: if shm_dir.is_some() {
+                "dir".into()
+            } else {
+                parsed.shm
+            },
+            shm_dir,
+            tmp: if tmp_dir.is_some() {
+                "dir".into()
+            } else {
+                parsed.tmp
+            },
+            tmp_dir,
             hw: SandboxHwFlags {
                 gpu: bool_flag("gpu")?,
                 gamepad: bool_flag("gamepad")?,
@@ -370,6 +406,7 @@ pub struct SandboxFormData {
     pub singbox_config: String,
     pub wayland: String,
     pub x11: String,
+    pub x11_dir: String,
     pub pulse: String,
     pub pipewire: String,
     pub microphone: String,
@@ -378,7 +415,9 @@ pub struct SandboxFormData {
     pub dbus: String,
     pub dbus_args: String,
     pub shm: String,
+    pub shm_dir: String,
     pub tmp: String,
+    pub tmp_dir: String,
     pub hw: SandboxHwFlags,
     pub sec: SandboxSecurityFlags,
     pub runtime: SandboxRuntimeFlags,
@@ -401,6 +440,7 @@ impl SandboxFormData {
             singbox_config: String::new(),
             wayland: decl.wayland.clone(),
             x11: decl.x11.clone(),
+            x11_dir: decl.x11_dir.clone().unwrap_or_default(),
             pulse: decl.pulse.clone(),
             pipewire: decl.pipewire.clone(),
             microphone: decl.microphone.clone(),
@@ -409,7 +449,9 @@ impl SandboxFormData {
             dbus: decl.dbus.clone(),
             dbus_args: String::new(),
             shm: decl.shm.clone(),
+            shm_dir: decl.shm_dir.clone().unwrap_or_default(),
             tmp: decl.tmp.clone(),
+            tmp_dir: decl.tmp_dir.clone().unwrap_or_default(),
             hw: decl.hw,
             sec: decl.sec,
             runtime: decl.runtime,
@@ -1549,6 +1591,7 @@ pub struct SandboxOptionsWidget {
     pub entry_singbox: gtk4::Entry,
     pub combo_wayland: Option<gtk4::ComboBoxText>,
     pub combo_x11: gtk4::ComboBoxText,
+    pub entry_x11_dir: gtk4::Entry,
     pub combo_pulse: gtk4::ComboBoxText,
     pub combo_pipewire: gtk4::ComboBoxText,
     pub combo_microphone: gtk4::ComboBoxText,
@@ -1573,7 +1616,9 @@ pub struct SandboxOptionsWidget {
     pub toggle_share_pid: gtk4::CheckButton,
     pub toggle_vpnify: gtk4::CheckButton,
     pub combo_shm: gtk4::ComboBoxText,
+    pub entry_shm_dir: gtk4::Entry,
     pub combo_tmp: gtk4::ComboBoxText,
+    pub entry_tmp_dir: gtk4::Entry,
     pub bridges_widget: BridgesListWidget,
     pub entry_dbus: gtk4::Entry,
     pub entry_bwrap: gtk4::Entry,
@@ -1652,10 +1697,63 @@ fn build_singbox_row(
     SingboxRowControls { row, entry }
 }
 
+fn build_dir_override_row(
+    parent: &gtk4::Window,
+    label_text: &str,
+    placeholder: &str,
+    initial_val: &str,
+    combo: &gtk4::ComboBoxText,
+) -> (gtk4::Box, gtk4::Entry) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    if !label_text.is_empty() {
+        let lbl = gtk4::Label::builder().label(label_text).xalign(0.0).build();
+        row.append(&lbl);
+    }
+    let entry = gtk4::Entry::builder()
+        .placeholder_text(placeholder)
+        .hexpand(true)
+        .build();
+    entry.set_text(initial_val);
+    let btn_pick = gtk4::Button::with_label("...");
+    btn_pick.set_tooltip_text(Some("Выбрать каталог"));
+    row.append(&entry);
+    row.append(&btn_pick);
+
+    let w_pick = parent.clone();
+    let e_pick = entry.clone();
+    btn_pick.connect_clicked(move |_| {
+        let dlg = gtk4::FileChooserNative::builder()
+            .title("Выберите каталог")
+            .transient_for(&w_pick)
+            .action(gtk4::FileChooserAction::SelectFolder)
+            .build();
+        let ee = e_pick.clone();
+        dlg.connect_response(move |d, resp| {
+            if resp == gtk4::ResponseType::Accept
+                && let Some(f) = d.file()
+                && let Some(p) = f.path()
+            {
+                ee.set_text(&p.to_string_lossy());
+            }
+            d.destroy();
+        });
+        dlg.show();
+    });
+
+    row.set_visible(combo.active_id().as_deref() == Some("dir"));
+    let row_vis = row.clone();
+    combo.connect_changed(move |c| {
+        row_vis.set_visible(c.active_id().as_deref() == Some("dir"));
+    });
+
+    (row, entry)
+}
+
 struct SubsysGridWidgets {
     grid: gtk4::Grid,
     combo_wayland: Option<gtk4::ComboBoxText>,
     combo_x11: gtk4::ComboBoxText,
+    entry_x11_dir: gtk4::Entry,
     combo_pulse: gtk4::ComboBoxText,
     combo_pipewire: gtk4::ComboBoxText,
     combo_microphone: gtk4::ComboBoxText,
@@ -1667,18 +1765,28 @@ struct SubsysGridWidgets {
     webcam_node_toggles: Vec<(u32, gtk4::CheckButton)>,
 }
 
+struct DisplayAudioGridResult {
+    combo_wayland: Option<gtk4::ComboBoxText>,
+    combo_x11: gtk4::ComboBoxText,
+    entry_x11_dir: gtk4::Entry,
+    combo_pipewire: gtk4::ComboBoxText,
+    combo_pulse: gtk4::ComboBoxText,
+    next_row: i32,
+}
+
 fn attach_display_and_audio_combos(
+    parent: &gtk4::Window,
     grid: &gtk4::Grid,
     mode: SandboxUiMode,
     init: &SandboxFormData,
-) -> (
-    Option<gtk4::ComboBoxText>,
-    gtk4::ComboBoxText,
-    gtk4::ComboBoxText,
-    gtk4::ComboBoxText,
-    i32,
-) {
+) -> DisplayAudioGridResult {
     let mut row = 0;
+    let x11_opts = [
+        ("off", "Отключен"),
+        ("passthrough", "Прямой (/tmp/.X11-unix)"),
+        ("sandboxed", "Изолированный (xwayland-satellite)"),
+        ("dir", "Внешний каталог (--x11-dir)"),
+    ];
     let (cmb_wl, cmb_x11) = if mode == SandboxUiMode::Standalone {
         let (wl_box, wl) = create_labelled_combo(
             "Wayland:",
@@ -1689,33 +1797,27 @@ fn attach_display_and_audio_combos(
             ],
             &init.wayland,
         );
-        let (x11_box, x11) = create_labelled_combo(
-            "X11:",
-            &[
-                ("off", "Отключен"),
-                ("passthrough", "Прямой (/tmp/.X11-unix)"),
-                ("sandboxed", "Изолированный (xwayland-satellite)"),
-            ],
-            &init.x11,
-        );
+        let (x11_box, x11) = create_labelled_combo("X11:", &x11_opts, &init.x11);
         grid.attach(&wl_box, 0, row, 1, 1);
         grid.attach(&x11_box, 1, row, 1, 1);
         row += 1;
         (Some(wl), x11)
     } else {
-        let (x11_box, x11) = create_labelled_combo(
-            "XWayland (X11):",
-            &[
-                ("passthrough", "Прямой доступ (Хост X11)"),
-                ("sandboxed", "Изолированный (xwayland-satellite)"),
-                ("off", "Отключен"),
-            ],
-            &init.x11,
-        );
+        let (x11_box, x11) = create_labelled_combo("XWayland (X11):", &x11_opts, &init.x11);
         grid.attach(&x11_box, 0, row, 2, 1);
         row += 1;
         (None, x11)
     };
+
+    let (x11_dir_row, entry_x11_dir) = build_dir_override_row(
+        parent,
+        "Каталог X11:",
+        "/run/user/1000/.nixpak/.../runtime/tmp/.X11-unix",
+        &init.x11_dir,
+        &cmb_x11,
+    );
+    grid.attach(&x11_dir_row, 0, row, 2, 1);
+    row += 1;
 
     let (pw_box, cmb_pw) = create_labelled_combo(
         "PipeWire:",
@@ -1738,7 +1840,14 @@ fn attach_display_and_audio_combos(
     grid.attach(&pw_box, 0, row, 1, 1);
     grid.attach(&pulse_box, 1, row, 1, 1);
     row += 1;
-    (cmb_wl, cmb_x11, cmb_pw, cmb_pulse, row)
+    DisplayAudioGridResult {
+        combo_wayland: cmb_wl,
+        combo_x11: cmb_x11,
+        entry_x11_dir,
+        combo_pipewire: cmb_pw,
+        combo_pulse: cmb_pulse,
+        next_row: row,
+    }
 }
 
 fn build_webcam_widgets(
@@ -1813,13 +1922,17 @@ fn build_webcam_widgets(
     (cam_box, cmb_cam, nodes_box, node_toggles)
 }
 
-fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridWidgets {
+fn build_subsys_grid(
+    parent: &gtk4::Window,
+    mode: SandboxUiMode,
+    init: &SandboxFormData,
+) -> SubsysGridWidgets {
     let grid = gtk4::Grid::new();
     grid.set_column_spacing(12);
     grid.set_row_spacing(8);
 
-    let combo_wayland = attach_display_and_audio_combos(&grid, mode, init);
-    let mut row = combo_wayland.4;
+    let da = attach_display_and_audio_combos(parent, &grid, mode, init);
+    let mut row = da.next_row;
 
     let (mic_box, cmb_mic) = create_labelled_combo(
         "Микрофон:",
@@ -1860,10 +1973,11 @@ fn build_subsys_grid(mode: SandboxUiMode, init: &SandboxFormData) -> SubsysGridW
 
     SubsysGridWidgets {
         grid,
-        combo_wayland: combo_wayland.0,
-        combo_x11: combo_wayland.1,
-        combo_pipewire: combo_wayland.2,
-        combo_pulse: combo_wayland.3,
+        combo_wayland: da.combo_wayland,
+        combo_x11: da.combo_x11,
+        entry_x11_dir: da.entry_x11_dir,
+        combo_pipewire: da.combo_pipewire,
+        combo_pulse: da.combo_pulse,
         combo_microphone: cmb_mic,
         combo_stream_audio: cmb_stream,
         toggle_gpu: chk_gpu,
@@ -1887,7 +2001,9 @@ struct AdvWidgets {
     toggle_share_pid: gtk4::CheckButton,
     toggle_vpnify: gtk4::CheckButton,
     combo_shm: gtk4::ComboBoxText,
+    entry_shm_dir: gtk4::Entry,
     combo_tmp: gtk4::ComboBoxText,
+    entry_tmp_dir: gtk4::Entry,
     bridges_widget: BridgesListWidget,
     entry_dbus: gtk4::Entry,
     entry_bwrap: gtk4::Entry,
@@ -1982,10 +2098,17 @@ struct AdvGridControls {
     toggle_share_pid: gtk4::CheckButton,
     toggle_vpnify: gtk4::CheckButton,
     combo_shm: gtk4::ComboBoxText,
+    entry_shm_dir: gtk4::Entry,
     combo_tmp: gtk4::ComboBoxText,
+    entry_tmp_dir: gtk4::Entry,
+    next_row: i32,
 }
 
-fn build_adv_toggles_grid(mode: SandboxUiMode, init: &SandboxFormData) -> AdvGridControls {
+fn build_adv_toggles_grid(
+    parent: &gtk4::Window,
+    mode: SandboxUiMode,
+    init: &SandboxFormData,
+) -> AdvGridControls {
     let grid = gtk4::Grid::new();
     grid.set_column_spacing(14);
     grid.set_row_spacing(8);
@@ -2026,29 +2149,34 @@ fn build_adv_toggles_grid(mode: SandboxUiMode, init: &SandboxFormData) -> AdvGri
     toggle_vpnify.set_active(init.runtime.vpnify);
     grid.attach(&toggle_vpnify, 1, 2, 1, 1);
 
-    let (shm_box, combo_shm) = create_labelled_combo(
-        "/dev/shm:",
-        &[
-            ("sandboxed", "Изолированный"),
-            ("passthrough", "Прямой (хост)"),
-        ],
-        &init.shm,
-    );
+    let runtime_dir_opts = [
+        ("sandboxed", "Изолированный"),
+        ("tmpfs", "Временный (Tmpfs)"),
+        ("passthrough", "Прямой (хост)"),
+        ("dir", "Каталог (--*-dir)"),
+    ];
+    let (shm_box, combo_shm) = create_labelled_combo("/dev/shm:", &runtime_dir_opts, &init.shm);
     grid.attach(&shm_box, 0, 3, 1, 1);
 
-    let (tmp_box, combo_tmp) = create_labelled_combo(
-        "/tmp:",
-        &[
-            ("sandboxed", "Изолированный"),
-            ("passthrough", "Прямой (хост)"),
-        ],
-        &init.tmp,
-    );
+    let (tmp_box, combo_tmp) = create_labelled_combo("/tmp:", &runtime_dir_opts, &init.tmp);
     grid.attach(&tmp_box, 1, 3, 1, 1);
+
+    let (shm_dir_row, entry_shm_dir) = build_dir_override_row(
+        parent,
+        "shm:",
+        "Путь для /dev/shm",
+        &init.shm_dir,
+        &combo_shm,
+    );
+    grid.attach(&shm_dir_row, 0, 4, 1, 1);
+
+    let (tmp_dir_row, entry_tmp_dir) =
+        build_dir_override_row(parent, "tmp:", "Путь для /tmp", &init.tmp_dir, &combo_tmp);
+    grid.attach(&tmp_dir_row, 1, 4, 1, 1);
 
     let toggle_flatpak_portal = gtk4::CheckButton::with_label("Flatpak Portal (Zypak/PV)");
     toggle_flatpak_portal.set_active(init.flatpak_portal);
-    grid.attach(&toggle_flatpak_portal, 0, 4, 2, 1);
+    grid.attach(&toggle_flatpak_portal, 0, 5, 2, 1);
 
     AdvGridControls {
         grid,
@@ -2060,7 +2188,10 @@ fn build_adv_toggles_grid(mode: SandboxUiMode, init: &SandboxFormData) -> AdvGri
         toggle_share_pid,
         toggle_vpnify,
         combo_shm,
+        entry_shm_dir,
         combo_tmp,
+        entry_tmp_dir,
+        next_row: 6,
     }
 }
 
@@ -2077,12 +2208,12 @@ fn build_adv_section(
     adv_box.set_margin_start(4);
     adv_box.set_margin_end(4);
 
-    let g = build_adv_toggles_grid(mode, init);
+    let g = build_adv_toggles_grid(parent, mode, init);
     let adv_grid = g.grid;
 
     let (seccomp_box, chk_seccomp, btn_seccomp_edit, seccomp_state) =
         build_seccomp_controls(parent, decl, ui_cfg, mode, init);
-    adv_grid.attach(&seccomp_box, 0, 4, 2, 1);
+    adv_grid.attach(&seccomp_box, 0, g.next_row, 2, 1);
 
     adv_box.append(&adv_grid);
     let bridges_widget = BridgesListWidget::new(ui_cfg);
@@ -2126,7 +2257,9 @@ fn build_adv_section(
         toggle_share_pid: g.toggle_share_pid,
         toggle_vpnify: g.toggle_vpnify,
         combo_shm: g.combo_shm,
+        entry_shm_dir: g.entry_shm_dir,
         combo_tmp: g.combo_tmp,
+        entry_tmp_dir: g.entry_tmp_dir,
         bridges_widget,
         entry_dbus: dbus_entry,
         entry_bwrap: bwrap_entry,
@@ -2225,7 +2358,7 @@ impl SandboxOptionsWidget {
             sb_row_vis.set_visible(c.active_id().as_deref() == Some("singbox"));
         });
 
-        let sub = build_subsys_grid(mode, init);
+        let sub = build_subsys_grid(parent, mode, init);
         container.append(&sub.grid);
 
         let paths_widget = PathsListWidget::new(parent);
@@ -2245,6 +2378,7 @@ impl SandboxOptionsWidget {
             entry_singbox: sb_controls.entry,
             combo_wayland: sub.combo_wayland,
             combo_x11: sub.combo_x11,
+            entry_x11_dir: sub.entry_x11_dir,
             combo_pulse: sub.combo_pulse,
             combo_pipewire: sub.combo_pipewire,
             combo_microphone: sub.combo_microphone,
@@ -2269,7 +2403,9 @@ impl SandboxOptionsWidget {
             toggle_share_pid: adv.toggle_share_pid,
             toggle_vpnify: adv.toggle_vpnify,
             combo_shm: adv.combo_shm,
+            entry_shm_dir: adv.entry_shm_dir,
             combo_tmp: adv.combo_tmp,
+            entry_tmp_dir: adv.entry_tmp_dir,
             bridges_widget: adv.bridges_widget,
             entry_dbus: adv.entry_dbus,
             entry_bwrap: adv.entry_bwrap,
@@ -2293,6 +2429,9 @@ impl SandboxOptionsWidget {
             c.active_id()
                 .map_or_else(|| fallback.to_string(), |s| s.to_string())
         };
+        let x11 = combo_val(&self.combo_x11, &self.decl.x11);
+        let shm = combo_val(&self.combo_shm, &self.decl.shm);
+        let tmp = combo_val(&self.combo_tmp, &self.decl.tmp);
         SandboxFormData {
             network: combo_val(&self.combo_net, &self.decl.network),
             singbox_config: self.entry_singbox.text().trim().to_string(),
@@ -2300,7 +2439,12 @@ impl SandboxOptionsWidget {
                 || self.decl.wayland.clone(),
                 |c| combo_val(c, &self.decl.wayland),
             ),
-            x11: combo_val(&self.combo_x11, &self.decl.x11),
+            x11_dir: if x11 == "dir" {
+                self.entry_x11_dir.text().trim().to_string()
+            } else {
+                String::new()
+            },
+            x11,
             pulse: combo_val(&self.combo_pulse, &self.decl.pulse),
             pipewire: combo_val(&self.combo_pipewire, &self.decl.pipewire),
             microphone: combo_val(&self.combo_microphone, &self.decl.microphone),
@@ -2324,8 +2468,18 @@ impl SandboxOptionsWidget {
             },
             dbus: combo_val(&self.combo_dbus, &self.decl.dbus),
             dbus_args: self.entry_dbus.text().to_string(),
-            shm: combo_val(&self.combo_shm, &self.decl.shm),
-            tmp: combo_val(&self.combo_tmp, &self.decl.tmp),
+            shm_dir: if shm == "dir" {
+                self.entry_shm_dir.text().trim().to_string()
+            } else {
+                String::new()
+            },
+            shm,
+            tmp_dir: if tmp == "dir" {
+                self.entry_tmp_dir.text().trim().to_string()
+            } else {
+                String::new()
+            },
+            tmp,
             hw: SandboxHwFlags {
                 gpu: self.toggle_gpu.is_active(),
                 gamepad: self.toggle_gamepad.is_active(),
@@ -2359,6 +2513,7 @@ impl SandboxOptionsWidget {
             c.set_active_id(Some(&data.wayland));
         }
         self.combo_x11.set_active_id(Some(&data.x11));
+        self.entry_x11_dir.set_text(&data.x11_dir);
         self.combo_pulse.set_active_id(Some(&data.pulse));
         self.combo_pipewire.set_active_id(Some(&data.pipewire));
         self.combo_microphone.set_active_id(Some(&data.microphone));
@@ -2408,7 +2563,9 @@ impl SandboxOptionsWidget {
         self.toggle_share_pid.set_active(data.runtime.share_pid);
         self.toggle_vpnify.set_active(data.runtime.vpnify);
         self.combo_shm.set_active_id(Some(&data.shm));
+        self.entry_shm_dir.set_text(&data.shm_dir);
         self.combo_tmp.set_active_id(Some(&data.tmp));
+        self.entry_tmp_dir.set_text(&data.tmp_dir);
         self.bridges_widget.load_rules(&data.bridges);
         self.entry_dbus.set_text(&data.dbus_args);
         self.entry_bwrap.set_text(&data.bwrap_args);
@@ -2432,15 +2589,26 @@ impl SandboxOptionsWidget {
             d.microphone.clone(),
             "--stream-audio".into(),
             d.stream_audio.clone(),
-            "--x11".into(),
-            d.x11.clone(),
             "--dbus".into(),
             d.dbus.clone(),
-            "--shm".into(),
-            d.shm.clone(),
-            "--tmp".into(),
-            d.tmp.clone(),
         ];
+        push_dir_or_mode(&mut args, "--x11", "--x11-dir", &d.x11, &d.x11_dir, "off");
+        push_dir_or_mode(
+            &mut args,
+            "--shm",
+            "--shm-dir",
+            &d.shm,
+            &d.shm_dir,
+            "sandboxed",
+        );
+        push_dir_or_mode(
+            &mut args,
+            "--tmp",
+            "--tmp-dir",
+            &d.tmp,
+            &d.tmp_dir,
+            "sandboxed",
+        );
         if self.mode == SandboxUiMode::Standalone {
             args.push("--wayland".into());
             args.push(d.wayland.clone());
@@ -2506,6 +2674,28 @@ impl SandboxOptionsWidget {
 
     pub fn add_path(&self, path: &str, mode: BindMode) {
         self.paths_widget.add_path(path, mode);
+    }
+}
+
+fn push_dir_or_mode(
+    args: &mut Vec<String>,
+    mode_flag: &str,
+    dir_flag: &str,
+    mode_val: &str,
+    dir_val: &str,
+    empty_fallback: &str,
+) {
+    let trimmed_dir = dir_val.trim();
+    if mode_val == "dir" && !trimmed_dir.is_empty() {
+        args.push(dir_flag.into());
+        args.push(trimmed_dir.to_string());
+    } else {
+        args.push(mode_flag.into());
+        args.push(if mode_val == "dir" {
+            empty_fallback.to_string()
+        } else {
+            mode_val.to_string()
+        });
     }
 }
 

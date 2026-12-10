@@ -20,7 +20,6 @@ fn run_application(cfg: &RustHelpersConfig, options: &UmuOptionsWidget) {
     let target_exe = &actual_exe;
     let raw_args = &data.args;
     let wrapper = &cfg.bins.umu_run_wrapper;
-    let scanner = &cfg.bins.scan_umu_for_lnk;
 
     let cmd_str = if raw_args.contains("%command%") {
         let parts: Vec<&str> = raw_args.splitn(2, "%command%").collect();
@@ -35,7 +34,7 @@ fn run_application(cfg: &RustHelpersConfig, options: &UmuOptionsWidget) {
 
     Command::new("sh")
         .arg("-c")
-        .arg(format!("{cmd_str}; {scanner}"))
+        .arg(cmd_str)
         .envs(&envs)
         .spawn()
         .ok();
@@ -115,6 +114,8 @@ fn build_initial_data(cfg: &RustHelpersConfig, filepath: &str) -> UmuShortcutDat
         .unwrap_or_else(|| d.x11.clone());
     data.steam.steam =
         env::var("USE_STEAM_INTEGRATION").map_or(d.steam.steam_integration, |v| v == "1");
+    data.steam.steam_sandboxed =
+        env::var("USE_STEAM_SANDBOXED").map_or(d.steam.steam_sandboxed, |v| v == "1");
     data.isolation.vpn = env::var("USE_VPN").map_or(d.isolation.vpn, |v| v == "1");
     data.isolation.sandbox = env::var("USE_SANDBOX").map_or(d.isolation.sandbox, |v| v == "1");
     data.isolation.gamepad = env::var("USE_GAMEPAD").map_or(d.isolation.gamepad, |v| v == "1");
