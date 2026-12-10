@@ -951,9 +951,9 @@ let
         };
 
         env = lib.mkOption {
-          type = lib.types.attrsOf lib.types.str;
+          type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
           default = { };
-          description = "Environment variables injected into the sandbox.";
+          description = "Environment variables injected into or unset (null) inside the sandbox.";
         };
         bridges = lib.mkOption {
           type = lib.types.listOf lib.types.str;

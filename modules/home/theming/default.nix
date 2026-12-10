@@ -65,7 +65,7 @@ let
     disableMinSize = true;
     winNativeTitleBar = true;
     enabledThemes = [
-      #"transparent.css"
+      "transparent.css"
     ];
     plugins = {
       CommandsAPI.enabled = true;

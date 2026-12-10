@@ -1419,7 +1419,7 @@ struct SandboxConfig {
     dev_binds: Vec<String>,
     mkdir_dirs: Vec<String>,
     bwrap_extra_args: Vec<String>,
-    extra_env: Vec<String>,
+    env_overrides: BTreeMap<String, Option<String>>,
     singbox_bin: PathBuf,
     singbox_config: PathBuf,
     singbox_json: Option<String>,
@@ -1507,7 +1507,7 @@ impl SandboxConfig {
             dev_binds: Vec::new(),
             mkdir_dirs: Vec::new(),
             bwrap_extra_args: Vec::new(),
-            extra_env: Vec::new(),
+            env_overrides: BTreeMap::new(),
             singbox_bin: PathBuf::new(),
             singbox_config: PathBuf::new(),
             singbox_json: None,
@@ -1733,9 +1733,12 @@ impl SandboxConfig {
                 match v {
                     JsonValue::Str(s) => {
                         let expanded = expand_env_path(s, &self.allowed_env_vars);
-                        self.extra_env.push(format!("{k}={expanded}"));
+                        self.env_overrides.insert(k.clone(), Some(expanded));
                     }
-                    _ => fail_exit(&format!("config field 'env.{k}' must be a string")),
+                    JsonValue::Null => {
+                        self.env_overrides.insert(k.clone(), None);
+                    }
+                    _ => fail_exit(&format!("config field 'env.{k}' must be a string or null")),
                 }
             }
         }
@@ -2512,6 +2515,27 @@ fn parse_bins_and_net_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
     true
 }
 
+fn apply_cli_env_flag(cfg: &mut SandboxConfig, flag: &str, val: &str) {
+    match flag {
+        "--env" => {
+            if let Some((k, v)) = val.split_once('=')
+                && !k.is_empty()
+            {
+                cfg.env_overrides.insert(k.to_string(), Some(v.to_string()));
+            } else {
+                fail_exit(&format!("invalid --env '{val}', expected KEY=VAL"));
+            }
+        }
+        "--unsetenv" => {
+            if val.is_empty() || val.contains('=') {
+                fail_exit(&format!("invalid --unsetenv '{val}'"));
+            }
+            cfg.env_overrides.insert(val.to_string(), None);
+        }
+        _ => {}
+    }
+}
+
 fn parse_misc_arg(
     cfg: &mut SandboxConfig,
     args: &[String],
@@ -2562,8 +2586,8 @@ fn parse_misc_arg(
             cfg.inside_init.push(args[*i + 1].clone());
             *i += 2;
         }
-        "--env" if has_next => {
-            cfg.extra_env.push(args[*i + 1].clone());
+        "--env" | "--unsetenv" if has_next => {
+            apply_cli_env_flag(cfg, args[*i].as_str(), &args[*i + 1]);
             *i += 2;
         }
         "--uid" if has_next => {
@@ -4344,13 +4368,84 @@ enum CliWaitResult {
     WatchdogDied,
 }
 
+fn collect_subsystem_env_rules(
+    cfg: &SandboxConfig,
+    runtime_dir: &str,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut rules = Vec::new();
+    match cfg.wayland_mode.as_str() {
+        "sandboxed" | "passthrough" => {
+            let wayland_disp = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+            rules.push(("WAYLAND_DISPLAY", Some(wayland_disp)));
+        }
+        _ => rules.push(("WAYLAND_DISPLAY", None)),
+    }
+    if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
+        let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+        rules.push(("DISPLAY", Some(disp)));
+    } else if cfg.x11_mode == "sandboxed" {
+        rules.push(("DISPLAY", Some(":0".into())));
+    } else {
+        rules.push(("DISPLAY", None));
+    }
+    if cfg.dbus_mode == "sandboxed" {
+        rules.push((
+            "DBUS_SESSION_BUS_ADDRESS",
+            Some(format!("unix:path={runtime_dir}/nixpak-bus")),
+        ));
+    } else if cfg.dbus_mode == "passthrough" {
+        if let Ok(session_bus) = env::var("DBUS_SESSION_BUS_ADDRESS") {
+            rules.push(("DBUS_SESSION_BUS_ADDRESS", Some(session_bus)));
+        }
+    } else {
+        rules.push(("DBUS_SESSION_BUS_ADDRESS", None));
+    }
+    if (cfg.flags & CFG_SYSTEM_DBUS) != 0 {
+        rules.push((
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            Some(format!("unix:path={runtime_dir}/nixpak-system-bus")),
+        ));
+    }
+    rules.push(("SB_SANDBOX", Some(cfg.app_id.clone())));
+    if (cfg.flags & CFG_VERBOSE) != 0 {
+        rules.push(("SB_RUN_VERBOSE", Some("1".into())));
+    }
+    rules
+}
+
+fn build_attach_env_vars(cfg: &SandboxConfig, runtime_dir: &str) -> Vec<String> {
+    let mut merged: BTreeMap<String, Option<String>> =
+        env::vars().map(|(k, v)| (k, Some(v))).collect();
+    for (k, val_opt) in collect_subsystem_env_rules(cfg, runtime_dir) {
+        merged.insert(k.to_string(), val_opt);
+    }
+    for (k, val_opt) in &cfg.env_overrides {
+        merged.insert(k.clone(), val_opt.clone());
+    }
+    merged
+        .into_iter()
+        .map(|(k, val_opt)| match val_opt {
+            Some(v) => format!("{k}={v}"),
+            None => k,
+        })
+        .collect()
+}
+
 fn try_connect_running_sandbox(
     ipc_sock: &Path,
     cfg: &SandboxConfig,
     seccomp_bpf: Option<&[u8]>,
     reraise_sig: bool,
+    forward_env: bool,
 ) -> Option<i32> {
-    match try_connect_running_sandbox_watched(ipc_sock, cfg, seccomp_bpf, reraise_sig, -1)? {
+    match try_connect_running_sandbox_watched(
+        ipc_sock,
+        cfg,
+        seccomp_bpf,
+        reraise_sig,
+        -1,
+        forward_env,
+    )? {
         CliWaitResult::Exited(code) => Some(code),
         CliWaitResult::WatchdogDied => Some(1),
     }
@@ -4362,20 +4457,17 @@ fn try_connect_running_sandbox_watched(
     seccomp_bpf: Option<&[u8]>,
     reraise_sig: bool,
     watchdog_fd: i32,
+    forward_env: bool,
 ) -> Option<CliWaitResult> {
     let mut stream = UnixStream::connect(ipc_sock).ok()?;
     let cwd = env::current_dir().map_or_else(|_| "/".into(), |p| p.to_string_lossy().to_string());
     let uid = libc_getuid();
     let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
-    let mut env_vars: Vec<String> = env::vars()
-        .filter(|(k, _)| !(cfg.dbus_mode == "sandboxed" && k == "DBUS_SESSION_BUS_ADDRESS"))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    if cfg.dbus_mode == "sandboxed" {
-        env_vars.push(format!(
-            "DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/nixpak-bus"
-        ));
-    }
+    let env_vars = if forward_env {
+        build_attach_env_vars(cfg, &runtime_dir)
+    } else {
+        Vec::new()
+    };
     let active_bpf = if (cfg.flags & CFG_HELPER_REQ) != 0 {
         None
     } else {
@@ -4663,6 +4755,7 @@ fn print_help_and_exit() -> ! {
         "  --fhs-env <SPEC.json>             Host-side buildFHSEnv spec JSON path\n",
         "  --inside-init <CMD>               Shell command run inside sandbox before exec\n",
         "  --env <KEY=VAL>                   Set environment variable\n",
+        "  --unsetenv <KEY>                  Unset environment variable\n",
         "  --bwrap-arg <ARG>                 Raw argument for Bubblewrap\n",
         "  --<helper>-bin <PATH>             Override helper path (bwrap, executor, dbus-proxy,\n",
         "                                    pasta, xwayland-satellite, singbox, rust-bridge,\n",
@@ -5003,7 +5096,9 @@ fn add_audio_display_binds(
                 .arg("WAYLAND_DISPLAY")
                 .arg(&wayland_disp);
         }
-        _ => {}
+        _ => {
+            cmd.arg("--unsetenv").arg("WAYLAND_DISPLAY");
+        }
     }
 
     if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
@@ -5014,6 +5109,8 @@ fn add_audio_display_binds(
         cmd.arg("--setenv").arg("DISPLAY").arg(&disp);
     } else if cfg.x11_mode == "sandboxed" {
         cmd.arg("--setenv").arg("DISPLAY").arg(":0");
+    } else {
+        cmd.arg("--unsetenv").arg("DISPLAY");
     }
 }
 
@@ -5328,10 +5425,11 @@ fn add_custom_binds_and_env(
         }
     }
     add_custom_bind_flags(cmd, cfg, false, true);
-    for item in &cfg.extra_env {
-        if let Some((k, v)) = item.split_once('=') {
-            cmd.arg("--setenv").arg(k).arg(v);
-        }
+    for (k, val_opt) in &cfg.env_overrides {
+        match val_opt {
+            Some(v) => cmd.arg("--setenv").arg(k).arg(v),
+            None => cmd.arg("--unsetenv").arg(k),
+        };
     }
     for arg in &cfg.bwrap_extra_args {
         cmd.arg(arg);
@@ -5636,7 +5734,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     "-s".into(),
                     in_sandbox_sock,
                 ];
-                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false);
+                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false, false);
             }
             BridgeDirection::ToSandbox => {
                 let mut bridge_cfg = SandboxConfig::for_helper_stub(cfg);
@@ -5649,7 +5747,7 @@ fn setup_bridges(cfg: &SandboxConfig, sandbox_runtime: &Path, ipc_sock: &Path) -
                     "-s".into(),
                     in_sandbox_sock,
                 ];
-                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false);
+                let _ = try_connect_running_sandbox(ipc_sock, &bridge_cfg, None, false, false);
                 if let Some(c) = spawn_host_bridge(
                     &cfg.rust_bridge_bin,
                     &["-r", "listen", "--address", &addr_spec],
@@ -5701,7 +5799,7 @@ impl SandboxConfig {
             dev_binds: Vec::new(),
             mkdir_dirs: Vec::new(),
             bwrap_extra_args: Vec::new(),
-            extra_env: Vec::new(),
+            env_overrides: BTreeMap::new(),
             singbox_bin: parent.singbox_bin.clone(),
             singbox_config: parent.singbox_config.clone(),
             singbox_json: None,
@@ -11844,8 +11942,14 @@ fn run_cli_session(
         (stop_efd, Some(handle))
     });
     let watchdog_fd = watchdog_fd_raw(res.watchdog.as_ref());
-    let wait_res =
-        try_connect_running_sandbox_watched(&paths.ipc_sock, cfg, seccomp_bpf, false, watchdog_fd);
+    let wait_res = try_connect_running_sandbox_watched(
+        &paths.ipc_sock,
+        cfg,
+        seccomp_bpf,
+        false,
+        watchdog_fd,
+        false,
+    );
     if let Some(efd) = migrator_stop {
         let val = 1u64.to_ne_bytes();
         let _ = unsafe { write(efd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
@@ -11888,7 +11992,7 @@ fn migrate_initial_process(
     child_pid: u32,
     watchdog_fd: i32,
 ) -> Result<bool, SupervisorInterrupt> {
-    if try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false).is_none() {
+    if try_connect_running_sandbox(&paths.ipc_sock, cfg, seccomp_bpf, false, false).is_none() {
         return Ok(false);
     }
     let pidfd = i32::try_from(child_pid)
@@ -12009,7 +12113,7 @@ fn main() {
     prepare_singbox_config(&mut cfg, &paths.runtime);
 
     if let Some(exit_code) =
-        try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref(), true)
+        try_connect_running_sandbox(&paths.ipc_sock, &cfg, seccomp_bpf.as_deref(), true, true)
     {
         exit(exit_code);
     }
@@ -12221,5 +12325,44 @@ mod tests {
             decode_wait_status((SIGTRAP << 8) | 0x7f),
             WatchdogExit::Unknown
         );
+    }
+
+    #[test]
+    fn test_env_overrides_and_attach_env() {
+        let Ok(parsed) = parse_json(
+            r#"{
+                "x11": "off",
+                "wayland": { "mode": "sandboxed" },
+                "dbus": { "mode": "off" },
+                "env": {
+                    "FOO": "bar",
+                    "EMPTY": "",
+                    "UNSET_ME": null,
+                    "DISPLAY": ":9"
+                }
+            }"#,
+        ) else {
+            panic!("valid json");
+        };
+        let mut cfg = SandboxConfig::from_optional_json(Some(&parsed));
+        cfg.app_id = "test.app".into();
+
+        assert_eq!(cfg.env_overrides.get("FOO"), Some(&Some("bar".into())));
+        assert_eq!(cfg.env_overrides.get("EMPTY"), Some(&Some(String::new())));
+        assert_eq!(cfg.env_overrides.get("UNSET_ME"), Some(&None));
+
+        let attach_env = build_attach_env_vars(&cfg, "/run/user/1000");
+        assert!(attach_env.iter().any(|e| e == "FOO=bar"));
+        assert!(attach_env.iter().any(|e| e == "EMPTY="));
+        assert!(attach_env.iter().any(|e| e == "UNSET_ME"));
+        assert!(!attach_env.iter().any(|e| e.starts_with("UNSET_ME=")));
+        assert!(attach_env.iter().any(|e| e == "DISPLAY=:9"));
+        assert!(attach_env.iter().any(|e| e == "DBUS_SESSION_BUS_ADDRESS"));
+        assert!(
+            !attach_env
+                .iter()
+                .any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS="))
+        );
+        assert!(attach_env.iter().any(|e| e == "SB_SANDBOX=test.app"));
     }
 }

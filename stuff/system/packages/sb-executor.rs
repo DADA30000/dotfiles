@@ -159,6 +159,7 @@ unsafe extern "C" {
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn chdir(path: *const i8) -> i32;
     fn setenv(name: *const i8, val: *const i8, overwrite: i32) -> i32;
+    fn unsetenv(name: *const i8) -> i32;
     fn setsid() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn ioctl(fd: i32, request: usize, ...) -> i32;
@@ -575,10 +576,12 @@ fn run_child_process(
     }
 
     for item in &payload.env {
-        if let Some((k, v)) = item.split_once('=')
-            && let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v))
-        {
-            unsafe { setenv(ck.as_ptr(), cv.as_ptr(), 1) };
+        if let Some((k, v)) = item.split_once('=') {
+            if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
+                unsafe { setenv(ck.as_ptr(), cv.as_ptr(), 1) };
+            }
+        } else if let Ok(ck) = CString::new(item.as_str()) {
+            unsafe { unsetenv(ck.as_ptr()) };
         }
     }
 
@@ -826,9 +829,10 @@ fn print_startup_timing(payload: &ExecPayload) {
         let start_ms = payload
             .env
             .iter()
-            .find(|e| e.starts_with("START_TIME="))
-            .and_then(|e| e.split_once('='))
-            .and_then(|(_, s)| s.trim().parse::<u128>().ok())
+            .find_map(|e| e.strip_prefix("START_TIME="))
+            .map(str::to_owned)
+            .or_else(|| env::var("START_TIME").ok())
+            .and_then(|s| s.trim().parse::<u128>().ok())
             .map_or_else(
                 || FALLBACK_START_TIME.load(Ordering::Relaxed),
                 |ns| u64::try_from(ns / 1_000_000).unwrap_or(0),
@@ -839,9 +843,11 @@ fn print_startup_timing(payload: &ExecPayload) {
             let app_id = payload
                 .env
                 .iter()
-                .find(|e| e.starts_with("APP_ID="))
-                .and_then(|e| e.split_once('='))
-                .map_or("sandbox", |(_, id)| id);
+                .find_map(|e| e.strip_prefix("APP_ID="))
+                .map(str::to_owned)
+                .or_else(|| env::var("APP_ID").ok())
+                .or_else(|| env::var("SB_SANDBOX").ok())
+                .unwrap_or_else(|| "sandbox".into());
             safe_println!("[{app_id}] Startup: {elapsed_ms} ms");
         }
     }

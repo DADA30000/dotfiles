@@ -415,7 +415,7 @@ let
       spidermonkey = pkgs.fetchzip {
         name = "spidermonkey-${spidermonkeyVersion}-linux-${targetArch}-gnu";
         url = "https://github.com/Mag1cFall/firefox/releases/download/${spidermonkeyVersion}/spidermonkey-${spidermonkeyVersion}-linux-${targetArch}-gnu.tar.gz";
-        hash = "sha256-vpsnQu6DG/piA8XYTTPRZzPa1O1FgWCyaTW8LmnXSN8=";
+        hash = "sha256-eKkmVQe8+qb9Tk4TcBoe6cq2n/MbJ99T6axSnkrwKCs=";
         stripRoot = false;
       };
 
@@ -458,7 +458,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-xk4F2PgCz65A3K4IqwzcAmwJz8jA9hil/v9LbBgz7HU=";
+        vendorHash = "sha256-WRe8IoYaJ91eEv8RyPLxTzHvGaJr09KVyzjGvKUCXbQ=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")

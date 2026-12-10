@@ -1,0 +1,71 @@
+--- a/patcher_lib.cc	2026-12-10 23:04:39.240886743 +0300
++++ b/patcher_lib.cc	2026-12-10 23:04:39.240919805 +0300
+@@ -152,6 +152,11 @@
+             .value = (uint8_t*) "\x00\x00\x00\x00\x00\x00\x00\xb8",
+             // match mov <register>, <32 bit immediate> for any register
+             .mask = (uint8_t*)"\x00\x00\x00\x00\x00\x00\x00\xf8"
++        },
++        {
++            .value = (uint8_t*)"\x00\xc7\x84\x24\x00\x00\x00\x00",
++            // match mov dword ptr [rsp+disp32], <32 bit immediate>
++            .mask = (uint8_t*)"\x00\xff\xff\xff\x00\xf0\xff\xff"
+         }
+     };
+ 
+@@ -327,6 +332,44 @@
+ 
+ }
+ 
++// WaylandWindow::Initialize copies PlatformWindowInitProperties::opacity into opacity_
++// before type_: force opacity_ = PlatformWindowOpacity::kTranslucent (2) so Wayland does
++// not mark the ARGB surface opaque via wl_surface.set_opaque_region.
++uint8_t patch_pattern_wayland_init[] = {
++    0x41, 0x8b, 0x46, 0x18,
++    0x89, 0x83, 0x7c, 0x01, 0x00, 0x00,
++    0x41, 0x8b, 0x06,
++    0x89, 0x83, 0x80, 0x01, 0x00, 0x00,
++};
++
++uint8_t patch_pattern_wayland_init_mask[] = {
++    0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++};
++
++bool apply_libcef_wayland_transparency_patch(span<uint8_t> libcef_text, void* libcef_baseaddr) {
++    if (auto res = masked_memfind(patch_pattern_wayland_init, libcef_text, patch_pattern_wayland_init_mask)) {
++        span<uint8_t> patch_destination = *res;
++        if (mprotect_span(patch_destination, PROT_WRITE | PROT_READ) == -1) {
++            perror("[aero_patcher]: mprotect failure");
++            return false;
++        }
++        fprintf(stderr, "[aero_patcher] found wayland opacity init @ %p (offset %lx)\n",
++                patch_destination.data(), patch_destination.data() - (uint8_t*)libcef_baseaddr);
++        // mov dword ptr [rbx+0x17c], 2 (10 bytes, overwriting mov eax, [r14+0x18] + mov [rbx+0x17c], eax)
++        uint8_t patch[] = {0xc7, 0x83, 0x7c, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
++        memcpy(patch_destination.data(), patch, sizeof(patch));
++        if (mprotect_span(patch_destination, PROT_READ | PROT_EXEC) == -1) {
++            perror("[aero_patcher]: mprotect failure");
++            return false;
++        }
++        return true;
++    }
++    return false;
++}
++
+ unsigned int la_objopen(struct link_map* map, Lmid_t lmid, uintptr_t *cookie) {
+     char* path = strdup(map->l_name);
+     if (!strcmp(basename(path), "libcef.so")) {
+@@ -365,7 +408,10 @@
+         return LAV_CURRENT;
+     }
+ 
+-    if (!apply_libcef_transparency_patch(span<uint8_t>((uint8_t*)libcef_text->addr_start, (uint8_t*) libcef_text->addr_end), libcef_base->addr_start)) {
++    span<uint8_t> libcef_text_span((uint8_t*)libcef_text->addr_start, (uint8_t*) libcef_text->addr_end);
++    bool x11_patched = apply_libcef_transparency_patch(libcef_text_span, libcef_base->addr_start);
++    bool wayland_patched = apply_libcef_wayland_transparency_patch(libcef_text_span, libcef_base->addr_start);
++    if (!x11_patched && !wayland_patched) {
+         fprintf(stderr, "[aero_patcher] could not find libcef patch pattern. This may happen when Spotify updates their libcef");
+         fprintf(stderr, "[aero_patcher] please file an issue on GitHub and provide the following information: \n");
+ 

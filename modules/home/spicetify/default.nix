@@ -27,6 +27,7 @@ let
     pname = "libcef-transparency-linux";
     version = "1.0";
     src = inputs.libcef-transparency-linux;
+    patches = [ ../../../stuff/patches/libcef-wayland-transparency.patch ];
     buildPhase = ''
       gcc -O3 -Wall -Wno-parentheses -masm=intel -I${pmparser}/include -shared -fpic -z defs -std=c++23 -o patcher_lib.so patcher_lib.cc -lc -l:libpmparser.a -L${pmparser}/build
     '';
@@ -38,7 +39,22 @@ let
   hazy = pkgs.runCommand "patch-hazy" { } ''
     cp -r --no-preserve=mode ${hazy_orig} $out
     mv "$out/hazy.js" "$out/theme.js"
-    #patch "$out/theme.js" < "${../../../stuff/patches/hazy.patch}"
+    patch "$out/theme.js" < "${../../../stuff/patches/hazy.patch}"
+    cp "$out/app.css" "$out/user.css"
+    cat >> "$out/user.css" <<'EOF'
+
+html,
+body,
+.Root,
+.Root__top-container {
+  background-color: transparent !important;
+}
+
+.encore-dark-theme,
+.encore-dark-theme .encore-base-set {
+  --background-base: transparent;
+}
+EOF
   '';
   cfg = config.spicetify;
 in
@@ -56,7 +72,6 @@ in
         pulse = "sandboxed";
         gpu = true;
         wayland.mode = "sandboxed";
-        x11 = "sandboxed";
         portals = false;
         flatpak_portal = true;
         seccomp.allow = [ "capset" ];
@@ -68,6 +83,7 @@ in
             wrapProgramShell $out/share/spotify/spotify \
               ''${gappsWrapperArgs[@]} \
               --prefix LD_LIBRARY_PATH : "$librarypath" \
+              --prefix LD_AUDIT : "${libcef}/patcher_lib.so" \
               --set ZYPAK_CEF_LIBRARY_PATH "$out/share/spotify/libcef.so"
 
             substituteInPlace $out/share/spotify/spotify \
