@@ -1054,9 +1054,6 @@ impl UmuOptionsWidget {
             SandboxUiMode::Umu,
             Some(&init_sb),
         );
-        sb_widget.combo_x11.set_sensitive(!data.display.wayland);
-        sb_widget.entry_x11_dir.set_sensitive(!data.display.wayland);
-
         let sandbox_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -1071,7 +1068,7 @@ impl UmuOptionsWidget {
             &left.toggles.wayland,
             &left.toggles.overlay,
             &sb_widget.combo_x11,
-            &sb_widget.entry_x11_dir,
+            &sb_widget.row_x11_dir,
             data.display.overlay,
         );
         Self::connect_steam_sandboxed_sensitivity(
@@ -1260,50 +1257,64 @@ impl UmuOptionsWidget {
         chk_wayland: &gtk4::CheckButton,
         chk_overlay: &gtk4::CheckButton,
         cmb_xwayland: &gtk4::ComboBoxText,
-        ent_x11_dir: &gtk4::Entry,
+        row_x11_dir: &gtk4::Box,
         initial_overlay: bool,
     ) {
+        let sync_x11_lock = {
+            let w_chk = chk_wayland.clone();
+            let o_chk = chk_overlay.clone();
+            let cmb_x = cmb_xwayland.clone();
+            let row_x = row_x11_dir.clone();
+            move || {
+                let overlay_active = o_chk.is_active();
+                let x11_editable = !w_chk.is_active() && !overlay_active;
+                if overlay_active && cmb_x.active_id().as_deref() != Some("passthrough") {
+                    cmb_x.set_active_id(Some("passthrough"));
+                }
+                cmb_x.set_sensitive(x11_editable);
+                row_x.set_sensitive(x11_editable);
+            }
+        };
+
         let lock_sig = Rc::new(RefCell::new(false));
         {
             let ls = Rc::clone(&lock_sig);
             let w_chk = chk_wayland.clone();
+            let sync = sync_x11_lock.clone();
             chk_overlay.connect_toggled(move |btn| {
-                if *ls.borrow() {
-                    return;
+                if !*ls.borrow() {
+                    *ls.borrow_mut() = true;
+                    if btn.is_active() {
+                        w_chk.set_active(false);
+                        w_chk.set_sensitive(false);
+                    } else {
+                        w_chk.set_sensitive(true);
+                    }
+                    *ls.borrow_mut() = false;
                 }
-                *ls.borrow_mut() = true;
-                if btn.is_active() {
-                    w_chk.set_active(false);
-                    w_chk.set_sensitive(false);
-                } else {
-                    w_chk.set_sensitive(true);
-                }
-                *ls.borrow_mut() = false;
+                sync();
             });
         }
         {
             let ls = Rc::clone(&lock_sig);
             let o_chk = chk_overlay.clone();
-            let cmb_x = cmb_xwayland.clone();
-            let ent_x = ent_x11_dir.clone();
+            let sync = sync_x11_lock.clone();
             chk_wayland.connect_toggled(move |btn| {
-                let active = btn.is_active();
-                cmb_x.set_sensitive(!active);
-                ent_x.set_sensitive(!active);
-                if *ls.borrow() {
-                    return;
+                if !*ls.borrow() {
+                    *ls.borrow_mut() = true;
+                    if btn.is_active() {
+                        o_chk.set_active(false);
+                    }
+                    *ls.borrow_mut() = false;
                 }
-                *ls.borrow_mut() = true;
-                if active {
-                    o_chk.set_active(false);
-                }
-                *ls.borrow_mut() = false;
+                sync();
             });
         }
         if initial_overlay {
             chk_wayland.set_active(false);
             chk_wayland.set_sensitive(false);
         }
+        sync_x11_lock();
     }
 
     fn connect_steam_sandboxed_sensitivity(
