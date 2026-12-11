@@ -34,9 +34,9 @@ in
       graphics = {
         enable = true;
         enable32Bit = true;
-        extraPackages = with pkgs; [
-          rocmPackages.clr
-          low-latency-layer
+        extraPackages = [
+          pkgs.rocmPackages.clr
+          pkgs.low-latency-layer
         ];
       };
       amdgpu = mkMerge [
