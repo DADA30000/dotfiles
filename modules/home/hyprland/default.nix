@@ -94,6 +94,7 @@ in
     wayland.windowManager.hyprland = {
       enable = true;
       systemd.enable = false;
+      xwayland.enable = false;
       configType = "lua";
       xdph.settings.screencopy.custom_picker_binary = "hyprland-preview-share-picker";
       extraLuaFiles."00-init" = {
@@ -285,7 +286,10 @@ in
             }
           ];
           config = {
-            xwayland.force_zero_scaling = true;
+            xwayland = {
+              enabled = false;
+              force_zero_scaling = true;
+            };
             input = {
               kb_layout = "us,ru";
               kb_options = "grp:alt_shift_toggle";

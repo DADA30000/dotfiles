@@ -1250,6 +1250,7 @@ let
   };
 
   myHomePackages = [
+    pkgs.xwayland-satellite
     pkgs.sushi
     pkgs.mokutil
     pkgs.clang
