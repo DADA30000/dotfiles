@@ -81,10 +81,13 @@
    g_autofree char *ruri = NULL;
    XdpDocumentFlags flags = XDP_DOCUMENT_FLAG_NONE;
    GList uris;
-@@ -281,12 +346,13 @@
+@@ -281,12 +346,16 @@
  
    xdp_app_launch_context_set_activation_token (xdp_context, activation_token);
  
++  /* Unset env var set in xdp-main.c */
++  g_app_launch_context_unsetenv (context, "GIO_USE_VFS");
++
 +  wrapped_info = wrap_app_info_with_app2unit (info, context);
 +  launch_info = wrapped_info != NULL ? wrapped_info : info;
 +
