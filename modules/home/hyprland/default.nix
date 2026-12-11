@@ -426,11 +426,11 @@ in
               ]
               [
                 "${mod} + CTRL + C"
-                "hyprctl kill"
+                "hypr-kill-cgroup"
               ]
               [
                 "${mod} + SHIFT + CTRL + C"
-                "hypr-kill-cgroup"
+                "hyprctl kill"
               ]
               [
                 "code:232"
