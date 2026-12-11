@@ -989,11 +989,6 @@ let
         paths = lib.mkOption {
           type = lib.types.submodule {
             options = {
-              allowed_env_vars = lib.mkOption {
-                type = lib.types.listOf lib.types.str;
-                default = [ ];
-                description = "Allowed environment variable names for path expansion.";
-              };
               ro_system_paths = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
                 default = [ ];
@@ -1094,9 +1089,9 @@ let
       config = lib.mkMerge [
         (lib.mkIf config.portals {
           env = {
-            PATH = lib.mkDefault "${portal-xdg-open}/bin:/run/current-system/sw/bin:/bin:/usr/bin";
-            XDG_DATA_DIRS = lib.mkDefault "${portal-files}:/usr/share:/run/current-system/sw/share";
-            XDG_CONFIG_DIRS = lib.mkDefault "${portal-files}:/etc/xdg";
+            PATH = lib.mkDefault "${portal-xdg-open}/bin:\${PATH:-/run/current-system/sw/bin:/bin:/usr/bin}";
+            XDG_DATA_DIRS = lib.mkDefault "${portal-files}:\${XDG_DATA_DIRS:-/usr/share:/run/current-system/sw/share}";
+            XDG_CONFIG_DIRS = lib.mkDefault "${portal-files}:\${XDG_CONFIG_DIRS:-/etc/xdg}";
           };
         })
         (lib.mkIf config.flatpak_portal {
@@ -1511,15 +1506,6 @@ let
     ];
 
     paths = {
-      allowed_env_vars = [
-        "HOME"
-        "XDG_RUNTIME_DIR"
-        "XDG_CONFIG_HOME"
-        "XDG_DATA_HOME"
-        "XDG_STATE_HOME"
-        "XDG_CACHE_HOME"
-        "USER"
-      ];
       ro_system_paths = [
         "/nix/store"
         "/bin"

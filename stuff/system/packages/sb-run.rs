@@ -66,6 +66,11 @@ const CFG_HELPER_REQ: u32 = 1 << 15;
 const CFG_VERBOSE: u32 = 1 << 16;
 const CFG_FLATPAK_PORTAL: u32 = 1 << 17;
 
+const CLI_ENV_WAYLAND: u8 = 1 << 0;
+const CLI_ENV_X11: u8 = 1 << 1;
+const CLI_ENV_DBUS: u8 = 1 << 2;
+const CLI_ENV_SYS_DBUS: u8 = 1 << 3;
+
 const CLONE_NEWIPC: i32 = 0x0800_0000;
 const CLONE_NEWNET: i32 = 0x4000_0000;
 const CLONE_NEWUSER: i32 = 0x1000_0000;
@@ -931,19 +936,19 @@ fn xdg_config_path(env_key: &str, fallback_rel: &str, home: &str) -> Option<Path
         )
 }
 
-fn load_single_source_config_json() -> Option<JsonValue> {
+fn load_single_source_config_json() -> (Option<JsonValue>, bool) {
     let explicit_flag = find_explicit_config_flag();
     let explicit_env = env::var("SB_RUN_CONFIG").ok().filter(|s| !s.is_empty());
 
     if let Some(spec) = explicit_flag.or(explicit_env) {
         if spec == "none" {
-            return None;
+            return (None, false);
         }
         let path = PathBuf::from(&spec);
         if !path.is_file() {
             fail_exit(&format!("config path '{}' does not exist", path.display()));
         }
-        return Some(read_and_parse_json_file(&path));
+        return (Some(read_and_parse_json_file(&path)), true);
     }
 
     let home = env::var("HOME").unwrap_or_default();
@@ -954,10 +959,10 @@ fn load_single_source_config_json() -> Option<JsonValue> {
 
     for path in candidates.into_iter().flatten() {
         if path.is_file() {
-            return Some(read_and_parse_json_file(&path));
+            return (Some(read_and_parse_json_file(&path)), false);
         }
     }
-    None
+    (None, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,6 +1427,9 @@ struct SandboxConfig {
     mkdir_dirs: Vec<String>,
     bwrap_extra_args: Vec<String>,
     env_overrides: BTreeMap<String, Option<String>>,
+    cli_env_overrides: BTreeMap<String, Option<String>>,
+    has_explicit_config: bool,
+    cli_attach_env_mask: u8,
     singbox_bin: PathBuf,
     singbox_config: PathBuf,
     singbox_json: Option<String>,
@@ -1447,7 +1455,6 @@ struct SandboxConfig {
     pasta_args: Vec<String>,
     pasta_dns: String,
     singbox_bridge: String,
-    allowed_env_vars: Vec<String>,
     ro_system_paths: Vec<String>,
     user_theme_subpaths: Vec<String>,
     xdg_config_subpaths: Vec<String>,
@@ -1512,6 +1519,9 @@ impl SandboxConfig {
             mkdir_dirs: Vec::new(),
             bwrap_extra_args: Vec::new(),
             env_overrides: BTreeMap::new(),
+            cli_env_overrides: BTreeMap::new(),
+            has_explicit_config: false,
+            cli_attach_env_mask: 0,
             singbox_bin: PathBuf::new(),
             singbox_config: PathBuf::new(),
             singbox_json: None,
@@ -1537,7 +1547,6 @@ impl SandboxConfig {
             pasta_args: Vec::new(),
             pasta_dns: String::new(),
             singbox_bridge: String::new(),
-            allowed_env_vars: Vec::new(),
             ro_system_paths: Vec::new(),
             user_theme_subpaths: Vec::new(),
             xdg_config_subpaths: Vec::new(),
@@ -1699,7 +1708,6 @@ impl SandboxConfig {
 
     fn apply_json_bins_and_paths(&mut self, root: &JsonValue) {
         if let Some(paths_v) = root.as_obj("config").get("paths") {
-            self.allowed_env_vars = paths_v.opt_str_list("allowed_env_vars", "paths");
             self.ro_system_paths = paths_v.opt_str_list("ro_system_paths", "paths");
             self.user_theme_subpaths = paths_v.opt_str_list("user_theme_subpaths", "paths");
             self.xdg_config_subpaths = paths_v.opt_str_list("xdg_config_subpaths", "paths");
@@ -1717,9 +1725,7 @@ impl SandboxConfig {
 
         if let Some(binds_v) = root.as_obj("config").get("binds") {
             let expand = |raw: Vec<String>| -> Vec<String> {
-                raw.into_iter()
-                    .map(|p| expand_env_path(&p, &self.allowed_env_vars))
-                    .collect()
+                raw.into_iter().map(|p| expand_env_path(&p)).collect()
             };
             self.rw_binds
                 .extend(expand(binds_v.opt_str_list("rw", "binds")));
@@ -1735,8 +1741,8 @@ impl SandboxConfig {
             for (k, v) in env_v.as_obj("env") {
                 match v {
                     JsonValue::Str(s) => {
-                        let expanded = expand_env_path(s, &self.allowed_env_vars);
-                        self.env_overrides.insert(k.clone(), Some(expanded));
+                        self.env_overrides
+                            .insert(k.clone(), Some(expand_env_path(s)));
                     }
                     JsonValue::Null => {
                         self.env_overrides.insert(k.clone(), None);
@@ -1842,20 +1848,12 @@ impl SandboxConfig {
     }
 
     fn expand_config_paths(&mut self, root: &JsonValue) {
-        let vars: Vec<String> = if self.allowed_env_vars.is_empty() {
-            ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
-                .into_iter()
-                .map(String::from)
-                .collect()
-        } else {
-            self.allowed_env_vars.clone()
-        };
         let expand = |p: &Path| -> PathBuf {
             let raw = p.to_string_lossy();
             if raw.is_empty() {
                 return p.to_path_buf();
             }
-            PathBuf::from(expand_env_path(&raw, &vars))
+            PathBuf::from(expand_env_path(&raw))
         };
         self.singbox_config = expand(&self.singbox_config);
         self.syscalls_file = expand(&self.syscalls_file);
@@ -1919,7 +1917,7 @@ impl SandboxConfig {
             cfg.wayland_protocols_file = PathBuf::from(v);
         }
         if let Some(v) = root.opt_str("fhs_env", "config") {
-            let expanded = expand_env_path(&v, &cfg.allowed_env_vars);
+            let expanded = expand_env_path(&v);
             cfg.fhs_env = Some(FhsEnvSpec::load(Path::new(&expanded)));
         }
 
@@ -1996,26 +1994,86 @@ fn parse_bridge_arg(arg: &str) -> Option<BridgeRule> {
     })
 }
 
-fn expand_env_path(path_str: &str, allowed_env: &[String]) -> String {
-    let mut result = path_str.to_string();
-    if result.starts_with("~/")
+const fn is_var_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_var_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn expand_env_path(path_str: &str) -> String {
+    let mut input = path_str.to_string();
+    if input.starts_with("~/")
         && let Ok(home) = env::var("HOME")
     {
-        result = format!("{home}/{}", &result[2..]);
+        input = format!("{home}/{}", &input[2..]);
     }
-    for k in allowed_env {
-        if let Ok(v) = env::var(k) {
-            let var_dollar = format!("${k}");
-            let var_braced = format!("${{{k}}}");
-            if result.contains(&var_dollar) {
-                result = result.replace(&var_dollar, &v);
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] != b'$' {
+            let ch_start = idx;
+            idx += 1;
+            while idx < bytes.len() && bytes[idx] != b'$' {
+                idx += 1;
             }
-            if result.contains(&var_braced) {
-                result = result.replace(&var_braced, &v);
-            }
+            out.push_str(&input[ch_start..idx]);
+            continue;
         }
+        if idx + 1 < bytes.len() && bytes[idx + 1] == b'{' {
+            let name_start = idx + 2;
+            let mut pos = name_start;
+            if pos < bytes.len() && is_var_start(bytes[pos]) {
+                pos += 1;
+                while pos < bytes.len() && is_var_cont(bytes[pos]) {
+                    pos += 1;
+                }
+                let name = &input[name_start..pos];
+                if pos < bytes.len() && bytes[pos] == b'}' {
+                    if let Ok(val) = env::var(name) {
+                        out.push_str(&val);
+                    } else {
+                        out.push_str(&input[idx..=pos]);
+                    }
+                    idx = pos + 1;
+                    continue;
+                }
+                if pos + 1 < bytes.len()
+                    && bytes[pos] == b':'
+                    && bytes[pos + 1] == b'-'
+                    && let Some(rel_end) = input[pos + 2..].find('}')
+                {
+                    let end = pos + 2 + rel_end;
+                    let fallback = &input[pos + 2..end];
+                    match env::var(name) {
+                        Ok(val) if !val.is_empty() => out.push_str(&val),
+                        _ => out.push_str(fallback),
+                    }
+                    idx = end + 1;
+                    continue;
+                }
+            }
+        } else if idx + 1 < bytes.len() && is_var_start(bytes[idx + 1]) {
+            let name_start = idx + 1;
+            let mut pos = name_start + 1;
+            while pos < bytes.len() && is_var_cont(bytes[pos]) {
+                pos += 1;
+            }
+            let name = &input[name_start..pos];
+            if let Ok(val) = env::var(name) {
+                out.push_str(&val);
+            } else {
+                out.push_str(&input[idx..pos]);
+            }
+            idx = pos;
+            continue;
+        }
+        out.push('$');
+        idx += 1;
     }
-    result
+    out
 }
 
 fn parse_subsystem_flag(args: &[String], i: &mut usize, subs: &mut u32) -> bool {
@@ -2161,9 +2219,11 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
                 cfg.wayland_mode = "sandboxed".into();
                 *i += 1;
             }
+            cfg.cli_attach_env_mask |= CLI_ENV_WAYLAND;
         }
         "--no-wayland" => {
             cfg.wayland_mode = "off".into();
+            cfg.cli_attach_env_mask |= CLI_ENV_WAYLAND;
             *i += 1;
         }
         "--x11" => {
@@ -2175,19 +2235,22 @@ fn parse_audio_display_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usi
                 cfg.x11_mode = "sandboxed".into();
                 *i += 1;
             }
+            cfg.cli_attach_env_mask |= CLI_ENV_X11;
         }
         "--no-x11" => {
             cfg.x11_dir = None;
             cfg.x11_mode = "off".into();
+            cfg.cli_attach_env_mask |= CLI_ENV_X11;
             *i += 1;
         }
         "--x11-dir" if has_next => {
-            set_dir_override(&mut cfg.x11_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            set_dir_override(&mut cfg.x11_dir, &args[*i + 1], i);
             cfg.x11_mode = if cfg.x11_dir.is_some() {
                 "dir".into()
             } else {
                 "off".into()
             };
+            cfg.cli_attach_env_mask |= CLI_ENV_X11;
         }
         _ => return false,
     }
@@ -2293,7 +2356,7 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
             *i += 2;
         }
         "--seccomp-file" if has_next => {
-            let path = PathBuf::from(expand_env_path(&args[*i + 1], &cfg.allowed_env_vars));
+            let path = PathBuf::from(expand_env_path(&args[*i + 1]));
             cfg.seccomp_cli_ops.push(SeccompCliOp {
                 kind: SeccompCliOpKind::File(path),
             });
@@ -2330,7 +2393,7 @@ fn parse_runtime_dir_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize
             *i += 2;
         }
         "--shm-dir" => {
-            set_dir_override(&mut cfg.shm_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            set_dir_override(&mut cfg.shm_dir, &args[*i + 1], i);
             cfg.shm_mode = if cfg.shm_dir.is_some() {
                 "dir".into()
             } else {
@@ -2338,7 +2401,7 @@ fn parse_runtime_dir_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize
             };
         }
         "--tmp-dir" => {
-            set_dir_override(&mut cfg.tmp_dir, &args[*i + 1], &cfg.allowed_env_vars, i);
+            set_dir_override(&mut cfg.tmp_dir, &args[*i + 1], i);
             cfg.tmp_mode = if cfg.tmp_dir.is_some() {
                 "dir".into()
             } else {
@@ -2370,18 +2433,22 @@ fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
                 cfg.flags |= CFG_DBUS;
                 *i += 1;
             }
+            cfg.cli_attach_env_mask |= CLI_ENV_DBUS;
         }
         "--no-dbus" => {
             cfg.dbus_mode = "off".into();
             cfg.flags &= !CFG_DBUS;
+            cfg.cli_attach_env_mask |= CLI_ENV_DBUS;
             *i += 1;
         }
         "--system-dbus" => {
             cfg.flags |= CFG_SYSTEM_DBUS;
+            cfg.cli_attach_env_mask |= CLI_ENV_SYS_DBUS;
             *i += 1;
         }
         "--no-system-dbus" => {
             cfg.flags &= !CFG_SYSTEM_DBUS;
+            cfg.cli_attach_env_mask |= CLI_ENV_SYS_DBUS;
             *i += 1;
         }
         "--share-ipc" => {
@@ -2433,47 +2500,38 @@ fn parse_system_state_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usiz
     true
 }
 
-fn set_dir_override(slot: &mut Option<PathBuf>, raw: &str, allowed_env: &[String], i: &mut usize) {
-    let expanded = expand_env_path(raw.trim(), allowed_env);
+fn set_dir_override(slot: &mut Option<PathBuf>, raw: &str, i: &mut usize) {
+    let expanded = expand_env_path(raw.trim());
     *slot = (!expanded.is_empty()).then(|| PathBuf::from(expanded));
     *i += 2;
 }
 
-fn parse_bind_arg(
-    cfg: &mut SandboxConfig,
-    args: &[String],
-    i: &mut usize,
-    allowed_env: &[String],
-) -> bool {
+fn parse_bind_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
     let arg = &args[*i];
     let has_next = *i + 1 < args.len();
     if let Some(val) = arg.strip_prefix("--rw=") {
-        cfg.rw_binds.push(expand_env_path(val, allowed_env));
+        cfg.rw_binds.push(expand_env_path(val));
         *i += 1;
     } else if let Some(val) = arg.strip_prefix("--ro=") {
-        cfg.ro_binds.push(expand_env_path(val, allowed_env));
+        cfg.ro_binds.push(expand_env_path(val));
         *i += 1;
     } else if let Some(val) = arg.strip_prefix("--dev=") {
-        cfg.dev_binds.push(expand_env_path(val, allowed_env));
+        cfg.dev_binds.push(expand_env_path(val));
         *i += 1;
     } else if let Some(val) = arg.strip_prefix("--mkdir=") {
-        cfg.mkdir_dirs.push(expand_env_path(val, allowed_env));
+        cfg.mkdir_dirs.push(expand_env_path(val));
         *i += 1;
     } else if (arg == "--rw" || arg == "--bind-rw") && has_next {
-        cfg.rw_binds
-            .push(expand_env_path(&args[*i + 1], allowed_env));
+        cfg.rw_binds.push(expand_env_path(&args[*i + 1]));
         *i += 2;
     } else if (arg == "--ro" || arg == "--bind-ro") && has_next {
-        cfg.ro_binds
-            .push(expand_env_path(&args[*i + 1], allowed_env));
+        cfg.ro_binds.push(expand_env_path(&args[*i + 1]));
         *i += 2;
     } else if (arg == "--dev" || arg == "--bind-dev") && has_next {
-        cfg.dev_binds
-            .push(expand_env_path(&args[*i + 1], allowed_env));
+        cfg.dev_binds.push(expand_env_path(&args[*i + 1]));
         *i += 2;
     } else if arg == "--mkdir" && has_next {
-        cfg.mkdir_dirs
-            .push(expand_env_path(&args[*i + 1], allowed_env));
+        cfg.mkdir_dirs.push(expand_env_path(&args[*i + 1]));
         *i += 2;
     } else {
         return false;
@@ -2483,7 +2541,7 @@ fn parse_bind_arg(
 
 fn parse_bins_and_net_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
     let has_next = *i + 1 < args.len();
-    let expand = |s: &str| PathBuf::from(expand_env_path(s, &cfg.allowed_env_vars));
+    let expand = |s: &str| PathBuf::from(expand_env_path(s));
     match args[*i].as_str() {
         "--config" if has_next => *i += 2,
         s if s.starts_with("--config=") => *i += 1,
@@ -2583,6 +2641,8 @@ fn apply_cli_env_flag(cfg: &mut SandboxConfig, flag: &str, val: &str) {
                 && !k.is_empty()
             {
                 cfg.env_overrides.insert(k.to_string(), Some(v.to_string()));
+                cfg.cli_env_overrides
+                    .insert(k.to_string(), Some(v.to_string()));
             } else {
                 fail_exit(&format!("invalid --env '{val}', expected KEY=VAL"));
             }
@@ -2592,17 +2652,13 @@ fn apply_cli_env_flag(cfg: &mut SandboxConfig, flag: &str, val: &str) {
                 fail_exit(&format!("invalid --unsetenv '{val}'"));
             }
             cfg.env_overrides.insert(val.to_string(), None);
+            cfg.cli_env_overrides.insert(val.to_string(), None);
         }
         _ => {}
     }
 }
 
-fn parse_misc_arg(
-    cfg: &mut SandboxConfig,
-    args: &[String],
-    i: &mut usize,
-    allowed_env: &[String],
-) -> bool {
+fn parse_misc_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
     let has_next = *i + 1 < args.len();
     match args[*i].as_str() {
         "-h" | "--help" => print_help_and_exit(),
@@ -2672,7 +2728,7 @@ fn parse_misc_arg(
             *i += 2;
         }
         "--dir" if has_next => {
-            cfg.custom_dir = Some(PathBuf::from(expand_env_path(&args[*i + 1], allowed_env)));
+            cfg.custom_dir = Some(PathBuf::from(expand_env_path(&args[*i + 1])));
             *i += 2;
         }
         "--webcam" if has_next => {
@@ -2680,7 +2736,7 @@ fn parse_misc_arg(
             *i += 2;
         }
         "--fhs-env" if has_next => {
-            let expanded = expand_env_path(&args[*i + 1], allowed_env);
+            let expanded = expand_env_path(&args[*i + 1]);
             cfg.fhs_env = Some(FhsEnvSpec::load(Path::new(&expanded)));
             *i += 2;
         }
@@ -2877,21 +2933,21 @@ fn apply_seccomp_cli_ops(cfg: &mut SandboxConfig) {
     }
 }
 
-fn parse_cli_args(json_cfg: Option<&JsonValue>) -> SandboxConfig {
+fn parse_cli_args(json_cfg: Option<&JsonValue>, has_explicit_config: bool) -> SandboxConfig {
     let args: Vec<String> = env::args().collect();
     let mut cfg = SandboxConfig::from_optional_json(json_cfg);
+    cfg.has_explicit_config = has_explicit_config;
     let mut i = 1;
     while i < args.len() {
-        let allowed_env = cfg.allowed_env_vars.clone();
         let handled = parse_subsystem_flag(&args, &mut i, &mut cfg.subsystems)
             || parse_audio_display_arg(&mut cfg, &args, &mut i)
             || parse_clipboard_filter_arg(&mut cfg, &args, &mut i)
             || parse_seccomp_arg(&mut cfg, &args, &mut i)
             || parse_system_state_arg(&mut cfg, &args, &mut i)
             || parse_dbus_arg(&mut cfg, &args, &mut i)
-            || parse_bind_arg(&mut cfg, &args, &mut i, &allowed_env)
+            || parse_bind_arg(&mut cfg, &args, &mut i)
             || parse_bins_and_net_arg(&mut cfg, &args, &mut i)
-            || parse_misc_arg(&mut cfg, &args, &mut i, &allowed_env);
+            || parse_misc_arg(&mut cfg, &args, &mut i);
         if handled {
             continue;
         }
@@ -4479,42 +4535,58 @@ fn collect_subsystem_env_rules(
     runtime_dir: &str,
 ) -> Vec<(&'static str, Option<String>)> {
     let mut rules = Vec::new();
-    match cfg.wayland_mode.as_str() {
-        "sandboxed" | "passthrough" => {
-            let wayland_disp = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-            rules.push(("WAYLAND_DISPLAY", Some(wayland_disp)));
+    let explicit_or_all = cfg.has_explicit_config;
+    if explicit_or_all || (cfg.cli_attach_env_mask & CLI_ENV_WAYLAND) != 0 {
+        match cfg.wayland_mode.as_str() {
+            "sandboxed" | "passthrough" => {
+                let wayland_disp =
+                    env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+                rules.push(("WAYLAND_DISPLAY", Some(wayland_disp)));
+            }
+            _ => rules.push(("WAYLAND_DISPLAY", None)),
         }
-        _ => rules.push(("WAYLAND_DISPLAY", None)),
     }
-    if cfg.x11_mode == "dir" {
-        rules.push(("DISPLAY", Some(":0".into())));
-    } else if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
-        let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        rules.push(("DISPLAY", Some(disp)));
-    } else if cfg.x11_mode == "sandboxed" {
-        rules.push(("DISPLAY", Some(":0".into())));
-    } else {
-        rules.push(("DISPLAY", None));
-    }
-    if cfg.dbus_mode == "sandboxed" {
-        rules.push((
-            "DBUS_SESSION_BUS_ADDRESS",
-            Some(format!("unix:path={runtime_dir}/nixpak-bus")),
-        ));
-    } else if cfg.dbus_mode == "passthrough" {
-        if let Ok(session_bus) = env::var("DBUS_SESSION_BUS_ADDRESS") {
-            rules.push(("DBUS_SESSION_BUS_ADDRESS", Some(session_bus)));
+    if explicit_or_all || (cfg.cli_attach_env_mask & CLI_ENV_X11) != 0 {
+        if cfg.x11_mode == "dir" {
+            rules.push(("DISPLAY", Some(":0".into())));
+        } else if cfg.x11_mode == "passthrough" && Path::new("/tmp/.X11-unix").exists() {
+            let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+            rules.push(("DISPLAY", Some(disp)));
+        } else if cfg.x11_mode == "sandboxed" {
+            rules.push(("DISPLAY", Some(":0".into())));
+        } else {
+            rules.push(("DISPLAY", None));
         }
-    } else {
-        rules.push(("DBUS_SESSION_BUS_ADDRESS", None));
     }
-    if (cfg.flags & CFG_SYSTEM_DBUS) != 0 {
-        rules.push((
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            Some(format!("unix:path={runtime_dir}/nixpak-system-bus")),
-        ));
+    if explicit_or_all || (cfg.cli_attach_env_mask & CLI_ENV_DBUS) != 0 {
+        if cfg.dbus_mode == "sandboxed" {
+            rules.push((
+                "DBUS_SESSION_BUS_ADDRESS",
+                Some(format!("unix:path={runtime_dir}/nixpak-bus")),
+            ));
+        } else if cfg.dbus_mode == "passthrough" {
+            if let Ok(session_bus) = env::var("DBUS_SESSION_BUS_ADDRESS") {
+                rules.push(("DBUS_SESSION_BUS_ADDRESS", Some(session_bus)));
+            }
+        } else {
+            rules.push(("DBUS_SESSION_BUS_ADDRESS", None));
+        }
     }
-    rules.push(("SB_SANDBOX", Some(cfg.app_id.clone())));
+    if (explicit_or_all && (cfg.flags & CFG_SYSTEM_DBUS) != 0)
+        || (cfg.cli_attach_env_mask & CLI_ENV_SYS_DBUS) != 0
+    {
+        if (cfg.flags & CFG_SYSTEM_DBUS) != 0 {
+            rules.push((
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                Some(format!("unix:path={runtime_dir}/nixpak-system-bus")),
+            ));
+        } else {
+            rules.push(("DBUS_SYSTEM_BUS_ADDRESS", None));
+        }
+    }
+    if explicit_or_all {
+        rules.push(("SB_SANDBOX", Some(cfg.app_id.clone())));
+    }
     if (cfg.flags & CFG_VERBOSE) != 0 {
         rules.push(("SB_RUN_VERBOSE", Some("1".into())));
     }
@@ -4524,10 +4596,34 @@ fn collect_subsystem_env_rules(
 fn build_attach_env_vars(cfg: &SandboxConfig, runtime_dir: &str) -> Vec<String> {
     let mut merged: BTreeMap<String, Option<String>> =
         env::vars().map(|(k, v)| (k, Some(v))).collect();
+    if !cfg.has_explicit_config {
+        // Inherit sandbox-managed isolation/identity vars from sb-executor's own
+        // environment rather than leaking host values or applying global config.json.
+        for key in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "SB_SANDBOX",
+            "APP_ID",
+            "MY_CGROUP",
+            "MY_SCOPE",
+            "SANDBOX_DIR",
+            "SANDBOXED_RUNTIME_DIR",
+            "FLATPAK_METADATA_FILE",
+        ] {
+            merged.remove(key);
+        }
+    }
     for (k, val_opt) in collect_subsystem_env_rules(cfg, runtime_dir) {
         merged.insert(k.to_string(), val_opt);
     }
-    for (k, val_opt) in &cfg.env_overrides {
+    let overrides = if cfg.has_explicit_config {
+        &cfg.env_overrides
+    } else {
+        &cfg.cli_env_overrides
+    };
+    for (k, val_opt) in overrides {
         merged.insert(k.clone(), val_opt.clone());
     }
     merged
@@ -5946,6 +6042,9 @@ impl SandboxConfig {
             mkdir_dirs: Vec::new(),
             bwrap_extra_args: Vec::new(),
             env_overrides: BTreeMap::new(),
+            cli_env_overrides: BTreeMap::new(),
+            has_explicit_config: false,
+            cli_attach_env_mask: 0,
             singbox_bin: parent.singbox_bin.clone(),
             singbox_config: parent.singbox_config.clone(),
             singbox_json: None,
@@ -5971,7 +6070,6 @@ impl SandboxConfig {
             pasta_args: Vec::new(),
             pasta_dns: String::new(),
             singbox_bridge: String::new(),
-            allowed_env_vars: Vec::new(),
             ro_system_paths: Vec::new(),
             user_theme_subpaths: Vec::new(),
             xdg_config_subpaths: Vec::new(),
@@ -11802,8 +11900,8 @@ fn init_config(raw_args: &[String]) -> SandboxConfig {
             print_help_and_exit();
         }
     }
-    let json_cfg = load_single_source_config_json();
-    let mut cfg = parse_cli_args(json_cfg.as_ref());
+    let (json_cfg, has_explicit_config) = load_single_source_config_json();
+    let mut cfg = parse_cli_args(json_cfg.as_ref(), has_explicit_config);
     if (cfg.flags & CFG_VERBOSE) != 0 && raw_args.len() > 1 {
         safe_eprintln!("[sb-run] Flags: {}", raw_args[1..].join(" "));
     }
@@ -12393,6 +12491,7 @@ mod tests {
         };
         let mut cfg = SandboxConfig::from_optional_json(Some(&parsed));
         cfg.app_id = "test.app".into();
+        cfg.has_explicit_config = true;
 
         assert_eq!(cfg.env_overrides.get("FOO"), Some(&Some("bar".into())));
         assert_eq!(cfg.env_overrides.get("EMPTY"), Some(&Some(String::new())));
@@ -12411,6 +12510,30 @@ mod tests {
                 .any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS="))
         );
         assert!(attach_env.iter().any(|e| e == "SB_SANDBOX=test.app"));
+
+        // Without explicit --config, global config.json env/x11 rules must not clobber attach env.
+        cfg.has_explicit_config = false;
+        cfg.env_overrides
+            .insert("PATH".into(), Some("/only/portal/bin".into()));
+        let implicit_env = build_attach_env_vars(&cfg, "/run/user/1000");
+        assert!(!implicit_env.iter().any(|e| e == "PATH=/only/portal/bin"));
+        assert!(
+            !implicit_env
+                .iter()
+                .any(|e| e == "DISPLAY" || e.starts_with("DISPLAY="))
+        );
+        assert!(
+            !implicit_env
+                .iter()
+                .any(|e| e == "DBUS_SESSION_BUS_ADDRESS"
+                    || e.starts_with("DBUS_SESSION_BUS_ADDRESS="))
+        );
+        assert!(!implicit_env.iter().any(|e| e.starts_with("SB_SANDBOX=")));
+
+        cfg.cli_attach_env_mask |= CLI_ENV_X11;
+        cfg.x11_mode = "sandboxed".into();
+        let cli_x11_env = build_attach_env_vars(&cfg, "/run/user/1000");
+        assert!(cli_x11_env.iter().any(|e| e == "DISPLAY=:0"));
     }
 
     #[test]
@@ -12422,13 +12545,13 @@ mod tests {
                 "shm": "sandboxed",
                 "shm_dir": "$XDG_RUNTIME_DIR/steam-shm",
                 "tmp": "sandboxed",
-                "tmp_dir": "$XDG_RUNTIME_DIR/steam-tmp",
-                "allowed_env_vars": ["XDG_RUNTIME_DIR"]
+                "tmp_dir": "$XDG_RUNTIME_DIR/steam-tmp"
             }"#,
         ) else {
             panic!("valid json");
         };
-        let cfg = SandboxConfig::from_optional_json(Some(&parsed));
+        let mut cfg = SandboxConfig::from_optional_json(Some(&parsed));
+        cfg.has_explicit_config = true;
         assert_eq!(cfg.x11_mode, "dir");
         assert_eq!(cfg.shm_mode, "dir");
         assert_eq!(cfg.tmp_mode, "dir");
@@ -12446,5 +12569,18 @@ mod tests {
         ));
         let attach_env = build_attach_env_vars(&cfg, "/run/user/1000");
         assert!(attach_env.iter().any(|e| e == "DISPLAY=:0"));
+    }
+
+    #[test]
+    fn test_expand_env_path_with_fallbacks_and_boundaries() {
+        let home = env::var("HOME").unwrap_or_else(|_| "/home/user".into());
+        assert_eq!(
+            expand_env_path("$HOME/bin:$HOME_EXTRA:${HOME:-/fallback}"),
+            format!("{home}/bin:$HOME_EXTRA:{home}")
+        );
+        assert_eq!(
+            expand_env_path("/prefix:${SB_TEST_UNSET_VAR:-/a:/b}:$1:$$"),
+            "/prefix:/a:/b:$1:$$"
+        );
     }
 }
