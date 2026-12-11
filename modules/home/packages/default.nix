@@ -291,6 +291,7 @@ let
   };
 
   steamExtraPackages = [
+    pkgs.glib
     pkgs.gtk3
     pkgs.libX11
     pkgs.libgdiplus
