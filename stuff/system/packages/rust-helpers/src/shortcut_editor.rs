@@ -1267,10 +1267,7 @@ impl UmuOptionsWidget {
                 let wayland_active = w_chk.is_active();
                 let overlay_active = o_chk.is_active();
                 let x11_editable = !wayland_active && !overlay_active;
-                if !wayland_active
-                    && overlay_active
-                    && cmb_x.active_id().as_deref() != Some("passthrough")
-                {
+                if overlay_active && cmb_x.active_id().as_deref() != Some("passthrough") {
                     cmb_x.set_active_id(Some("passthrough"));
                 }
                 cmb_x.set_sensitive(x11_editable);

@@ -390,7 +390,7 @@ if [[ "${USE_STEAM_PORTS:-0}" == "1" || "$USE_STEAM_ANY" == "1" ]]; then
       if [[ $steam_scope_active -eq 0 || ! -S "$STEAM_RT/ipc.sock" || ! -e "$STEAM_RT/shm/u${ORIG_UID}-ValveIPCSharedObj-Steam" ]]; then
         steam_ready=0
       fi
-      if [[ "${USE_STEAM_OVERLAY:-0}" == "1" && "$PROTON_ENABLE_WAYLAND" != "1" && ! -S "$STEAM_RT/tmp/.X11-unix/X0" ]]; then
+      if [[ "${USE_STEAM_OVERLAY:-0}" == "1" && ! -S "$STEAM_RT/tmp/.X11-unix/X0" ]]; then
         steam_ready=0
       fi
       if [[ $steam_ready -eq 0 ]]; then
@@ -402,10 +402,7 @@ if [[ "${USE_STEAM_PORTS:-0}" == "1" || "$USE_STEAM_ANY" == "1" ]]; then
       if [[ "${USE_SANDBOX:-0}" != "0" ]]; then
         STEAM_TMP_SHM+=(--share-pid --no-landlock --shm-dir "$STEAM_RT/shm")
         if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
-          STEAM_TMP_SHM+=(--tmp-dir "$STEAM_RT/tmp")
-          if [[ "$PROTON_ENABLE_WAYLAND" != "1" ]]; then
-            STEAM_TMP_SHM+=(--x11-dir "$STEAM_RT/tmp/.X11-unix")
-          fi
+          STEAM_TMP_SHM+=(--tmp-dir "$STEAM_RT/tmp" --x11-dir "$STEAM_RT/tmp/.X11-unix")
         fi
       else
         STEAM_UNSANDBOXED_WRAP=(
@@ -418,25 +415,19 @@ if [[ "${USE_STEAM_PORTS:-0}" == "1" || "$USE_STEAM_ANY" == "1" ]]; then
           --bind "$STEAM_RT/shm" /dev/shm
         )
         if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
-          STEAM_UNSANDBOXED_WRAP+=(--bind "$STEAM_RT/tmp" /tmp)
-          if [[ "$PROTON_ENABLE_WAYLAND" != "1" ]]; then
-            STEAM_UNSANDBOXED_WRAP+=(
-              --ro-bind "$STEAM_RT/tmp/.X11-unix" /tmp/.X11-unix
-              --setenv DISPLAY :0
-            )
-          fi
-        fi
-        if [[ "$PROTON_ENABLE_WAYLAND" == "1" ]]; then
+          STEAM_UNSANDBOXED_WRAP+=(
+            --bind "$STEAM_RT/tmp" /tmp
+            --ro-bind "$STEAM_RT/tmp/.X11-unix" /tmp/.X11-unix
+            --setenv DISPLAY :0
+          )
+        elif [[ "$PROTON_ENABLE_WAYLAND" == "1" ]]; then
           STEAM_UNSANDBOXED_WRAP+=(--unsetenv DISPLAY)
         fi
       fi
     else
       STEAM_TMP_SHM+=(--share-pid --no-landlock --shm passthrough)
       if [[ "${USE_STEAM_OVERLAY:-0}" == "1" ]]; then
-        STEAM_TMP_SHM+=(--tmp passthrough)
-        if [[ "$PROTON_ENABLE_WAYLAND" != "1" ]]; then
-          STEAM_TMP_SHM+=(--x11 passthrough)
-        fi
+        STEAM_TMP_SHM+=(--tmp passthrough --x11 passthrough)
       fi
     fi
   fi
@@ -469,7 +460,10 @@ fi
 
 DISPLAY_ARGS=()
 if [[ "$PROTON_ENABLE_WAYLAND" == "1" ]]; then
-  DISPLAY_ARGS+=(--wayland passthrough --no-x11)
+  DISPLAY_ARGS+=(--wayland passthrough)
+  if [[ "${USE_STEAM_OVERLAY:-0}" != "1" ]]; then
+    DISPLAY_ARGS+=(--no-x11)
+  fi
 else
   DISPLAY_ARGS+=(--no-wayland)
   if [[ -n "${UMU_X11_DIR:-}" ]]; then
