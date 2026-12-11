@@ -18,7 +18,10 @@ jobs:
 
       - name: Configure Swap & ZRAM
         run: |
-          if ! modinfo zram >/dev/null 2>&1; then
+          set -euo pipefail
+          TOTAL_RAM_MB="$(free -m | awk '/^Mem:/{print $2}')"
+
+          if [[ ! -d /sys/block/zram0 ]] && ! modinfo zram >/dev/null 2>&1; then
             sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
               -o Dpkg::Options::="--force-confdef" \
@@ -26,21 +29,62 @@ jobs:
               "linux-modules-extra-$(uname -r)" || echo "Warning: linux-modules-extra not found, skipping ZRAM"
           fi
 
-          if sudo modprobe zram num_devices=1 2>/dev/null; then
-            TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
-            echo zstd | sudo tee /sys/block/zram0/comp_algorithm || echo lz4 | sudo tee /sys/block/zram0/comp_algorithm
-            echo "${TOTAL_RAM_MB}M" | sudo tee /sys/block/zram0/disksize
-            sudo mkswap /dev/zram0
-            sudo swapon -p 100 /dev/zram0
+          if [[ -d /sys/block/zram0 ]] || sudo modprobe zram num_devices=1 2>/dev/null; then
+            ZRAM_IDX="0"
+            ZRAM_DEV="/dev/zram${ZRAM_IDX}"
+            ZRAM_SYS="/sys/block/zram${ZRAM_IDX}"
+
+            if grep -q "^${ZRAM_DEV}[[:space:]]" /proc/swaps 2>/dev/null; then
+              sudo swapoff "$ZRAM_DEV" 2>/dev/null || true
+            fi
+
+            if ! grep -q "^${ZRAM_DEV}[[:space:]]" /proc/swaps 2>/dev/null; then
+              if [[ "$(cat "${ZRAM_SYS}/disksize" 2>/dev/null || echo 0)" != "0" ]]; then
+                echo 1 | sudo tee "${ZRAM_SYS}/reset" >/dev/null 2>&1 || true
+              fi
+
+              if [[ "$(cat "${ZRAM_SYS}/disksize" 2>/dev/null || echo 0)" != "0" ]] && [[ -e /sys/class/zram-control/hot_add ]]; then
+                NEW_IDX="$(sudo cat /sys/class/zram-control/hot_add 2>/dev/null || true)"
+                if [[ -n "$NEW_IDX" && -d "/sys/block/zram${NEW_IDX}" ]]; then
+                  ZRAM_IDX="$NEW_IDX"
+                  ZRAM_DEV="/dev/zram${ZRAM_IDX}"
+                  ZRAM_SYS="/sys/block/zram${ZRAM_IDX}"
+                fi
+              fi
+
+              if [[ "$(cat "${ZRAM_SYS}/disksize" 2>/dev/null || echo 0)" == "0" ]]; then
+                (echo zstd | sudo tee "${ZRAM_SYS}/comp_algorithm" >/dev/null 2>&1) \
+                  || (echo lz4 | sudo tee "${ZRAM_SYS}/comp_algorithm" >/dev/null 2>&1) \
+                  || echo "Warning: keeping default zram comp_algorithm ($(cat "${ZRAM_SYS}/comp_algorithm" 2>/dev/null || echo unknown))"
+                if echo "${TOTAL_RAM_MB}M" | sudo tee "${ZRAM_SYS}/disksize" >/dev/null; then
+                  sudo mkswap "$ZRAM_DEV"
+                  sudo swapon -p 100 "$ZRAM_DEV" || echo "Warning: swapon failed for ${ZRAM_DEV}"
+                else
+                  echo "Warning: failed to set disksize on ${ZRAM_SYS}, skipping ZRAM."
+                fi
+              else
+                echo "Warning: ${ZRAM_SYS} is busy and could not be reset; skipping ZRAM."
+              fi
+            else
+              echo "Keeping existing active ${ZRAM_DEV} swap."
+            fi
           else
             echo "ZRAM module unavailable on kernel $(uname -r), relying on disk swap."
           fi
 
-          echo "Setting up 16GB Swapfile on /mnt..."
-          sudo fallocate -l 16G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon -p 10 /mnt/swapfile
+          SWAPFILE="/mnt/swapfile"
+          sudo test -d /mnt && sudo test -w /mnt || SWAPFILE="/swapfile"
+          echo "Setting up 8GB Swapfile at ${SWAPFILE}..."
+          if grep -q "^${SWAPFILE}[[:space:]]" /proc/swaps 2>/dev/null; then
+            sudo swapoff "$SWAPFILE" 2>/dev/null || true
+          fi
+          if ! grep -q "^${SWAPFILE}[[:space:]]" /proc/swaps 2>/dev/null; then
+            sudo rm -f "$SWAPFILE"
+            (sudo fallocate -l 8G "$SWAPFILE" || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count=8192 status=none)
+            sudo chmod 600 "$SWAPFILE"
+            sudo mkswap "$SWAPFILE"
+            sudo swapon -p 10 "$SWAPFILE"
+          fi
 
           swapon --show
 
