@@ -57,12 +57,12 @@
    Channel *chan = channel_job_start(argv, NULL, on_stdout, on_stderr, on_exit, pty,
                                      rpc, overlapped, detach, stdin_mode, cwd,
                                      width, height, env, &rettv->vval.v_number);
---- a/src/nvim/getchar.c
-+++ b/src/nvim/getchar.c
-@@ -2232,6 +2232,12 @@
+--- a/src/nvim/input.c
++++ b/src/nvim/input.c
+@@ -2342,6 +2342,12 @@
      // First try buffer-local mappings.
-     mp = get_buf_maphash_list(local_State, tb_c1);
-     mp2 = get_maphash_list(local_State, tb_c1);
+     mp = get_buf_maphash_list(local_State, tb_b1);
+     mp2 = get_maphash_list(local_State, tb_b1);
 +    bool is_pager = (curbuf != NULL && curbuf->b_vars != NULL && tv_dict_find(curbuf->b_vars, S_LEN("is_pager")) != NULL);
 +    if (curbuf != NULL && curbuf->terminal != NULL && !is_pager && (local_State & (MODE_NORMAL | MODE_VISUAL))) {
 +      if (tb_c1 != K_SPECIAL && (uint8_t)tb_c1 != Ctrl_C) {
@@ -72,27 +72,9 @@
      if (mp == NULL) {
        // There are no buffer-local mappings.
        mp = mp2;
-@@ -2646,7 +2652,8 @@
-           line_breakcheck();
-         } else {
-           // os_breakcheck() can call input_enqueue()
--          if ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state()) {
-+          if ((curbuf != NULL && curbuf->terminal != NULL)
-+              || ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state())) {
-             ctrl_c_interrupts = false;
-           }
-           os_breakcheck();  // check for CTRL-C
 --- a/src/nvim/normal.c
 +++ b/src/nvim/normal.c
-@@ -32,6 +32,7 @@
- #include "nvim/errors.h"
- #include "nvim/eval.h"
- #include "nvim/eval/vars.h"
-+#include "nvim/eval/typval.h"
- #include "nvim/ex_cmds.h"
- #include "nvim/ex_cmds2.h"
- #include "nvim/ex_docmd.h"
-@@ -1080,6 +1081,25 @@
+@@ -1091,6 +1091,26 @@
  
    LANGMAP_ADJUST(s->c, get_real_state() != MODE_SELECT);
  
@@ -104,13 +86,14 @@
 +                          || s->mapped_len > 0
 +                          || typebuf_maplen() > 0;
 +    if (!is_whitelisted) {
-+      if (VIsual_active) {
++      if (Visual.active) {
 +        end_visual_mode();
 +      }
 +      got_int = false;
 +      terminal_send_key(curbuf->terminal, s->c);
 +      terminal_enter();
 +      s->command_finished = true;
++      atom_cmd_end(&s->ca, &frame);
 +      return 1;
 +    }
 +  }
@@ -120,24 +103,12 @@
    // long as the mapping is being executed.
 --- a/src/nvim/os/input.c
 +++ b/src/nvim/os/input.c
-@@ -128,8 +128,9 @@
- 
-   TRY_READ();
- 
--  // No risk of a UI flood, so disable CTRL-C "interrupt" behavior if it's mapped.
--  if ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state()) {
-+  // No risk of a UI flood, so disable CTRL-C "interrupt" behavior if it's mapped or in a terminal.
-+  if ((curbuf != NULL && curbuf->terminal != NULL)
-+      || ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state())) {
-     ctrl_c_interrupts = false;
-   }
- 
-@@ -538,7 +539,7 @@
- 
- static void process_ctrl_c(void)
+@@ -574,7 +574,7 @@
+ /// all input before it (typeahead), and sets `got_int`. Unless input_waiting(): then it's a key.
+ static void process_ctrl_c(size_t start)
  {
--  if (!ctrl_c_interrupts) {
-+  if (!ctrl_c_interrupts || (curbuf != NULL && curbuf->terminal != NULL)) {
+-  if (input_waiting()) {
++  if (input_waiting() || (curbuf != NULL && curbuf->terminal != NULL)) {
      return;
    }
  
@@ -325,7 +296,7 @@
        }
 
 -      bool following = ml_end == wp->w_cursor.lnum + added;  // cursor at end?
-+      bool following = !(wp == curwin && VIsual_active)
++      bool following = !(wp == curwin && Visual.active)
 +                       && wp->w_cursor.lnum >= ml_end - added
 +                       && wp->w_topline + wp->w_view_height > ml_end - added;
        if (following) {
@@ -375,7 +346,7 @@
  #include "terminal.h.generated.h"
 --- a/src/nvim/version.c
 +++ b/src/nvim/version.c
-@@ -4219,8 +4219,7 @@
+@@ -4155,8 +4155,7 @@
  {
    return (buf_is_empty(curbuf)
            && (curbuf->b_fname == NULL)
@@ -383,7 +354,7 @@
 -          && (curwin->handle == LOWEST_WIN_ID)
 +          && curbuf->terminal == NULL
            && one_window(curwin, NULL)
-           && (vim_strchr(p_shm, SHM_INTRO) == NULL));
+           && (vim_strchr(p_shm, kShmIntro) == NULL));
  }
 --- a/src/nvim/vterm/screen.c
 +++ b/src/nvim/vterm/screen.c
