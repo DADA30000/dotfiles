@@ -269,8 +269,11 @@ nav[class*="guilds_"] {
 .container__133bf > .container__9293f,
 .container_f391e3 > .container__9293f,
 .container__01ae2 > .container__9293f,
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
 .container_fb64c9 > .container__9293f,
 .homeWrapper__0920e > .container__9293f,
+[class*="homeWrapper_"] > [class*="themed_"][class*="container_"],
 .shop__6db1d,
 [class*="page_"] > [class*="applicationStore_"],
 [class*="page_"] > [class*="shop_"],
@@ -381,7 +384,10 @@ nav[class*="container_"],
 
 .subtitleContainer_f75fb0,
 [class*="subtitleContainer_"],
-[class*="page_"] > [class*="container_"] > [class*="themed_"][class*="container_"] {
+[class*="page_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
+[class*="homeWrapper_"] > [class*="themed_"][class*="container_"] {
   margin-bottom: var(--gap) !important;
 }
 
@@ -582,7 +588,8 @@ aside [class*="bannerSVGWrapper_"] {
 .callContainer_cb9592:has(~ [class*="content_"]),
 [class*="callContainer_"]:has(~ [class*="content_"]),
 .wrapper_cb9592:has(~ [class*="content_"]),
-[class*="wrapper_cb9592"]:has(~ [class*="content_"]) {
+[class*="wrapper_cb9592"]:has(~ [class*="content_"]),
+[class*="wrapper_"]:has(> [class*="callContainer_"]):has(~ [class*="content_"]) {
   margin-bottom: var(--gap) !important;
 }
 
@@ -595,7 +602,8 @@ aside [class*="bannerSVGWrapper_"] {
 .container__01ae2,
 [class*="container__01ae2"],
 .chatLayerWrapper__01ae2,
-[class*="chatLayerWrapper_"] {
+[class*="chatLayerWrapper_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] {
   background: transparent !important;
   border: none !important;
 }
@@ -608,15 +616,24 @@ aside [class*="bannerSVGWrapper_"] {
   border: var(--border-thickness) solid var(--magic-glass-border) !important;
 }
 
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"] [class*="chatContent_"] {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+}
+
 .channelChatWrapper_cb9592,
 .wrapper_cb9592,
 [class*="channelChatWrapper_"],
 [class*="wrapper_cb9592"],
+[class*="wrapper_"]:has(> [class*="callContainer_"]),
 .video_cb9592,
 [class*="video_cb9592"],
 [class*="video_"],
 .root_bfe55a,
 [class*="root_bfe55a"],
+[class*="callContainer_"] > [class*="root_"],
+[class*="root_"]:has(> [class*="videoControls_"]),
 [class*="videoGridWrapper_"],
 [class*="videoGrid_"],
 [class*="videoControls_"],
