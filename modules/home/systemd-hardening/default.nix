@@ -460,8 +460,11 @@ in
           own = [
             "org.freedesktop.ReserveDevice1.*"
             "org.pipewire.Telephony"
+            "org.local.PrivacyControl"
+            "org.local.PrivacyCameraShim"
           ];
           talk = [
+            "org.freedesktop.portal.Desktop"
             "org.freedesktop.impl.portal.PermissionStore"
             "org.freedesktop.impl.portal.desktop.gtk"
             "org.mpris.MediaPlayer2.*"

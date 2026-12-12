@@ -48,7 +48,7 @@ local function render()
     local nodeName = name
     local rowChildren = {
       ui.glyph({
-        name = act and "shield-check" or "shield-lock",
+        name = act and "check" or "key",
         size = 16,
         color = fgColor,
       }),
@@ -123,7 +123,7 @@ local function render()
     radius = 12,
   }, {
     ui.row({ align = "center", gap = 8, minHeight = 32 }, {
-      ui.glyph({ name = "shield-check", size = 16, color = "primary" }),
+      ui.glyph({ name = "key", size = 16, color = "primary" }),
       ui.label({ text = "Активный узел:", fontSize = 14, color = "on_surface_variant" }),
       ui.label({
         text = activeProxy ~= "" and activeProxy or "--",

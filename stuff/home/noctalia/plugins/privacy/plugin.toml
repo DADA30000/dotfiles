@@ -1,0 +1,25 @@
+id          = "local/privacy"
+name        = "Privacy"
+version     = "1.0.0"
+plugin_api  = 42
+author      = "local"
+license     = "MIT"
+icon        = "shield-lock"
+description = "Live camera, microphone, application audio, and screenshare monitor & access control."
+
+[[service]]
+id    = "service"
+entry = "service.luau"
+
+[[widget]]
+id    = "privacy"
+entry = "widget.luau"
+
+[[panel]]
+id              = "panel"
+entry           = "panel.luau"
+width           = 440
+height          = "content"
+max_height      = 640
+placement       = "floating"
+open_near_click = true

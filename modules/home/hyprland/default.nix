@@ -1029,7 +1029,10 @@ in
           system.monitor.gpu_poll_seconds = 1;
 
           plugins = {
-            enabled = [ "local/vpn" ];
+            enabled = [
+              "local/vpn"
+              "local/privacy"
+            ];
             source = [
               {
                 name = "official";
@@ -1165,6 +1168,7 @@ in
               {
                 id = "right";
                 members = [
+                  "privacy"
                   "input_volume"
                   "volume"
                   "bluetooth"
@@ -1213,6 +1217,7 @@ in
             battery.show_label = true;
             network.show_label = true;
             vpn.type = "local/vpn:vpn";
+            privacy.type = "local/privacy:privacy";
 
             cpu = {
               type = "sysmon";

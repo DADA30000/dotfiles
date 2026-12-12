@@ -8838,6 +8838,14 @@ fn start_session_dbus_proxy(
     {
         rules.push("--talk=org.freedesktop.portal.Flatpak".into());
     }
+    if cfg.webcam == WebcamMode::Portal
+        && !cfg
+            .dbus_talk
+            .iter()
+            .any(|t| t == "org.local.PrivacyCameraShim")
+    {
+        rules.push("--talk=org.local.PrivacyCameraShim".into());
+    }
     for own in &cfg.dbus_own {
         rules.push(format!("--own={own}"));
     }

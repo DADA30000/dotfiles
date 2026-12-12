@@ -31,6 +31,24 @@ let
     '';
   };
 
+  privacy-dbus-watch-pkg = pkgs.stdenv.mkDerivation {
+    pname = "privacy-dbus-watch";
+    version = "1.0.0";
+    dontUnpack = true;
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.glib ];
+    buildPhase = ''
+      $CC -O2 -Wall -Wextra -Werror \
+        $(pkg-config --cflags --libs gio-2.0 gio-unix-2.0) \
+        ${../../../stuff/system/sandbox/privacy-dbus-watch.c} \
+        -o privacy-dbus-watch
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      install -m 0755 privacy-dbus-watch $out/bin/privacy-dbus-watch
+    '';
+  };
+
   wp-mic-portal-pkg = pkgs.stdenv.mkDerivation {
     pname = "wp-mic-portal";
     version = "1.0.0";
@@ -189,6 +207,8 @@ in
   options.sandboxing.enable = lib.mkEnableOption "app sandboxing (PipeWire & WirePlumber audio portals)";
 
   config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ privacy-dbus-watch-pkg ];
+
     services = {
       dbus.packages = [ sb-flatpak-portal-pkg ];
       pipewire = {

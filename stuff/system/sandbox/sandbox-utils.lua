@@ -130,4 +130,41 @@ function sutils.client_app_identity (client)
   return app_id, app_name
 end
 
+function sutils.is_camera_video_source (props)
+  if not props then
+    return false
+  end
+  if props["media.role"] == "Camera" then
+    return true
+  end
+  local nname = props["node.name"] or ""
+  if nname:match ("^v4l2_input%.") or nname:match ("^libcamera_input%.") then
+    return true
+  end
+  return false
+end
+
+function sutils.is_screenshare_video_source (props)
+  if not props then
+    return false
+  end
+  if sutils.is_camera_video_source (props) then
+    return false
+  end
+  if props["media.role"] == "Screen" then
+    return true
+  end
+  local mname = (props["media.name"] or ""):lower ()
+  if mname:match ("^xdph%-streaming") or mname:match ("^xdpw%-stream")
+      or mname:match ("screen") or mname:match ("desktop") or mname:match ("cast") then
+    return true
+  end
+  local nname = (props["node.name"] or ""):lower ()
+  if nname:match ("xdg%-desktop%-portal") or nname:match ("^xdph%-") or nname:match ("^xdpw%-")
+      or nname:match ("screen") or nname:match ("desktop") or nname:match ("cast") then
+    return true
+  end
+  return props["media.class"] == "Video/Source"
+end
+
 return sutils

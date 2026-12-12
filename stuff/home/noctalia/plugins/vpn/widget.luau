@@ -1,4 +1,4 @@
-barWidget.setGlyph("shield-lock")
+barWidget.setGlyph("key")
 barWidget.setTooltip("VPN")
 
 function onClick()
