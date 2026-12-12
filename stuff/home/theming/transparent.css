@@ -324,7 +324,9 @@ nav[class*="guilds_"] {
   width: 100% !important;
 }
 
-.scroller_ef3116 {
+.scroller_ef3116,
+nav[class*="guilds_"] [class*="tree_"] [class*="scroller_"],
+[class*="sidebar_"] [class*="guilds_"] [class*="scroller_"] {
   padding-top: var(--custom-guild-list-padding) !important;
   padding-bottom: var(--custom-guild-list-padding) !important;
 }
