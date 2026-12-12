@@ -127,6 +127,7 @@
   --font-primary: var(--font);
   --font-display: var(--font);
   --font-code: var(--code-font);
+  --chat-resize-handle-width: var(--gap) !important;
 }
 
 html,
@@ -254,6 +255,7 @@ nav[class*="guilds_"] {
 .container_c8ffbb,
 .content_f75fb0 > .membersWrap_c8ffbb,
 [class*="content_"] > [class*="container_"]:has(> [class*="membersWrap_"]),
+[class*="content_"] > [class*="membersWrap_"],
 [class*="content_"] > [class*="scrollerBase_"]:has(.vc-shc-container),
 .peopleColumn__133bf,
 [class*="peopleColumn_"],
@@ -302,6 +304,7 @@ nav[class*="guilds_"] {
 .container_c8ffbb:hover,
 .content_f75fb0 > .membersWrap_c8ffbb:hover,
 [class*="content_"] > [class*="container_"]:has(> [class*="membersWrap_"]):hover,
+[class*="content_"] > [class*="membersWrap_"]:hover,
 [class*="content_"] > [class*="scrollerBase_"]:has(.vc-shc-container):hover,
 [class*="peopleColumn_"]:hover,
 [class*="nowPlayingColumn_"]:hover,
@@ -321,6 +324,17 @@ nav[class*="guilds_"] {
   margin-bottom: calc(var(--custom-app-panels-height, 56px) + var(--gap)) !important;
   margin-right: var(--gap) !important;
   background: var(--magic-glass-panel) !important;
+}
+
+[class*="sidebar_"][data-collapsed="true"] [class*="guilds_"],
+[class*="sidebar_"][class*="channelListHidden_"] [class*="guilds_"] {
+  margin-right: 0 !important;
+}
+
+[class*="base_"] > [class*="notice_"] {
+  margin-bottom: var(--gap) !important;
+  margin-right: var(--gap) !important;
+  border-radius: var(--panel-radius) !important;
 }
 
 .guilds__5e434 + div:not(.sidebarList__5e434) {
@@ -430,7 +444,6 @@ nav[class*="container_"],
   background-color: transparent !important;
 }
 
-.container__133bf,
 .page__5e434,
 [class*="page_"] {
   padding-bottom: var(--gap) !important;
@@ -439,11 +452,16 @@ nav[class*="container_"],
 
 .container_c8ffbb,
 .content_f75fb0 > .membersWrap_c8ffbb,
-[class*="content_"] > [class*="container_"]:has(> [class*="membersWrap_"]) {
+[class*="content_"] > [class*="container_"]:has(> [class*="membersWrap_"]),
+[class*="content_"] > [class*="membersWrap_"] {
   margin-left: var(--gap) !important;
   overflow: hidden !important;
   height: auto !important;
   min-width: fit-content !important;
+}
+
+[class*="guildSidebar_"] {
+  margin-left: var(--gap) !important;
 }
 
 .vc-shc-section {
@@ -593,10 +611,23 @@ aside [class*="bannerSVGWrapper_"] {
   margin-bottom: var(--gap) !important;
 }
 
-.wrapper_cb9592 ~ .content_f75fb0,
-[class*="wrapper_cb9592"] ~ [class*="content_"],
-[class*="callContainer_"] ~ [class*="content_"] {
-  padding-top: var(--gap) !important;
+/* Unite horizontal & outer gaps for all resizable sidebars (voice chat, threads, forum posts, etc.) to var(--gap) */
+[class*="channelChatWrapper_"] > div[style*="min-width"],
+div[style*="min-width"]:has(+ [class*="chatLayerWrapper_"]:not([class*="connectedLeft_"])) {
+  margin-left: calc(var(--gap) - 8px) !important;
+}
+
+div[style*="min-width"]:has(+ [class*="chatLayerWrapper_"][class*="connectedLeft_"]) {
+  margin-left: var(--gap) !important;
+}
+
+[class*="chatLayerWrapper_"][class*="connectedLeft_"] [class*="resizeHandle_"] {
+  inset-inline-start: calc(var(--chat-resize-handle-width) * -1) !important;
+}
+
+[class*="page_"] > [class*="chatLayerWrapper_"] {
+  inset-inline-end: var(--gap) !important;
+  height: calc(100% - var(--gap)) !important;
 }
 
 .container__01ae2,
@@ -610,13 +641,13 @@ aside [class*="bannerSVGWrapper_"] {
 
 .container__01ae2 > .chat_f75fb0,
 .container__01ae2 [class*="chat_"],
-[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"] {
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])) {
   background: var(--magic-glass-panel) !important;
   border-radius: var(--panel-radius) !important;
   border: var(--border-thickness) solid var(--magic-glass-border) !important;
 }
 
-[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"] [class*="chatContent_"] {
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])) [class*="chatContent_"] {
   background: transparent !important;
   border: none !important;
   border-radius: 0 !important;
