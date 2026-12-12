@@ -74,7 +74,7 @@ in
         wayland.mode = "sandboxed";
         portals = false;
         flatpak_portal = true;
-        seccomp.allow = [ "capset" ];
+        seccomp.arch.x86_64.allow = [ "capset" ];
         dbus.owns = [ "org.mpris.MediaPlayer2.spotify" ];
         package = config.programs.spicetify.spicedSpotify.overrideAttrs {
           fixupPhase = ''

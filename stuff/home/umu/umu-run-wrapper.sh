@@ -48,11 +48,20 @@ if [[ "${1:-}" == *.desktop && -f "$1" ]]; then
   export UMU_TMP_DIR="$(get_dprop 'X-UMU-Tmp-Dir')"
   export UMU_LANDLOCK="$(get_dprop 'X-UMU-Landlock')"
   export UMU_SECCOMP="$(get_dprop 'X-UMU-Seccomp')"
-  export UMU_SECCOMP_ACTION="$(get_dprop 'X-UMU-Seccomp-Action')"
-  export UMU_SECCOMP_NOTIFY="$(get_dprop 'X-UMU-Seccomp-Notify')"
-  export UMU_SECCOMP_ALLOW="$(get_dprop 'X-UMU-Seccomp-Allow')"
-  export UMU_SECCOMP_BLOCK="$(get_dprop 'X-UMU-Seccomp-Block')"
-  export UMU_SECCOMP_DENY="$(get_dprop 'X-UMU-Seccomp-Deny')"
+  export UMU_SECCOMP_X86_64="$(get_dprop 'X-UMU-Seccomp-X86_64')"
+  export UMU_SECCOMP_X86_64_ACTION="$(get_dprop 'X-UMU-Seccomp-X86_64-Action')"
+  export UMU_SECCOMP_X86_64_NOTIFY="$(get_dprop 'X-UMU-Seccomp-X86_64-Notify')"
+  export UMU_SECCOMP_X86_64_CLEAR="$(get_dprop 'X-UMU-Seccomp-X86_64-Clear')"
+  export UMU_SECCOMP_X86_64_ALLOW="$(get_dprop 'X-UMU-Seccomp-X86_64-Allow')"
+  export UMU_SECCOMP_X86_64_BLOCK="$(get_dprop 'X-UMU-Seccomp-X86_64-Block')"
+  export UMU_SECCOMP_X86_64_DENY="$(get_dprop 'X-UMU-Seccomp-X86_64-Deny')"
+  export UMU_SECCOMP_X86="$(get_dprop 'X-UMU-Seccomp-X86')"
+  export UMU_SECCOMP_X86_ACTION="$(get_dprop 'X-UMU-Seccomp-X86-Action')"
+  export UMU_SECCOMP_X86_NOTIFY="$(get_dprop 'X-UMU-Seccomp-X86-Notify')"
+  export UMU_SECCOMP_X86_CLEAR="$(get_dprop 'X-UMU-Seccomp-X86-Clear')"
+  export UMU_SECCOMP_X86_ALLOW="$(get_dprop 'X-UMU-Seccomp-X86-Allow')"
+  export UMU_SECCOMP_X86_BLOCK="$(get_dprop 'X-UMU-Seccomp-X86-Block')"
+  export UMU_SECCOMP_X86_DENY="$(get_dprop 'X-UMU-Seccomp-X86-Deny')"
   export UMU_SHARE_PID="$(get_dprop 'X-UMU-Share-Pid')"
   export UMU_PORTALS="$(get_dprop 'X-UMU-Portals')"
   export UMU_FLATPAK_PORTAL="$(get_dprop 'X-UMU-Flatpak-Portal')"
@@ -519,16 +528,36 @@ if [[ "${UMU_SECCOMP:-1}" == "0" ]]; then
   EXTRA_SB_ARGS+=(--no-seccomp)
 else
   EXTRA_SB_ARGS+=(--seccomp)
-  [[ -n "${UMU_SECCOMP_ACTION:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-action "$UMU_SECCOMP_ACTION")
-  [[ -n "${UMU_SECCOMP_NOTIFY:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-notify "$UMU_SECCOMP_NOTIFY")
-  [[ -n "${UMU_SECCOMP_ALLOW:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-allow "$UMU_SECCOMP_ALLOW")
-  [[ -n "${UMU_SECCOMP_BLOCK:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-block "$UMU_SECCOMP_BLOCK")
-  if [[ -n "${UMU_SECCOMP_DENY:-}" ]]; then
-    IFS=';' read -ra DENY_ENTRIES <<< "$UMU_SECCOMP_DENY"
-    for entry in "${DENY_ENTRIES[@]}"; do
-      [[ -n "$entry" ]] && EXTRA_SB_ARGS+=(--seccomp-deny "$entry")
-    done
-  fi
+  for arch_pair in "x86_64:X86_64" "x86:X86"; do
+    arch="${arch_pair%%:*}"
+    ARCH_UP="${arch_pair##*:}"
+    ev_en="UMU_SECCOMP_${ARCH_UP}"
+    ev_act="UMU_SECCOMP_${ARCH_UP}_ACTION"
+    ev_not="UMU_SECCOMP_${ARCH_UP}_NOTIFY"
+    ev_clr="UMU_SECCOMP_${ARCH_UP}_CLEAR"
+    ev_alw="UMU_SECCOMP_${ARCH_UP}_ALLOW"
+    ev_blk="UMU_SECCOMP_${ARCH_UP}_BLOCK"
+    ev_dny="UMU_SECCOMP_${ARCH_UP}_DENY"
+
+    EXTRA_SB_ARGS+=(--seccomp-arch "$arch")
+    if [[ "${!ev_en:-1}" == "0" ]]; then
+      EXTRA_SB_ARGS+=(--no-seccomp)
+    else
+      EXTRA_SB_ARGS+=(--seccomp)
+    fi
+    [[ -n "${!ev_act:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-action "${!ev_act}")
+    [[ -n "${!ev_not:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-notify "${!ev_not}")
+    [[ "${!ev_clr:-0}" == "1" ]] && EXTRA_SB_ARGS+=(--seccomp-clear)
+    [[ -n "${!ev_alw:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-allow "${!ev_alw}")
+    [[ -n "${!ev_blk:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-block "${!ev_blk}")
+    if [[ -n "${!ev_dny:-}" ]]; then
+      IFS=';' read -ra DENY_ENTRIES <<< "${!ev_dny}"
+      for entry in "${DENY_ENTRIES[@]}"; do
+        [[ -n "$entry" ]] && EXTRA_SB_ARGS+=(--seccomp-deny "$entry")
+      done
+    fi
+  done
+  EXTRA_SB_ARGS+=(--seccomp-arch all)
 fi
 [[ "${UMU_SHARE_PID:-0}" == "1" ]] && EXTRA_SB_ARGS+=(--share-pid)
 [[ "${UMU_PORTALS:-1}" == "0" ]] && EXTRA_SB_ARGS+=(--no-portals)

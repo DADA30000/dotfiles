@@ -24,19 +24,13 @@ in
 
   config = mkIf cfg.enable {
     services.xserver.videoDrivers = mkIf cfg.nvidia.enable [ "nvidia" ];
-    boot.initrd.kernelModules = mkIf cfg.nvidia.initrd [
-      "nvidia"
-      "nvidia_modeset"
-      "nvidia_uvm"
-      "nvidia_drm"
-    ];
     hardware = {
       graphics = {
         enable = true;
         enable32Bit = true;
         extraPackages = [
           pkgs.rocmPackages.clr
-          pkgs.low-latency-layer
+          low-latency-layer
         ];
       };
       amdgpu = mkMerge [

@@ -4,7 +4,6 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,13 +27,21 @@ struct SbWaylandSection {
     mode: String,
 }
 
+pub const SECCOMP_ARCHES: [&str; 2] = ["x86_64", "x86"];
+
 #[derive(Clone, Debug, Deserialize)]
-struct SbSeccompSection {
+struct SbSeccompArchSection {
     enable: bool,
     action: String,
     notify: String,
     allow: Vec<String>,
     deny: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SbSeccompSection {
+    enable: bool,
+    arch: BTreeMap<String, SbSeccompArchSection>,
 }
 
 fn default_off() -> String {
@@ -70,15 +77,23 @@ struct SbConfigFile {
 }
 
 pub type SeccompDenyMap = BTreeMap<(String, String), Vec<String>>;
-type SharedSeccompDenyMap = Rc<RefCell<SeccompDenyMap>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SbSeccompConfig {
+pub struct SbSeccompArchConfig {
     pub enable: bool,
     pub action: String,
     pub notify: String,
     pub allow: Vec<String>,
     pub deny: SeccompDenyMap,
+}
+
+pub type SeccompArchMap = BTreeMap<String, SbSeccompArchConfig>;
+pub type SharedSeccompArchMap = Rc<RefCell<SeccompArchMap>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SbSeccompConfig {
+    pub enable: bool,
+    pub arch: SeccompArchMap,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +119,7 @@ pub struct SbRunConfig {
     pub seccomp: SbSeccompConfig,
     pub singbox_config: String,
     pub neovide_bin: String,
-    pub syscalls: BTreeSet<String>,
+    pub syscalls: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn load_single_source_config_value() -> Result<Value, String> {
@@ -194,27 +209,61 @@ fn norm_opt_dir(val: Option<String>) -> Option<String> {
     val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn load_syscalls_set(syscalls_path: &Path) -> Result<BTreeSet<String>, String> {
+fn load_syscalls_map(syscalls_path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let sys_raw = fs::read_to_string(syscalls_path)
         .map_err(|e| format!("missing syscalls_file '{}': {e}", syscalls_path.display()))?;
     let sys_val: Value = serde_json::from_str(&sys_raw)
         .map_err(|e| format!("invalid syscalls JSON '{}': {e}", syscalls_path.display()))?;
 
-    let mut syscalls = BTreeSet::new();
-    for arch in ["x86_64", "i386"] {
+    let mut syscalls = BTreeMap::new();
+    for arch in SECCOMP_ARCHES {
+        let mut set = BTreeSet::new();
         if let Some(obj) = sys_val.get(arch).and_then(Value::as_object) {
             for key in obj.keys() {
-                syscalls.insert(key.clone());
+                set.insert(key.clone());
             }
         }
-    }
-    if syscalls.is_empty() {
-        return Err(format!(
-            "syscalls_file '{}' contains no syscalls",
-            syscalls_path.display()
-        ));
+        if set.is_empty() {
+            return Err(format!(
+                "syscalls_file '{}' contains no syscalls for '{arch}'",
+                syscalls_path.display()
+            ));
+        }
+        syscalls.insert(arch.to_string(), set);
     }
     Ok(syscalls)
+}
+
+fn parse_seccomp_arch_map(
+    raw: BTreeMap<String, SbSeccompArchSection>,
+) -> Result<SeccompArchMap, String> {
+    let mut seccomp_arch = BTreeMap::new();
+    for (arch_name, sec_arch) in raw {
+        let mut deny = BTreeMap::new();
+        for (notify, actions) in sec_arch.deny {
+            for (action, rules) in actions {
+                if !rules.is_empty() {
+                    deny.insert((notify.clone(), action), rules);
+                }
+            }
+        }
+        seccomp_arch.insert(
+            arch_name,
+            SbSeccompArchConfig {
+                enable: sec_arch.enable,
+                action: sec_arch.action,
+                notify: sec_arch.notify,
+                allow: sec_arch.allow,
+                deny,
+            },
+        );
+    }
+    for arch in SECCOMP_ARCHES {
+        if !seccomp_arch.contains_key(arch) {
+            return Err(format!("missing 'seccomp.arch.{arch}' in sb-run config"));
+        }
+    }
+    Ok(seccomp_arch)
 }
 
 impl SbRunConfig {
@@ -242,7 +291,7 @@ impl SbRunConfig {
                 singbox_config_path.display()
             ));
         }
-        let syscalls = load_syscalls_set(&expand_path_vars(&parsed.syscalls_file))?;
+        let syscalls = load_syscalls_map(&expand_path_vars(&parsed.syscalls_file))?;
 
         let bool_flag = |key: &str| -> Result<bool, String> {
             parsed
@@ -252,14 +301,7 @@ impl SbRunConfig {
                 .ok_or_else(|| format!("missing bool '{key}' in sb-run config"))
         };
 
-        let mut deny = BTreeMap::new();
-        for (notify, actions) in parsed.seccomp.deny {
-            for (action, rules) in actions {
-                if !rules.is_empty() {
-                    deny.insert((notify.clone(), action), rules);
-                }
-            }
-        }
+        let seccomp_arch = parse_seccomp_arch_map(parsed.seccomp.arch)?;
 
         let x11_dir = norm_opt_dir(parsed.x11_dir);
         let shm_dir = norm_opt_dir(parsed.shm_dir);
@@ -313,10 +355,7 @@ impl SbRunConfig {
             flatpak_portal: bool_flag("flatpak_portal")?,
             seccomp: SbSeccompConfig {
                 enable: parsed.seccomp.enable,
-                action: parsed.seccomp.action,
-                notify: parsed.seccomp.notify,
-                allow: parsed.seccomp.allow,
-                deny,
+                arch: seccomp_arch,
             },
             singbox_config: singbox_config_path.to_string_lossy().to_string(),
             neovide_bin,
@@ -336,7 +375,15 @@ impl SbRunConfig {
     }
 
     #[must_use]
-    pub fn is_valid_seccomp_rule(&self, raw: &str) -> bool {
+    pub fn syscalls_for(&self, arch: &str) -> Option<&BTreeSet<String>> {
+        self.syscalls.get(arch)
+    }
+
+    #[must_use]
+    pub fn is_valid_seccomp_rule(&self, arch: &str, raw: &str) -> bool {
+        let Some(arch_syscalls) = self.syscalls.get(arch) else {
+            return false;
+        };
         let s = raw.trim();
         if s.is_empty() {
             return false;
@@ -357,7 +404,7 @@ impl SbRunConfig {
             Some((name, cond_part)) => (name.trim(), Some(cond_part.trim())),
             None => (rem, None),
         };
-        if syscall.is_empty() || !self.syscalls.contains(syscall) {
+        if syscall.is_empty() || !arch_syscalls.contains(syscall) {
             return false;
         }
         if let Some(cond_part) = conds_opt {
@@ -393,11 +440,14 @@ pub struct SandboxRuntimeFlags {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SeccompDiff {
+pub struct SeccompArchDiff {
+    pub enable: Option<bool>,
+    pub action: Option<String>,
+    pub notify: Option<String>,
     pub clear: bool,
     pub allow: Vec<String>,
     pub block: Vec<String>,
-    pub deny: BTreeMap<(String, String), Vec<String>>,
+    pub deny: SeccompDenyMap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,14 +472,68 @@ pub struct SandboxFormData {
     pub sec: SandboxSecurityFlags,
     pub runtime: SandboxRuntimeFlags,
     pub flatpak_portal: bool,
-    pub seccomp_action: String,
-    pub seccomp_notify: String,
-    pub seccomp_allowed: Vec<String>,
-    pub seccomp_deny: BTreeMap<(String, String), Vec<String>>,
+    pub seccomp_arch: SeccompArchMap,
     pub bridges: Vec<String>,
     pub bwrap_args: String,
     pub extra_env: String,
     pub extra_paths: String,
+}
+
+fn diff_seccomp_arch(cur: &SbSeccompArchConfig, def: &SbSeccompArchConfig) -> SeccompArchDiff {
+    let def_set: HashSet<&str> = def.allow.iter().map(String::as_str).collect();
+    let cur_set: HashSet<&str> = cur.allow.iter().map(String::as_str).collect();
+
+    let removed: Vec<&String> = def
+        .allow
+        .iter()
+        .filter(|s| !cur_set.contains(s.as_str()))
+        .collect();
+    let cur_syscalls: HashSet<&str> = cur.allow.iter().map(|s| rule_syscall_name(s)).collect();
+
+    let needs_clear = (cur.allow.is_empty() && !def.allow.is_empty())
+        || removed.iter().any(|r| {
+            r.starts_with('@') || r.contains(':') || cur_syscalls.contains(rule_syscall_name(r))
+        });
+
+    let (allow, block) = if needs_clear {
+        (cur.allow.clone(), Vec::new())
+    } else {
+        let add: Vec<String> = cur
+            .allow
+            .iter()
+            .filter(|s| !def_set.contains(s.as_str()))
+            .cloned()
+            .collect();
+        let blk: Vec<String> = removed.into_iter().cloned().collect();
+        (add, blk)
+    };
+
+    let mut deny = BTreeMap::new();
+    for (bucket, rules) in &cur.deny {
+        let def_rules: HashSet<&str> = def
+            .deny
+            .get(bucket)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let added: Vec<String> = rules
+            .iter()
+            .filter(|r| !def_rules.contains(r.as_str()))
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            deny.insert(bucket.clone(), added);
+        }
+    }
+
+    SeccompArchDiff {
+        enable: (cur.enable != def.enable).then_some(cur.enable),
+        action: (cur.action != def.action).then(|| cur.action.clone()),
+        notify: (cur.notify != def.notify).then(|| cur.notify.clone()),
+        clear: needs_clear,
+        allow,
+        block,
+        deny,
+    }
 }
 
 impl SandboxFormData {
@@ -456,10 +560,7 @@ impl SandboxFormData {
             sec: decl.sec,
             runtime: decl.runtime,
             flatpak_portal: decl.flatpak_portal,
-            seccomp_action: decl.seccomp.action.clone(),
-            seccomp_notify: decl.seccomp.notify.clone(),
-            seccomp_allowed: decl.seccomp.allow.clone(),
-            seccomp_deny: decl.seccomp.deny.clone(),
+            seccomp_arch: decl.seccomp.arch.clone(),
             bridges: Vec::new(),
             bwrap_args: String::new(),
             extra_env: String::new(),
@@ -476,73 +577,28 @@ impl SandboxFormData {
         data.sec.landlock = umu_def.landlock;
         data.flatpak_portal = umu_def.portal.flatpak_portal;
         data.runtime.tmpfs = umu_def.tmpfs;
-        for s in &umu_def.seccomp_allow {
-            if !data.seccomp_allowed.iter().any(|x| x == s) {
-                data.seccomp_allowed.push(s.clone());
+        for (arch, umu_arch) in &umu_def.seccomp.arch {
+            if let Some(target) = data.seccomp_arch.get_mut(arch) {
+                target.enable = umu_arch.enable;
+                for s in &umu_arch.allow {
+                    if !target.allow.iter().any(|x| x == s) {
+                        target.allow.push(s.clone());
+                    }
+                }
             }
         }
         data
     }
 
     #[must_use]
-    pub fn seccomp_diff(&self, decl: &SbRunConfig) -> SeccompDiff {
-        let def_set: HashSet<&str> = decl.seccomp.allow.iter().map(String::as_str).collect();
-        let cur_set: HashSet<&str> = self.seccomp_allowed.iter().map(String::as_str).collect();
-
-        let removed: Vec<&String> = decl
-            .seccomp
-            .allow
-            .iter()
-            .filter(|s| !cur_set.contains(s.as_str()))
-            .collect();
-        let cur_syscalls: HashSet<&str> = self
-            .seccomp_allowed
-            .iter()
-            .map(|s| rule_syscall_name(s))
-            .collect();
-
-        let needs_clear = (self.seccomp_allowed.is_empty() && !decl.seccomp.allow.is_empty())
-            || removed.iter().any(|r| {
-                r.starts_with('@') || r.contains(':') || cur_syscalls.contains(rule_syscall_name(r))
-            });
-
-        let (allow, block) = if needs_clear {
-            (self.seccomp_allowed.clone(), Vec::new())
-        } else {
-            let add: Vec<String> = self
-                .seccomp_allowed
-                .iter()
-                .filter(|s| !def_set.contains(s.as_str()))
-                .cloned()
-                .collect();
-            let blk: Vec<String> = removed.into_iter().cloned().collect();
-            (add, blk)
-        };
-
-        let mut deny = BTreeMap::new();
-        for (bucket, rules) in &self.seccomp_deny {
-            let def_rules: HashSet<&str> = decl
-                .seccomp
-                .deny
-                .get(bucket)
-                .map(|v| v.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let added: Vec<String> = rules
-                .iter()
-                .filter(|r| !def_rules.contains(r.as_str()))
-                .cloned()
-                .collect();
-            if !added.is_empty() {
-                deny.insert(bucket.clone(), added);
+    pub fn seccomp_diff(&self, decl: &SbRunConfig) -> BTreeMap<String, SeccompArchDiff> {
+        let mut out = BTreeMap::new();
+        for (arch, cur) in &self.seccomp_arch {
+            if let Some(def) = decl.seccomp.arch.get(arch) {
+                out.insert(arch.clone(), diff_seccomp_arch(cur, def));
             }
         }
-
-        SeccompDiff {
-            clear: needs_clear,
-            allow,
-            block,
-            deny,
-        }
+        out
     }
 }
 
@@ -837,22 +893,29 @@ fn open_singbox_neovide_editor(parent: &gtk4::Window, decl: &SbRunConfig, entry:
     );
 }
 
-fn update_seccomp_summary_label(
-    btn: &gtk4::Button,
-    allowed: &Rc<RefCell<Vec<String>>>,
-    deny: &SharedSeccompDenyMap,
-) {
-    let allow_len = allowed.borrow().len();
-    let deny_len: usize = deny.borrow().values().map(Vec::len).sum();
-    btn.set_label(&format!(
-        "Syscalls (allow: {allow_len}, deny: {deny_len})..."
-    ));
+fn update_seccomp_summary_label(btn: &gtk4::Button, arch_map: &SharedSeccompArchMap) {
+    let map = arch_map.borrow();
+    let parts: Vec<String> = SECCOMP_ARCHES
+        .iter()
+        .filter_map(|&arch| {
+            map.get(arch).map(|cfg| {
+                if cfg.enable {
+                    let allow_len = cfg.allow.len();
+                    let deny_len: usize = cfg.deny.values().map(Vec::len).sum();
+                    format!("{arch}: {allow_len}/{deny_len}")
+                } else {
+                    format!("{arch}: блок")
+                }
+            })
+        })
+        .collect();
+    btn.set_label(&format!("Syscalls ({})...", parts.join(", ")));
 }
 
 fn build_syscall_list_rows(
+    arch: &str,
     list_box: &gtk4::ListBox,
-    allowed: &Rc<RefCell<Vec<String>>>,
-    deny: &SharedSeccompDenyMap,
+    arch_map: &SharedSeccompArchMap,
     query: &str,
     btn_label: &gtk4::Button,
 ) {
@@ -860,9 +923,13 @@ fn build_syscall_list_rows(
         list_box.remove(&child);
     }
     let q = query.trim().to_lowercase();
-    update_seccomp_summary_label(btn_label, allowed, deny);
+    update_seccomp_summary_label(btn_label, arch_map);
 
-    let items = allowed.borrow().clone();
+    let items = arch_map
+        .borrow()
+        .get(arch)
+        .map(|a| a.allow.clone())
+        .unwrap_or_default();
     for name in items {
         if !q.is_empty() && !name.to_lowercase().contains(&q) {
             continue;
@@ -886,23 +953,25 @@ fn build_syscall_list_rows(
         row.set_child(Some(&row_box));
         list_box.append(&row);
 
-        let a_rc = Rc::clone(allowed);
-        let d_rc = Rc::clone(deny);
+        let map_rc = Rc::clone(arch_map);
         let lb_c = list_box.clone();
         let btn_c = btn_label.clone();
-        let name_del = name.clone();
+        let arch_del = arch.to_string();
+        let name_del = name;
         let q_del = q.clone();
         btn_del.connect_clicked(move |_| {
-            a_rc.borrow_mut().retain(|s| s != &name_del);
-            build_syscall_list_rows(&lb_c, &a_rc, &d_rc, &q_del, &btn_c);
+            if let Some(ac) = map_rc.borrow_mut().get_mut(&arch_del) {
+                ac.allow.retain(|s| s != &name_del);
+            }
+            build_syscall_list_rows(&arch_del, &lb_c, &map_rc, &q_del, &btn_c);
         });
     }
 }
 
 fn build_deny_list_rows(
+    arch: &str,
     list_box: &gtk4::ListBox,
-    allowed: &Rc<RefCell<Vec<String>>>,
-    deny: &SharedSeccompDenyMap,
+    arch_map: &SharedSeccompArchMap,
     query: &str,
     btn_label: &gtk4::Button,
 ) {
@@ -910,13 +979,18 @@ fn build_deny_list_rows(
         list_box.remove(&child);
     }
     let q = query.trim().to_lowercase();
-    update_seccomp_summary_label(btn_label, allowed, deny);
+    update_seccomp_summary_label(btn_label, arch_map);
 
-    let entries: Vec<((String, String), String)> = deny
+    let entries: Vec<((String, String), String)> = arch_map
         .borrow()
-        .iter()
-        .flat_map(|(k, rules)| rules.iter().map(move |r| (k.clone(), r.clone())))
-        .collect();
+        .get(arch)
+        .map(|ac| {
+            ac.deny
+                .iter()
+                .flat_map(|(k, rules)| rules.iter().map(move |r| (k.clone(), r.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
 
     for ((notify, action), rule) in entries {
         let display = format!("[{notify}:{action}] {rule}");
@@ -942,23 +1016,25 @@ fn build_deny_list_rows(
         row.set_child(Some(&row_box));
         list_box.append(&row);
 
-        let a_rc = Rc::clone(allowed);
-        let d_rc = Rc::clone(deny);
+        let map_rc = Rc::clone(arch_map);
         let lb_c = list_box.clone();
         let btn_c = btn_label.clone();
+        let arch_del = arch.to_string();
         let key_del = (notify, action);
         let rule_del = rule;
         let q_del = q.clone();
         btn_del.connect_clicked(move |_| {
-            let mut map = d_rc.borrow_mut();
-            if let Some(vec) = map.get_mut(&key_del) {
+            let mut map = map_rc.borrow_mut();
+            if let Some(ac) = map.get_mut(&arch_del)
+                && let Some(vec) = ac.deny.get_mut(&key_del)
+            {
                 vec.retain(|s| s != &rule_del);
                 if vec.is_empty() {
-                    map.remove(&key_del);
+                    ac.deny.remove(&key_del);
                 }
             }
             drop(map);
-            build_deny_list_rows(&lb_c, &a_rc, &d_rc, &q_del, &btn_c);
+            build_deny_list_rows(&arch_del, &lb_c, &map_rc, &q_del, &btn_c);
         });
     }
 }
@@ -977,9 +1053,9 @@ fn attach_syscall_completion(entry: &gtk4::Entry, syscalls: &BTreeSet<String>) {
 }
 
 fn build_seccomp_add_row(
+    arch: &str,
     decl: &SbRunConfig,
-    allowed: &Rc<RefCell<Vec<String>>>,
-    deny: &SharedSeccompDenyMap,
+    arch_map: &SharedSeccompArchMap,
     list_box: &gtk4::ListBox,
     search: &gtk4::SearchEntry,
     btn_summary: &gtk4::Button,
@@ -990,38 +1066,40 @@ fn build_seccomp_add_row(
         .placeholder_text("Правило (напр. ptrace, @10:clone:arg0!&0x7e020080)...")
         .hexpand(true)
         .build();
-    attach_syscall_completion(&ent_sys, &decl.syscalls);
+    if let Some(syscalls) = decl.syscalls_for(arch) {
+        attach_syscall_completion(&ent_sys, syscalls);
+    }
 
     let btn_add = gtk4::Button::with_label("+ Разрешить");
     add_box.append(&ent_sys);
     add_box.append(&btn_add);
 
-    let a_add = Rc::clone(allowed);
-    let d_add = Rc::clone(deny);
+    let map_add = Rc::clone(arch_map);
     let lb_add = list_box.clone();
     let summary_add = btn_summary.clone();
     let s_add = search.clone();
     let decl_add = decl.clone();
+    let arch_add = arch.to_string();
     let err_lbl = lbl_err.clone();
     btn_add.connect_clicked(move |_| {
         let name = ent_sys.text().trim().to_string();
         if name.is_empty() {
             return;
         }
-        if !decl_add.is_valid_seccomp_rule(&name) {
+        if !decl_add.is_valid_seccomp_rule(&arch_add, &name) {
             err_lbl.set_markup(&format!(
-                "<span foreground='red'>Некорректное правило или неизвестный syscall: {name}</span>"
+                "<span foreground='red'>Некорректное правило или неизвестный syscall ({arch_add}): {name}</span>"
             ));
             return;
         }
-        let mut list = a_add.borrow_mut();
-        if !list.contains(&name) {
-            list.push(name);
+        if let Some(ac) = map_add.borrow_mut().get_mut(&arch_add)
+            && !ac.allow.contains(&name)
+        {
+            ac.allow.push(name);
         }
-        drop(list);
         err_lbl.set_text("");
         ent_sys.set_text("");
-        build_syscall_list_rows(&lb_add, &a_add, &d_add, &s_add.text(), &summary_add);
+        build_syscall_list_rows(&arch_add, &lb_add, &map_add, &s_add.text(), &summary_add);
     });
 
     add_box
@@ -1034,9 +1112,9 @@ struct SeccompDenyTab {
 }
 
 fn build_seccomp_deny_tab(
+    arch: &str,
     decl: &SbRunConfig,
-    allowed: &Rc<RefCell<Vec<String>>>,
-    deny: &SharedSeccompDenyMap,
+    arch_map: &SharedSeccompArchMap,
     btn_summary: &gtk4::Button,
 ) -> SeccompDenyTab {
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -1069,7 +1147,9 @@ fn build_seccomp_deny_tab(
         .placeholder_text("Правило (напр. @10:ioctl:arg1==0x5412)...")
         .hexpand(true)
         .build();
-    attach_syscall_completion(&ent_rule, &decl.syscalls);
+    if let Some(syscalls) = decl.syscalls_for(arch) {
+        attach_syscall_completion(&ent_rule, syscalls);
+    }
 
     let btn_add = gtk4::Button::with_label("+ Запретить");
     add_box.append(&cmb_notify);
@@ -1090,30 +1170,30 @@ fn build_seccomp_deny_tab(
         .build();
     vbox.append(&scroll);
 
-    build_deny_list_rows(&list_box, allowed, deny, "", btn_summary);
+    build_deny_list_rows(arch, &list_box, arch_map, "", btn_summary);
 
     let lb_s = list_box.clone();
-    let a_s = Rc::clone(allowed);
-    let d_s = Rc::clone(deny);
+    let map_s = Rc::clone(arch_map);
     let sum_s = btn_summary.clone();
+    let arch_s = arch.to_string();
     search.connect_search_changed(move |s| {
-        build_deny_list_rows(&lb_s, &a_s, &d_s, &s.text(), &sum_s);
+        build_deny_list_rows(&arch_s, &lb_s, &map_s, &s.text(), &sum_s);
     });
 
-    let a_add = Rc::clone(allowed);
-    let d_add = Rc::clone(deny);
+    let map_add = Rc::clone(arch_map);
     let lb_add = list_box.clone();
     let s_add = search.clone();
     let sum_add = btn_summary.clone();
     let decl_add = decl.clone();
+    let arch_add = arch.to_string();
     btn_add.connect_clicked(move |_| {
         let rule = ent_rule.text().trim().to_string();
         if rule.is_empty() {
             return;
         }
-        if !decl_add.is_valid_seccomp_rule(&rule) {
+        if !decl_add.is_valid_seccomp_rule(&arch_add, &rule) {
             lbl_err.set_markup(&format!(
-                "<span foreground='red'>Некорректное правило или неизвестный syscall: {rule}</span>"
+                "<span foreground='red'>Некорректное правило или неизвестный syscall ({arch_add}): {rule}</span>"
             ));
             return;
         }
@@ -1123,15 +1203,15 @@ fn build_seccomp_deny_tab(
         let action = cmb_action
             .active_id()
             .map_or_else(|| "eperm".into(), |s| s.to_string());
-        let mut map = d_add.borrow_mut();
-        let list = map.entry((notify, action)).or_default();
-        if !list.contains(&rule) {
-            list.push(rule);
+        if let Some(ac) = map_add.borrow_mut().get_mut(&arch_add) {
+            let list = ac.deny.entry((notify, action)).or_default();
+            if !list.contains(&rule) {
+                list.push(rule);
+            }
         }
-        drop(map);
         lbl_err.set_text("");
         ent_rule.set_text("");
-        build_deny_list_rows(&lb_add, &a_add, &d_add, &s_add.text(), &sum_add);
+        build_deny_list_rows(&arch_add, &lb_add, &map_add, &s_add.text(), &sum_add);
     });
 
     SeccompDenyTab {
@@ -1141,23 +1221,34 @@ fn build_seccomp_deny_tab(
     }
 }
 
-#[derive(Clone)]
-struct SeccompEditorState {
-    action: Rc<RefCell<String>>,
-    notify: Rc<RefCell<String>>,
-    allowed: Rc<RefCell<Vec<String>>>,
-    deny: SharedSeccompDenyMap,
-}
-
 struct SeccompAllowTab {
     container: gtk4::Box,
     list_box: gtk4::ListBox,
     search: gtk4::SearchEntry,
 }
 
+#[derive(Clone)]
+struct SeccompArchTab {
+    container: gtk4::Box,
+    chk_enable: gtk4::CheckButton,
+    cmb_act: gtk4::ComboBoxText,
+    cmb_not: gtk4::ComboBoxText,
+    rules_box: gtk4::Box,
+    rule_stack: gtk4::Stack,
+    allow_lb: gtk4::ListBox,
+    deny_lb: gtk4::ListBox,
+    allow_search: gtk4::SearchEntry,
+    deny_search: gtk4::SearchEntry,
+}
+
 fn build_seccomp_policy_row(
-    state: &SeccompEditorState,
+    arch: &str,
+    arch_map: &SharedSeccompArchMap,
 ) -> (gtk4::Box, gtk4::ComboBoxText, gtk4::ComboBoxText) {
+    let (init_act, init_not) = arch_map.borrow().get(arch).map_or_else(
+        || ("eperm".to_string(), "none".to_string()),
+        |ac| (ac.action.clone(), ac.notify.clone()),
+    );
     let policy_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let (act_box, cmb_act) = create_labelled_combo(
         "Действие:",
@@ -1170,7 +1261,7 @@ fn build_seccomp_policy_row(
             ("kill", "KILL (SIGKILL)"),
             ("trap", "TRAP (SIGSYS)"),
         ],
-        &state.action.borrow(),
+        &init_act,
     );
     let (not_box, cmb_not) = create_labelled_combo(
         "Уведомление:",
@@ -1180,21 +1271,27 @@ fn build_seccomp_policy_row(
             ("notify_log", "Уведомление + Журнал"),
             ("none", "Тихо (none)"),
         ],
-        &state.notify.borrow(),
+        &init_not,
     );
     policy_row.append(&act_box);
     policy_row.append(&not_box);
 
-    let act_rc = Rc::clone(&state.action);
+    let map_act = Rc::clone(arch_map);
+    let arch_act = arch.to_string();
     cmb_act.connect_changed(move |c| {
-        if let Some(id) = c.active_id() {
-            *act_rc.borrow_mut() = id.to_string();
+        if let Some(id) = c.active_id()
+            && let Some(ac) = map_act.borrow_mut().get_mut(&arch_act)
+        {
+            ac.action = id.to_string();
         }
     });
-    let not_rc = Rc::clone(&state.notify);
+    let map_not = Rc::clone(arch_map);
+    let arch_not = arch.to_string();
     cmb_not.connect_changed(move |c| {
-        if let Some(id) = c.active_id() {
-            *not_rc.borrow_mut() = id.to_string();
+        if let Some(id) = c.active_id()
+            && let Some(ac) = map_not.borrow_mut().get_mut(&arch_not)
+        {
+            ac.notify = id.to_string();
         }
     });
 
@@ -1202,8 +1299,9 @@ fn build_seccomp_policy_row(
 }
 
 fn build_seccomp_allow_tab(
+    arch: &str,
     decl: &SbRunConfig,
-    state: &SeccompEditorState,
+    arch_map: &SharedSeccompArchMap,
     btn_summary: &gtk4::Button,
 ) -> SeccompAllowTab {
     let allow_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -1218,9 +1316,9 @@ fn build_seccomp_allow_tab(
     list_box.add_css_class("boxed-list");
 
     allow_vbox.append(&build_seccomp_add_row(
+        arch,
         decl,
-        &state.allowed,
-        &state.deny,
+        arch_map,
         &list_box,
         &search,
         btn_summary,
@@ -1233,14 +1331,20 @@ fn build_seccomp_allow_tab(
         .child(&list_box)
         .build();
     allow_vbox.append(&scroll);
-    build_syscall_list_rows(&list_box, &state.allowed, &state.deny, "", btn_summary);
+    build_syscall_list_rows(arch, &list_box, arch_map, "", btn_summary);
 
     let lb_search = list_box.clone();
-    let a_search = Rc::clone(&state.allowed);
-    let d_search = Rc::clone(&state.deny);
+    let map_search = Rc::clone(arch_map);
     let summary_search = btn_summary.clone();
+    let arch_search = arch.to_string();
     search.connect_search_changed(move |s| {
-        build_syscall_list_rows(&lb_search, &a_search, &d_search, &s.text(), &summary_search);
+        build_syscall_list_rows(
+            &arch_search,
+            &lb_search,
+            &map_search,
+            &s.text(),
+            &summary_search,
+        );
     });
 
     SeccompAllowTab {
@@ -1250,11 +1354,76 @@ fn build_seccomp_allow_tab(
     }
 }
 
+fn build_seccomp_arch_tab(
+    arch: &str,
+    decl: &SbRunConfig,
+    arch_map: &SharedSeccompArchMap,
+    btn_summary: &gtk4::Button,
+    arch_stack: &gtk4::Stack,
+    btn_nvim: &gtk4::Button,
+) -> SeccompArchTab {
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let init_enable = arch_map.borrow().get(arch).is_none_or(|ac| ac.enable);
+    let chk_enable = gtk4::CheckButton::with_label(&format!(
+        "Включить {arch} (откл. = блокировать все системные вызовы {arch})"
+    ));
+    chk_enable.set_active(init_enable);
+    vbox.append(&chk_enable);
+
+    let (policy_row, cmb_act, cmb_not) = build_seccomp_policy_row(arch, arch_map);
+    vbox.append(&policy_row);
+
+    let rules_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    rules_box.set_vexpand(true);
+    let rule_stack = gtk4::Stack::builder().vexpand(true).build();
+    let rule_switcher = gtk4::StackSwitcher::builder().stack(&rule_stack).build();
+    rules_box.append(&rule_switcher);
+    rules_box.append(&rule_stack);
+
+    let allow_tab = build_seccomp_allow_tab(arch, decl, arch_map, btn_summary);
+    let deny_tab = build_seccomp_deny_tab(arch, decl, arch_map, btn_summary);
+    rule_stack.add_titled(&allow_tab.container, Some("allow"), "Разрешенные (Allow)");
+    rule_stack.add_titled(&deny_tab.container, Some("deny"), "Запрещенные (Deny)");
+    rules_box.set_sensitive(init_enable);
+    vbox.append(&rules_box);
+
+    let map_t = Rc::clone(arch_map);
+    let rb_t = rules_box.clone();
+    let sum_t = btn_summary.clone();
+    let st_t = arch_stack.clone();
+    let nv_t = btn_nvim.clone();
+    let arch_t = arch.to_string();
+    chk_enable.connect_toggled(move |c| {
+        let active = c.is_active();
+        if let Some(ac) = map_t.borrow_mut().get_mut(&arch_t) {
+            ac.enable = active;
+        }
+        rb_t.set_sensitive(active);
+        update_seccomp_summary_label(&sum_t, &map_t);
+        if st_t.visible_child_name().as_deref() == Some(arch_t.as_str()) {
+            nv_t.set_sensitive(active);
+        }
+    });
+
+    SeccompArchTab {
+        container: vbox,
+        chk_enable,
+        cmb_act,
+        cmb_not,
+        rules_box,
+        rule_stack,
+        allow_lb: allow_tab.list_box,
+        deny_lb: deny_tab.list_box,
+        allow_search: allow_tab.search,
+        deny_search: deny_tab.search,
+    }
+}
+
 fn open_seccomp_editor_dialog(
     parent: &gtk4::Window,
     decl: &SbRunConfig,
     ui_cfg: &RustHelpersConfig,
-    state: &SeccompEditorState,
+    arch_map: &SharedSeccompArchMap,
     btn_summary: &gtk4::Button,
     default_preset: &SandboxFormData,
 ) {
@@ -1273,18 +1442,10 @@ fn open_seccomp_editor_dialog(
     vbox.set_margin_end(12);
     dlg.set_child(Some(&vbox));
 
-    let (policy_row, cmb_act, cmb_not) = build_seccomp_policy_row(state);
-    vbox.append(&policy_row);
-
-    let stack = gtk4::Stack::builder().vexpand(true).build();
-    let switcher = gtk4::StackSwitcher::builder().stack(&stack).build();
-    vbox.append(&switcher);
-    vbox.append(&stack);
-
-    let allow_tab = build_seccomp_allow_tab(decl, state, btn_summary);
-    let deny_tab = build_seccomp_deny_tab(decl, &state.allowed, &state.deny, btn_summary);
-    stack.add_titled(&allow_tab.container, Some("allow"), "Разрешенные (Allow)");
-    stack.add_titled(&deny_tab.container, Some("deny"), "Запрещенные (Deny)");
+    let arch_stack = gtk4::Stack::builder().vexpand(true).build();
+    let arch_switcher = gtk4::StackSwitcher::builder().stack(&arch_stack).build();
+    vbox.append(&arch_switcher);
+    vbox.append(&arch_stack);
 
     let bbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     bbox.set_halign(gtk4::Align::End);
@@ -1297,72 +1458,96 @@ fn open_seccomp_editor_dialog(
     bbox.append(&btn_done);
     vbox.append(&bbox);
 
+    let mut tabs = BTreeMap::new();
+    for &arch in &SECCOMP_ARCHES {
+        let tab = build_seccomp_arch_tab(arch, decl, arch_map, btn_summary, &arch_stack, &btn_nvim);
+        arch_stack.add_titled(&tab.container, Some(arch), arch);
+        tabs.insert(arch.to_string(), tab);
+    }
+    let tabs = Rc::new(tabs);
+
+    let sync_nvim_sens = {
+        let tabs_s = Rc::clone(&tabs);
+        let st_s = arch_stack.clone();
+        let nv_s = btn_nvim.clone();
+        move || {
+            let active = st_s
+                .visible_child_name()
+                .and_then(|name| tabs_s.get(name.as_str()).map(|t| t.chk_enable.is_active()))
+                .unwrap_or(true);
+            nv_s.set_sensitive(active);
+        }
+    };
+    sync_nvim_sens();
+    arch_stack.connect_visible_child_name_notify(move |_| sync_nvim_sens());
+
     connect_seccomp_neovide_btn(
         &btn_nvim,
-        &SeccompNeovideCtx {
-            dlg: &dlg,
-            decl,
-            stack: &stack,
-            state,
-            allow_lb: &allow_tab.list_box,
-            deny_lb: &deny_tab.list_box,
-            btn_summary,
-            allow_search: &allow_tab.search,
-            deny_search: &deny_tab.search,
-        },
+        &dlg,
+        decl,
+        &arch_stack,
+        arch_map,
+        btn_summary,
+        &tabs,
     );
-
-    let rst_state = state.clone();
-    let lb_rst = allow_tab.list_box;
-    let d_lb_rst = deny_tab.list_box;
-    let summary_reset = btn_summary.clone();
-    let preset_allow = default_preset.seccomp_allowed.clone();
-    let preset_deny = default_preset.seccomp_deny.clone();
-    let preset_act = default_preset.seccomp_action.clone();
-    let preset_not = default_preset.seccomp_notify.clone();
-    let allow_search = allow_tab.search;
-    let deny_search = deny_tab.search;
-    btn_reset.connect_clicked(move |_| {
-        (*rst_state.allowed.borrow_mut()).clone_from(&preset_allow);
-        (*rst_state.deny.borrow_mut()).clone_from(&preset_deny);
-        (*rst_state.action.borrow_mut()).clone_from(&preset_act);
-        (*rst_state.notify.borrow_mut()).clone_from(&preset_not);
-        cmb_act.set_active_id(Some(&preset_act));
-        cmb_not.set_active_id(Some(&preset_not));
-        build_syscall_list_rows(
-            &lb_rst,
-            &rst_state.allowed,
-            &rst_state.deny,
-            &allow_search.text(),
-            &summary_reset,
-        );
-        build_deny_list_rows(
-            &d_lb_rst,
-            &rst_state.allowed,
-            &rst_state.deny,
-            &deny_search.text(),
-            &summary_reset,
-        );
-    });
+    connect_seccomp_reset_btn(
+        &btn_reset,
+        &arch_stack,
+        arch_map,
+        btn_summary,
+        default_preset,
+        &tabs,
+    );
 
     let dlg_c = dlg.clone();
     btn_done.connect_clicked(move |_| dlg_c.close());
     dlg.present();
 }
 
-struct SeccompNeovideCtx<'a> {
-    dlg: &'a gtk4::Window,
-    decl: &'a SbRunConfig,
-    stack: &'a gtk4::Stack,
-    state: &'a SeccompEditorState,
-    allow_lb: &'a gtk4::ListBox,
-    deny_lb: &'a gtk4::ListBox,
-    btn_summary: &'a gtk4::Button,
-    allow_search: &'a gtk4::SearchEntry,
-    deny_search: &'a gtk4::SearchEntry,
+fn connect_seccomp_reset_btn(
+    btn_reset: &gtk4::Button,
+    arch_stack: &gtk4::Stack,
+    arch_map: &SharedSeccompArchMap,
+    btn_summary: &gtk4::Button,
+    default_preset: &SandboxFormData,
+    tabs: &Rc<BTreeMap<String, SeccompArchTab>>,
+) {
+    let st_r = arch_stack.clone();
+    let map_r = Rc::clone(arch_map);
+    let sum_r = btn_summary.clone();
+    let preset_map = default_preset.seccomp_arch.clone();
+    let tabs_r = Rc::clone(tabs);
+    btn_reset.connect_clicked(move |_| {
+        let Some(arch_name) = st_r.visible_child_name() else {
+            return;
+        };
+        let arch = arch_name.as_str();
+        let Some(preset) = preset_map.get(arch) else {
+            return;
+        };
+        let Some(tab) = tabs_r.get(arch) else {
+            return;
+        };
+        if let Some(ac) = map_r.borrow_mut().get_mut(arch) {
+            ac.clone_from(preset);
+        }
+        tab.chk_enable.set_active(preset.enable);
+        tab.rules_box.set_sensitive(preset.enable);
+        tab.cmb_act.set_active_id(Some(&preset.action));
+        tab.cmb_not.set_active_id(Some(&preset.notify));
+        build_syscall_list_rows(
+            arch,
+            &tab.allow_lb,
+            &map_r,
+            &tab.allow_search.text(),
+            &sum_r,
+        );
+        build_deny_list_rows(arch, &tab.deny_lb, &map_r, &tab.deny_search.text(), &sum_r);
+    });
 }
 
 fn parse_deny_json_map(
+    arch: &str,
     raw: &str,
     decl: &SbRunConfig,
 ) -> Result<SeccompDenyMap, (&'static str, String)> {
@@ -1387,10 +1572,10 @@ fn parse_deny_json_map(
                 ));
             }
             for rule in &rules {
-                if !decl.is_valid_seccomp_rule(rule) {
+                if !decl.is_valid_seccomp_rule(arch, rule) {
                     return Err((
                         "Некорректное правило",
-                        format!("Некорректное правило '{rule}'"),
+                        format!("Некорректное правило ({arch}) '{rule}'"),
                     ));
                 }
             }
@@ -1403,53 +1588,45 @@ fn parse_deny_json_map(
 }
 
 fn launch_deny_neovide_editor(
+    arch: &str,
     dlg_win: &gtk4::Window,
     decl: &SbRunConfig,
-    state: &SeccompEditorState,
-    allow_lb: &gtk4::ListBox,
-    deny_lb: &gtk4::ListBox,
+    arch_map: &SharedSeccompArchMap,
+    tab: &SeccompArchTab,
     btn_summary: &gtk4::Button,
-    deny_search: &gtk4::SearchEntry,
 ) {
     let mut nested: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    for ((n, a), rules) in &*state.deny.borrow() {
-        nested
-            .entry(n.clone())
-            .or_default()
-            .insert(a.clone(), rules.clone());
+    if let Some(ac) = arch_map.borrow().get(arch) {
+        for ((n, a), rules) in &ac.deny {
+            nested
+                .entry(n.clone())
+                .or_default()
+                .insert(a.clone(), rules.clone());
+        }
     }
     let Ok(pretty) = serde_json::to_string_pretty(&nested) else {
         return;
     };
-    let state_cb = state.clone();
-    let allow_lb_cb = allow_lb.clone();
-    let deny_lb_cb = deny_lb.clone();
+    let map_cb = Rc::clone(arch_map);
+    let allow_lb_cb = tab.allow_lb.clone();
+    let deny_lb_cb = tab.deny_lb.clone();
     let btn_cb = btn_summary.clone();
-    let filter_cb = deny_search.clone();
+    let filter_cb = tab.deny_search.clone();
     let win_cb = dlg_win.clone();
     let cfg_cb = decl.clone();
+    let arch_cb = arch.to_string();
     spawn_neovide_json_editor(
         dlg_win,
         &decl.neovide_bin,
         "sb-seccomp-deny-edit",
         &pretty,
-        move |edited| match parse_deny_json_map(&edited, &cfg_cb) {
+        move |edited| match parse_deny_json_map(&arch_cb, &edited, &cfg_cb) {
             Ok(flat) => {
-                *state_cb.deny.borrow_mut() = flat;
-                build_deny_list_rows(
-                    &deny_lb_cb,
-                    &state_cb.allowed,
-                    &state_cb.deny,
-                    &filter_cb.text(),
-                    &btn_cb,
-                );
-                build_syscall_list_rows(
-                    &allow_lb_cb,
-                    &state_cb.allowed,
-                    &state_cb.deny,
-                    "",
-                    &btn_cb,
-                );
+                if let Some(ac) = map_cb.borrow_mut().get_mut(&arch_cb) {
+                    ac.deny = flat;
+                }
+                build_deny_list_rows(&arch_cb, &deny_lb_cb, &map_cb, &filter_cb.text(), &btn_cb);
+                build_syscall_list_rows(&arch_cb, &allow_lb_cb, &map_cb, "", &btn_cb);
             }
             Err((title, msg)) => show_error_dialog(&win_cb, title, &msg),
         },
@@ -1457,22 +1634,28 @@ fn launch_deny_neovide_editor(
 }
 
 fn launch_allow_neovide_editor(
+    arch: &str,
     dlg_win: &gtk4::Window,
     decl: &SbRunConfig,
-    state: &SeccompEditorState,
-    allow_lb: &gtk4::ListBox,
+    arch_map: &SharedSeccompArchMap,
+    tab: &SeccompArchTab,
     btn_summary: &gtk4::Button,
-    allow_search: &gtk4::SearchEntry,
 ) {
-    let Ok(pretty) = serde_json::to_string_pretty(&*state.allowed.borrow()) else {
+    let current = arch_map
+        .borrow()
+        .get(arch)
+        .map(|ac| ac.allow.clone())
+        .unwrap_or_default();
+    let Ok(pretty) = serde_json::to_string_pretty(&current) else {
         return;
     };
-    let state_cb = state.clone();
-    let lb_cb = allow_lb.clone();
+    let map_cb = Rc::clone(arch_map);
+    let lb_cb = tab.allow_lb.clone();
     let btn_cb = btn_summary.clone();
-    let filter_cb = allow_search.clone();
+    let filter_cb = tab.allow_search.clone();
     let win_cb = dlg_win.clone();
     let cfg_cb = decl.clone();
+    let arch_cb = arch.to_string();
     spawn_neovide_json_editor(
         dlg_win,
         &decl.neovide_bin,
@@ -1481,59 +1664,54 @@ fn launch_allow_neovide_editor(
         move |edited| match serde_json::from_str::<Vec<String>>(&edited) {
             Ok(new_list) => {
                 for name in &new_list {
-                    if !cfg_cb.is_valid_seccomp_rule(name) {
+                    if !cfg_cb.is_valid_seccomp_rule(&arch_cb, name) {
                         show_error_dialog(
                             &win_cb,
                             "Некорректное правило",
-                            &format!("Правило '{name}' некорректно или неизвестный syscall."),
+                            &format!(
+                                "Правило '{name}' некорректно или неизвестный syscall ({arch_cb})."
+                            ),
                         );
                         return;
                     }
                 }
-                *state_cb.allowed.borrow_mut() = new_list;
-                build_syscall_list_rows(
-                    &lb_cb,
-                    &state_cb.allowed,
-                    &state_cb.deny,
-                    &filter_cb.text(),
-                    &btn_cb,
-                );
+                if let Some(ac) = map_cb.borrow_mut().get_mut(&arch_cb) {
+                    ac.allow = new_list;
+                }
+                build_syscall_list_rows(&arch_cb, &lb_cb, &map_cb, &filter_cb.text(), &btn_cb);
             }
             Err(e) => show_error_dialog(&win_cb, "Некорректный JSON", &e.to_string()),
         },
     );
 }
 
-fn connect_seccomp_neovide_btn(btn_nvim: &gtk4::Button, ctx: &SeccompNeovideCtx<'_>) {
-    let state = ctx.state.clone();
-    let allow_lb = ctx.allow_lb.clone();
-    let deny_lb = ctx.deny_lb.clone();
-    let sum_btn = ctx.btn_summary.clone();
-    let allow_search = ctx.allow_search.clone();
-    let deny_search = ctx.deny_search.clone();
-    let dlg_win = ctx.dlg.clone();
-    let decl_cfg = ctx.decl.clone();
-    let stack = ctx.stack.clone();
+fn connect_seccomp_neovide_btn(
+    btn_nvim: &gtk4::Button,
+    dlg: &gtk4::Window,
+    decl: &SbRunConfig,
+    arch_stack: &gtk4::Stack,
+    arch_map: &SharedSeccompArchMap,
+    btn_summary: &gtk4::Button,
+    tabs: &Rc<BTreeMap<String, SeccompArchTab>>,
+) {
+    let map_nv = Rc::clone(arch_map);
+    let sum_btn = btn_summary.clone();
+    let dlg_win = dlg.clone();
+    let decl_cfg = decl.clone();
+    let a_stack = arch_stack.clone();
+    let tabs_nv = Rc::clone(tabs);
     btn_nvim.connect_clicked(move |_| {
-        if stack.visible_child_name().as_deref() == Some("deny") {
-            launch_deny_neovide_editor(
-                &dlg_win,
-                &decl_cfg,
-                &state,
-                &allow_lb,
-                &deny_lb,
-                &sum_btn,
-                &deny_search,
-            );
+        let Some(arch_name) = a_stack.visible_child_name() else {
+            return;
+        };
+        let arch = arch_name.as_str();
+        let Some(tab) = tabs_nv.get(arch) else {
+            return;
+        };
+        if tab.rule_stack.visible_child_name().as_deref() == Some("deny") {
+            launch_deny_neovide_editor(arch, &dlg_win, &decl_cfg, &map_nv, tab, &sum_btn);
         } else {
-            launch_allow_neovide_editor(
-                &dlg_win,
-                &decl_cfg,
-                &state,
-                &allow_lb,
-                &sum_btn,
-                &allow_search,
-            );
+            launch_allow_neovide_editor(arch, &dlg_win, &decl_cfg, &map_nv, tab, &sum_btn);
         }
     });
 }
@@ -1609,10 +1787,7 @@ pub struct SandboxOptionsWidget {
     pub toggle_landlock: gtk4::CheckButton,
     pub toggle_seccomp: gtk4::CheckButton,
     pub btn_seccomp_edit: gtk4::Button,
-    pub seccomp_action: Rc<RefCell<String>>,
-    pub seccomp_notify: Rc<RefCell<String>>,
-    pub seccomp_allowed: Rc<RefCell<Vec<String>>>,
-    pub seccomp_deny: SharedSeccompDenyMap,
+    pub seccomp_arch: SharedSeccompArchMap,
     pub toggle_tmpfs: gtk4::CheckButton,
     pub toggle_share_pid: gtk4::CheckButton,
     pub toggle_vpnify: gtk4::CheckButton,
@@ -2001,7 +2176,7 @@ struct AdvWidgets {
     toggle_landlock: gtk4::CheckButton,
     toggle_seccomp: gtk4::CheckButton,
     btn_seccomp_edit: gtk4::Button,
-    seccomp_state: SeccompEditorState,
+    seccomp_arch: SharedSeccompArchMap,
     toggle_tmpfs: gtk4::CheckButton,
     toggle_share_pid: gtk4::CheckButton,
     toggle_vpnify: gtk4::CheckButton,
@@ -2045,23 +2220,14 @@ fn build_seccomp_controls(
     gtk4::Box,
     gtk4::CheckButton,
     gtk4::Button,
-    SeccompEditorState,
+    SharedSeccompArchMap,
 ) {
     let seccomp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let chk_seccomp = gtk4::CheckButton::with_label("Seccomp фильтр");
     chk_seccomp.set_active(init.sec.seccomp);
-    let seccomp_state = SeccompEditorState {
-        action: Rc::new(RefCell::new(init.seccomp_action.clone())),
-        notify: Rc::new(RefCell::new(init.seccomp_notify.clone())),
-        allowed: Rc::new(RefCell::new(init.seccomp_allowed.clone())),
-        deny: Rc::new(RefCell::new(init.seccomp_deny.clone())),
-    };
+    let seccomp_arch = Rc::new(RefCell::new(init.seccomp_arch.clone()));
     let btn_seccomp_edit = gtk4::Button::new();
-    update_seccomp_summary_label(
-        &btn_seccomp_edit,
-        &seccomp_state.allowed,
-        &seccomp_state.deny,
-    );
+    update_seccomp_summary_label(&btn_seccomp_edit, &seccomp_arch);
     btn_seccomp_edit.set_sensitive(init.sec.seccomp);
     seccomp_box.append(&chk_seccomp);
     seccomp_box.append(&btn_seccomp_edit);
@@ -2077,20 +2243,20 @@ fn build_seccomp_controls(
     let w_sec = parent.clone();
     let d_sec = decl.clone();
     let u_sec = ui_cfg.clone();
-    let st_sec = seccomp_state.clone();
+    let arch_sec = Rc::clone(&seccomp_arch);
     let b_sec_lbl = btn_seccomp_edit.clone();
     btn_seccomp_edit.connect_clicked(move |_| {
         open_seccomp_editor_dialog(
             &w_sec,
             &d_sec,
             &u_sec,
-            &st_sec,
+            &arch_sec,
             &b_sec_lbl,
             &preset_defaults,
         );
     });
 
-    (seccomp_box, chk_seccomp, btn_seccomp_edit, seccomp_state)
+    (seccomp_box, chk_seccomp, btn_seccomp_edit, seccomp_arch)
 }
 
 struct AdvGridControls {
@@ -2216,7 +2382,7 @@ fn build_adv_section(
     let g = build_adv_toggles_grid(parent, mode, init);
     let adv_grid = g.grid;
 
-    let (seccomp_box, chk_seccomp, btn_seccomp_edit, seccomp_state) =
+    let (seccomp_box, chk_seccomp, btn_seccomp_edit, seccomp_arch) =
         build_seccomp_controls(parent, decl, ui_cfg, mode, init);
     adv_grid.attach(&seccomp_box, 0, g.next_row, 2, 1);
 
@@ -2257,7 +2423,7 @@ fn build_adv_section(
         toggle_landlock: g.toggle_landlock,
         toggle_seccomp: chk_seccomp,
         btn_seccomp_edit,
-        seccomp_state,
+        seccomp_arch,
         toggle_tmpfs: g.toggle_tmpfs,
         toggle_share_pid: g.toggle_share_pid,
         toggle_vpnify: g.toggle_vpnify,
@@ -2298,29 +2464,51 @@ fn push_seccomp_args(args: &mut Vec<String>, d: &SandboxFormData, decl: &SbRunCo
         return;
     }
     args.push("--seccomp".into());
-    if d.seccomp_action != decl.seccomp.action {
-        args.push("--seccomp-action".into());
-        args.push(d.seccomp_action.clone());
+    let mut any_arch_flag = false;
+    for (arch, diff) in d.seccomp_diff(decl) {
+        let has_changes = diff.enable.is_some()
+            || diff.action.is_some()
+            || diff.notify.is_some()
+            || diff.clear
+            || !diff.allow.is_empty()
+            || !diff.block.is_empty()
+            || !diff.deny.is_empty();
+        if !has_changes {
+            continue;
+        }
+        any_arch_flag = true;
+        args.push("--seccomp-arch".into());
+        args.push(arch);
+        if let Some(en) = diff.enable {
+            args.push(if en { "--seccomp" } else { "--no-seccomp" }.into());
+        }
+        if let Some(act) = diff.action {
+            args.push("--seccomp-action".into());
+            args.push(act);
+        }
+        if let Some(not) = diff.notify {
+            args.push("--seccomp-notify".into());
+            args.push(not);
+        }
+        if diff.clear {
+            args.push("--seccomp-clear".into());
+        }
+        if !diff.allow.is_empty() {
+            args.push("--seccomp-allow".into());
+            args.push(diff.allow.join(","));
+        }
+        if !diff.block.is_empty() {
+            args.push("--seccomp-block".into());
+            args.push(diff.block.join(","));
+        }
+        for ((notify, action), rules) in diff.deny {
+            args.push("--seccomp-deny".into());
+            args.push(format!("{notify}:{action}:{}", rules.join(",")));
+        }
     }
-    if d.seccomp_notify != decl.seccomp.notify {
-        args.push("--seccomp-notify".into());
-        args.push(d.seccomp_notify.clone());
-    }
-    let diff = d.seccomp_diff(decl);
-    if diff.clear {
-        args.push("--seccomp-clear".into());
-    }
-    if !diff.allow.is_empty() {
-        args.push("--seccomp-allow".into());
-        args.push(diff.allow.join(","));
-    }
-    if !diff.block.is_empty() {
-        args.push("--seccomp-block".into());
-        args.push(diff.block.join(","));
-    }
-    for ((notify, action), rules) in diff.deny {
-        args.push("--seccomp-deny".into());
-        args.push(format!("{notify}:{action}:{}", rules.join(",")));
+    if any_arch_flag {
+        args.push("--seccomp-arch".into());
+        args.push("all".into());
     }
 }
 
@@ -2401,10 +2589,7 @@ impl SandboxOptionsWidget {
             toggle_landlock: adv.toggle_landlock,
             toggle_seccomp: adv.toggle_seccomp,
             btn_seccomp_edit: adv.btn_seccomp_edit,
-            seccomp_action: adv.seccomp_state.action,
-            seccomp_notify: adv.seccomp_state.notify,
-            seccomp_allowed: adv.seccomp_state.allowed,
-            seccomp_deny: adv.seccomp_state.deny,
+            seccomp_arch: adv.seccomp_arch,
             toggle_tmpfs: adv.toggle_tmpfs,
             toggle_share_pid: adv.toggle_share_pid,
             toggle_vpnify: adv.toggle_vpnify,
@@ -2501,10 +2686,7 @@ impl SandboxOptionsWidget {
                 vpnify: self.toggle_vpnify.is_active(),
             },
             flatpak_portal: self.toggle_flatpak_portal.is_active(),
-            seccomp_action: self.seccomp_action.borrow().clone(),
-            seccomp_notify: self.seccomp_notify.borrow().clone(),
-            seccomp_allowed: self.seccomp_allowed.borrow().clone(),
-            seccomp_deny: self.seccomp_deny.borrow().clone(),
+            seccomp_arch: self.seccomp_arch.borrow().clone(),
             bridges: self.bridges_widget.get_rules(),
             bwrap_args: self.entry_bwrap.text().to_string(),
             extra_env: self.entry_env.text().to_string(),
@@ -2556,15 +2738,8 @@ impl SandboxOptionsWidget {
         self.toggle_flatpak_portal.set_active(data.flatpak_portal);
         self.toggle_landlock.set_active(data.sec.landlock);
         self.toggle_seccomp.set_active(data.sec.seccomp);
-        (*self.seccomp_action.borrow_mut()).clone_from(&data.seccomp_action);
-        (*self.seccomp_notify.borrow_mut()).clone_from(&data.seccomp_notify);
-        (*self.seccomp_allowed.borrow_mut()).clone_from(&data.seccomp_allowed);
-        (*self.seccomp_deny.borrow_mut()).clone_from(&data.seccomp_deny);
-        update_seccomp_summary_label(
-            &self.btn_seccomp_edit,
-            &self.seccomp_allowed,
-            &self.seccomp_deny,
-        );
+        (*self.seccomp_arch.borrow_mut()).clone_from(&data.seccomp_arch);
+        update_seccomp_summary_label(&self.btn_seccomp_edit, &self.seccomp_arch);
         self.toggle_tmpfs.set_active(data.runtime.tmpfs);
         self.toggle_share_pid.set_active(data.runtime.share_pid);
         self.toggle_vpnify.set_active(data.runtime.vpnify);
@@ -2703,25 +2878,4 @@ fn push_dir_or_mode(
             mode_val.to_string()
         });
     }
-}
-
-#[must_use]
-pub fn format_seccomp_summary(allowed: &[String], decl: &SbRunConfig) -> String {
-    let mut s = String::new();
-    let def_set: HashSet<&str> = decl.seccomp.allow.iter().map(String::as_str).collect();
-    let cur_set: HashSet<&str> = allowed.iter().map(String::as_str).collect();
-    let allow: Vec<&str> = allowed
-        .iter()
-        .filter(|x| !def_set.contains(x.as_str()))
-        .map(String::as_str)
-        .collect();
-    let block: Vec<&str> = decl
-        .seccomp
-        .allow
-        .iter()
-        .filter(|x| !cur_set.contains(x.as_str()))
-        .map(String::as_str)
-        .collect();
-    let _ = write!(s, "allow={} block={}", allow.join(","), block.join(","));
-    s
 }

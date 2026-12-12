@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,6 +108,17 @@ pub struct UmuPortalDefault {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UmuSeccompArchDefaults {
+    pub enable: bool,
+    pub allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UmuSeccompDefaults {
+    pub arch: BTreeMap<String, UmuSeccompArchDefaults>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct UmuSandboxDefaults {
     pub x11: String,
     pub gpu: bool,
@@ -114,7 +126,7 @@ pub struct UmuSandboxDefaults {
     pub tmpfs: bool,
     #[serde(flatten)]
     pub portal: UmuPortalDefault,
-    pub seccomp_allow: Vec<String>,
+    pub seccomp: UmuSeccompDefaults,
 }
 
 #[derive(Debug, Clone, Deserialize)]

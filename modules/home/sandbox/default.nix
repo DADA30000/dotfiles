@@ -213,7 +213,7 @@ let
 
     data = {
         "x86_64": parse_header(sys.argv[1]),
-        "i386": parse_header(sys.argv[2]),
+        "x86": parse_header(sys.argv[2]),
     }
     with open(sys.argv[3], "w") as out:
         json.dump(data, out, sort_keys=True)
@@ -562,7 +562,7 @@ let
     pid = "Include caller process ID.";
     comm = "Include caller thread/process name (/proc/<pid>/comm).";
     exe = "Include caller executable path (/proc/<pid>/exe).";
-    arch = "Include syscall architecture (x86_64/i386).";
+    arch = "Include syscall architecture (x86_64/x86).";
     nr = "Include numeric syscall ID alongside name.";
     action = "Include enforcement action (eperm, enosys, etc.).";
     count = "Include repeat occurrence counter.";
@@ -876,17 +876,7 @@ let
               enable = lib.mkOption {
                 type = lib.types.bool;
                 default = true;
-                description = "Enable seccomp syscall filtering.";
-              };
-              action = lib.mkOption {
-                type = seccompActionType;
-                default = cfg.seccomp.action;
-                description = "Default action for blocked syscalls (eperm, enosys, eacces, einval, enotsup, kill, trap; defaults to sandboxing.seccomp.action).";
-              };
-              notify = lib.mkOption {
-                type = seccompNotifyType;
-                default = cfg.seccomp.notify;
-                description = "Default reporting mode for blocked syscalls (none, log, notify, notify_log; defaults to sandboxing.seccomp.notify).";
+                description = "Master toggle for seccomp syscall filtering.";
               };
               notify_settings = lib.mkOption {
                 type = mkNotifySettingsType cfg.seccomp.notify_settings;
@@ -898,38 +888,70 @@ let
                 default = { };
                 description = "Fields included in seccomp logs and desktop notifications.";
               };
-              allow = lib.mkOption {
-                type = lib.types.listOf lib.types.str;
-                default = [ ];
-                description = "Seccomp allow rules; empty list switches to denylist mode.";
-              };
-              deny = lib.mkOption {
+              arch = lib.mkOption {
                 type = lib.types.submodule {
-                  options = {
-                    none = lib.mkOption {
-                      type = mkDenyBucketType "none";
+                  options = lib.genAttrs [ "x86_64" "x86" ] (
+                    archName:
+                    lib.mkOption {
+                      type = lib.types.submodule {
+                        options = {
+                          enable = lib.mkOption {
+                            type = lib.types.bool;
+                            default = archName == "x86_64";
+                            description = "Enable syscalls for ${archName} when seccomp is enabled (false blocks all syscalls for ${archName}).";
+                          };
+                          action = lib.mkOption {
+                            type = seccompActionType;
+                            default = cfg.seccomp.action;
+                            description = "Default action for blocked ${archName} syscalls (eperm, enosys, eacces, einval, enotsup, kill, trap; defaults to sandboxing.seccomp.action).";
+                          };
+                          notify = lib.mkOption {
+                            type = seccompNotifyType;
+                            default = cfg.seccomp.notify;
+                            description = "Default reporting mode for blocked ${archName} syscalls (none, log, notify, notify_log; defaults to sandboxing.seccomp.notify).";
+                          };
+                          allow = lib.mkOption {
+                            type = lib.types.listOf lib.types.str;
+                            default = [ ];
+                            description = "Seccomp allow rules for ${archName}; empty list when enabled switches ${archName} to denylist mode.";
+                          };
+                          deny = lib.mkOption {
+                            type = lib.types.submodule {
+                              options = {
+                                none = lib.mkOption {
+                                  type = mkDenyBucketType "none";
+                                  default = { };
+                                  description = "In-BPF silent deny rules.";
+                                };
+                                log = lib.mkOption {
+                                  type = mkDenyBucketType "log";
+                                  default = { };
+                                  description = "Log-only deny rules.";
+                                };
+                                notify = lib.mkOption {
+                                  type = mkDenyBucketType "notify";
+                                  default = { };
+                                  description = "Desktop-notification deny rules.";
+                                };
+                                notify_log = lib.mkOption {
+                                  type = mkDenyBucketType "notify_log";
+                                  default = { };
+                                  description = "Desktop-notification and log deny rules.";
+                                };
+                              };
+                            };
+                            default = { };
+                            description = "Explicit ${archName} seccomp deny rules grouped by notify and action.";
+                          };
+                        };
+                      };
                       default = { };
-                      description = "In-BPF silent deny rules.";
-                    };
-                    log = lib.mkOption {
-                      type = mkDenyBucketType "log";
-                      default = { };
-                      description = "Log-only deny rules.";
-                    };
-                    notify = lib.mkOption {
-                      type = mkDenyBucketType "notify";
-                      default = { };
-                      description = "Desktop-notification deny rules.";
-                    };
-                    notify_log = lib.mkOption {
-                      type = mkDenyBucketType "notify_log";
-                      default = { };
-                      description = "Desktop-notification and log deny rules.";
-                    };
-                  };
+                      description = "Seccomp policy for the ${archName} architecture.";
+                    }
+                  );
                 };
                 default = { };
-                description = "Explicit seccomp deny rules grouped by notify and action.";
+                description = "Per-architecture seccomp policies (x86_64, x86).";
               };
             };
           };
@@ -1121,337 +1143,352 @@ let
       pw_v4l2 = "${pw-portal-shim-pkg}/bin/pw-portal-v4l2";
     };
 
-    seccomp = {
-      allow = [
-        "exit"
-        "exit_group"
-        "fork"
-        "vfork"
-        "clone:arg0!&0x7e020080"
-        "execve"
-        "execveat"
-        "wait4"
-        "waitid"
-        "waitpid"
-        "getpid"
-        "getppid"
-        "gettid"
-        "getpgid"
-        "getpgrp"
-        "setpgid"
-        "getsid"
-        "setsid"
-        "getuid"
-        "geteuid"
-        "getgid"
-        "getegid"
-        "getresuid"
-        "getresgid"
-        "getgroups"
-        "getuid32"
-        "geteuid32"
-        "getgid32"
-        "getegid32"
-        "getresuid32"
-        "getresgid32"
-        "getgroups32"
-        "capget"
-        "prctl"
-        "arch_prctl"
-        "seccomp"
-        "landlock_create_ruleset"
-        "landlock_add_rule"
-        "landlock_restrict_self"
-        "lsm_get_self_attr"
-        "lsm_list_modules"
-        "getrlimit"
-        "ugetrlimit"
-        "setrlimit"
-        "prlimit64"
-        "getrusage"
-        "times"
-        "uname"
-        "sysinfo"
-        "umask"
-        "getpriority"
-        "setpriority"
-        "sched_yield"
-        "sched_getaffinity"
-        "sched_setaffinity"
-        "sched_getparam"
-        "sched_setparam"
-        "sched_getscheduler"
-        "sched_setscheduler"
-        "sched_getattr"
-        "sched_setattr"
-        "sched_get_priority_max"
-        "sched_get_priority_min"
-        "sched_rr_get_interval"
-        "sched_rr_get_interval_time64"
-        "ioprio_get"
-        "ioprio_set"
-        "set_tid_address"
-        "set_robust_list"
-        "get_robust_list"
-        "set_thread_area"
-        "get_thread_area"
-        "rseq"
-        "rseq_slice_yield"
-        "pidfd_open"
-        "pidfd_send_signal"
-        "kcmp:arg2==0"
+    seccomp =
+      let
+        commonAllow = [
+          "exit"
+          "exit_group"
+          "fork"
+          "vfork"
+          "clone:arg0!&0x7e020080"
+          "execve"
+          "execveat"
+          "wait4"
+          "waitid"
+          "getpid"
+          "getppid"
+          "gettid"
+          "getpgid"
+          "getpgrp"
+          "setpgid"
+          "getsid"
+          "setsid"
+          "getuid"
+          "geteuid"
+          "getgid"
+          "getegid"
+          "getresuid"
+          "getresgid"
+          "getgroups"
+          "capget"
+          "prctl"
+          "arch_prctl"
+          "seccomp"
+          "landlock_create_ruleset"
+          "landlock_add_rule"
+          "landlock_restrict_self"
+          "lsm_get_self_attr"
+          "lsm_list_modules"
+          "getrlimit"
+          "setrlimit"
+          "prlimit64"
+          "getrusage"
+          "times"
+          "uname"
+          "sysinfo"
+          "umask"
+          "getpriority"
+          "setpriority"
+          "sched_yield"
+          "sched_getaffinity"
+          "sched_setaffinity"
+          "sched_getparam"
+          "sched_setparam"
+          "sched_getscheduler"
+          "sched_setscheduler"
+          "sched_getattr"
+          "sched_setattr"
+          "sched_get_priority_max"
+          "sched_get_priority_min"
+          "sched_rr_get_interval"
+          "ioprio_get"
+          "ioprio_set"
+          "set_tid_address"
+          "set_robust_list"
+          "get_robust_list"
+          "set_thread_area"
+          "get_thread_area"
+          "rseq"
+          "rseq_slice_yield"
+          "pidfd_open"
+          "pidfd_send_signal"
+          "kcmp:arg2==0"
 
-        # Signals / timers / clocks (read-only)
-        "rt_sigaction"
-        "rt_sigprocmask"
-        "rt_sigreturn"
-        "rt_sigpending"
-        "rt_sigtimedwait"
-        "rt_sigtimedwait_time64"
-        "rt_sigqueueinfo"
-        "rt_tgsigqueueinfo"
-        "rt_sigsuspend"
-        "sigaction"
-        "signal"
-        "sigpending"
-        "sigprocmask"
-        "sigreturn"
-        "sigsuspend"
-        "sigaltstack"
-        "restart_syscall"
-        "kill"
-        "tkill"
-        "tgkill"
-        "pause"
-        "alarm"
-        "nanosleep"
-        "clock_nanosleep"
-        "clock_nanosleep_time64"
-        "clock_gettime"
-        "clock_gettime64"
-        "clock_getres"
-        "clock_getres_time64"
-        "gettimeofday"
-        "time"
-        "getitimer"
-        "setitimer"
-        "timer_create"
-        "timer_delete"
-        "timer_getoverrun"
-        "timer_gettime"
-        "timer_gettime64"
-        "timer_settime"
-        "timer_settime64"
-        "timerfd_create"
-        "timerfd_gettime"
-        "timerfd_gettime64"
-        "timerfd_settime"
-        "timerfd_settime64"
+          # Signals / timers / clocks (read-only)
+          "rt_sigaction"
+          "rt_sigprocmask"
+          "rt_sigreturn"
+          "rt_sigpending"
+          "rt_sigtimedwait"
+          "rt_sigqueueinfo"
+          "rt_tgsigqueueinfo"
+          "rt_sigsuspend"
+          "sigaltstack"
+          "restart_syscall"
+          "kill"
+          "tkill"
+          "tgkill"
+          "pause"
+          "alarm"
+          "nanosleep"
+          "clock_nanosleep"
+          "clock_gettime"
+          "clock_getres"
+          "gettimeofday"
+          "time"
+          "getitimer"
+          "setitimer"
+          "timer_create"
+          "timer_delete"
+          "timer_getoverrun"
+          "timer_gettime"
+          "timer_settime"
+          "timerfd_create"
+          "timerfd_gettime"
+          "timerfd_settime"
 
-        # Memory management & futex
-        "brk"
-        "mmap"
-        "mmap2"
-        "munmap"
-        "mprotect"
-        "mremap"
-        "msync"
-        "mincore"
-        "madvise"
-        "mlock"
-        "mlock2"
-        "munlock"
-        "membarrier"
-        "memfd_create"
-        "mseal"
-        "map_shadow_stack"
-        "pkey_alloc"
-        "pkey_free"
-        "pkey_mprotect"
-        "futex"
-        "futex_time64"
-        "futex_wait"
-        "futex_wake"
-        "futex_requeue"
-        "futex_waitv"
-        "getcpu"
-        "getrandom"
+          # Memory management & futex
+          "brk"
+          "mmap"
+          "munmap"
+          "mprotect"
+          "mremap"
+          "msync"
+          "mincore"
+          "madvise"
+          "mlock"
+          "mlock2"
+          "munlock"
+          "membarrier"
+          "memfd_create"
+          "mseal"
+          "map_shadow_stack"
+          "pkey_alloc"
+          "pkey_free"
+          "pkey_mprotect"
+          "futex"
+          "futex_wait"
+          "futex_wake"
+          "futex_requeue"
+          "futex_waitv"
+          "getcpu"
+          "getrandom"
 
-        # Filesystem / FD / I/O
-        "read"
-        "write"
-        "open"
-        "openat"
-        "openat2"
-        "creat"
-        "close"
-        "close_range"
-        "lseek"
-        "_llseek"
-        "pread64"
-        "pwrite64"
-        "readv"
-        "writev"
-        "preadv"
-        "pwritev"
-        "preadv2"
-        "pwritev2"
-        "readahead"
-        "stat"
-        "stat64"
-        "fstat"
-        "fstat64"
-        "lstat"
-        "lstat64"
-        "newfstatat"
-        "fstatat64"
-        "statx"
-        "statfs"
-        "statfs64"
-        "fstatfs"
-        "fstatfs64"
-        "access"
-        "faccessat"
-        "faccessat2"
-        "chdir"
-        "fchdir"
-        "getcwd"
-        "getdents"
-        "getdents64"
-        "readlink"
-        "readlinkat"
-        "link"
-        "linkat"
-        "unlink"
-        "unlinkat"
-        "symlink"
-        "symlinkat"
-        "rename"
-        "renameat"
-        "renameat2"
-        "mkdir"
-        "mkdirat"
-        "rmdir"
-        "chmod"
-        "fchmod"
-        "fchmodat"
-        "fchmodat2"
-        "truncate"
-        "truncate64"
-        "ftruncate"
-        "ftruncate64"
-        "fallocate"
-        "fadvise64"
-        "fadvise64_64"
-        "fsync"
-        "fdatasync"
-        "sync_file_range"
-        "utime"
-        "utimes"
-        "futimesat"
-        "utimensat"
-        "utimensat_time64"
-        "dup"
-        "dup2"
-        "dup3"
-        "fcntl"
-        "fcntl64"
-        "flock"
-        "ioctl"
-        "getxattr"
-        "lgetxattr"
-        "fgetxattr"
-        "listxattr"
-        "llistxattr"
-        "flistxattr"
-        "copy_file_range"
-        "sendfile"
-        "sendfile64"
-        "splice"
-        "tee"
+          # Filesystem / FD / I/O
+          "read"
+          "write"
+          "open"
+          "openat"
+          "openat2"
+          "creat"
+          "close"
+          "close_range"
+          "lseek"
+          "pread64"
+          "pwrite64"
+          "readv"
+          "writev"
+          "preadv"
+          "pwritev"
+          "preadv2"
+          "pwritev2"
+          "readahead"
+          "stat"
+          "fstat"
+          "lstat"
+          "statx"
+          "statfs"
+          "fstatfs"
+          "access"
+          "faccessat"
+          "faccessat2"
+          "chdir"
+          "fchdir"
+          "getcwd"
+          "getdents"
+          "getdents64"
+          "readlink"
+          "readlinkat"
+          "link"
+          "linkat"
+          "unlink"
+          "unlinkat"
+          "symlink"
+          "symlinkat"
+          "rename"
+          "renameat"
+          "renameat2"
+          "mkdir"
+          "mkdirat"
+          "rmdir"
+          "chmod"
+          "fchmod"
+          "fchmodat"
+          "fchmodat2"
+          "truncate"
+          "ftruncate"
+          "fallocate"
+          "fadvise64"
+          "fsync"
+          "fdatasync"
+          "sync_file_range"
+          "utime"
+          "utimes"
+          "futimesat"
+          "utimensat"
+          "dup"
+          "dup2"
+          "dup3"
+          "fcntl"
+          "flock"
+          "ioctl"
+          "getxattr"
+          "lgetxattr"
+          "fgetxattr"
+          "listxattr"
+          "llistxattr"
+          "flistxattr"
+          "copy_file_range"
+          "sendfile"
+          "splice"
+          "tee"
 
-        # Event loops / pipes / IPC
-        "pipe"
-        "pipe2"
-        "poll"
-        "ppoll"
-        "ppoll_time64"
-        "select"
-        "_newselect"
-        "pselect6"
-        "pselect6_time64"
-        "epoll_create"
-        "epoll_create1"
-        "epoll_ctl"
-        "epoll_wait"
-        "epoll_pwait"
-        "epoll_pwait2"
-        "eventfd"
-        "eventfd2"
-        "signalfd"
-        "signalfd4"
-        "inotify_init"
-        "inotify_init1"
-        "inotify_add_watch"
-        "inotify_rm_watch"
-        "shmget"
-        "shmat"
-        "shmdt"
-        "shmctl"
-        "semget"
-        "semop"
-        "semtimedop"
-        "semtimedop_time64"
-        "semctl"
-        "mknodat:arg2_u32&0x1000&&arg2_u32!&0xe000"
+          # Event loops / pipes / IPC
+          "pipe"
+          "pipe2"
+          "poll"
+          "ppoll"
+          "select"
+          "pselect6"
+          "epoll_create"
+          "epoll_create1"
+          "epoll_ctl"
+          "epoll_wait"
+          "epoll_pwait"
+          "epoll_pwait2"
+          "eventfd"
+          "eventfd2"
+          "signalfd"
+          "signalfd4"
+          "inotify_init"
+          "inotify_init1"
+          "inotify_add_watch"
+          "inotify_rm_watch"
+          "shmget"
+          "shmat"
+          "shmdt"
+          "shmctl"
+          "semget"
+          "semctl"
+          "mknodat:arg2_u32&0x1000&&arg2_u32!&0xe000"
 
-        # Networking & sockets
-        "socket:arg0==1"
-        "socket:arg0==2"
-        "socket:arg0==10"
-        "socket:arg0==16&&arg2==0"
-        "socket:arg0==16&&arg2==15"
-        "socketcall"
-        "socketpair:arg0==1"
-        "bind"
-        "listen"
-        "accept"
-        "accept4"
-        "connect"
-        "shutdown"
-        "getsockname"
-        "getpeername"
-        "setsockopt"
-        "getsockopt"
-        "sendto"
-        "sendmsg"
-        "sendmmsg"
-        "recvfrom"
-        "recvmsg"
-        "recvmmsg"
-        "recvmmsg_time64"
-      ];
-      deny = {
-        log = {
-          enosys = [ "clone3" ];
-          eperm = [
-            "clone"
-            "unshare"
-            "setns"
-            "ptrace"
-            "io_uring_setup"
-            "get_mempolicy"
-            "mbind"
-            "fremovexattr"
-            "sync"
+          # Networking & sockets
+          "socket:arg0==1"
+          "socket:arg0==2"
+          "socket:arg0==10"
+          "socket:arg0==16&&arg2==0"
+          "socket:arg0==16&&arg2==15"
+          "socketpair:arg0==1"
+          "bind"
+          "listen"
+          "accept4"
+          "connect"
+          "shutdown"
+          "getsockname"
+          "getpeername"
+          "setsockopt"
+          "getsockopt"
+          "sendto"
+          "sendmsg"
+          "sendmmsg"
+          "recvfrom"
+          "recvmsg"
+          "recvmmsg"
+        ];
+        commonDeny = {
+          log = {
+            enosys = [ "clone3" ];
+            eperm = [
+              "clone"
+              "unshare"
+              "setns"
+              "ptrace"
+              "io_uring_setup"
+              "get_mempolicy"
+              "mbind"
+              "fremovexattr"
+              "sync"
+            ];
+          };
+          notify.eperm = [
+            "@10:ioctl:arg1_u32==0x5412"
+            "@10:ioctl:arg1_u32==0x541c"
           ];
         };
-        notify.eperm = [
-          "@10:ioctl:arg1_u32==0x5412"
-          "@10:ioctl:arg1_u32==0x541c"
-        ];
+      in
+      {
+        arch = {
+          x86_64 = {
+            allow = commonAllow ++ [
+              "newfstatat"
+              "semop"
+              "semtimedop"
+              "accept"
+            ];
+            deny = commonDeny;
+          };
+          x86 = {
+            allow = commonAllow ++ [
+              "waitpid"
+              "getuid32"
+              "geteuid32"
+              "getgid32"
+              "getegid32"
+              "getresuid32"
+              "getresgid32"
+              "getgroups32"
+              "ugetrlimit"
+              "sched_rr_get_interval_time64"
+              "rt_sigtimedwait_time64"
+              "sigaction"
+              "signal"
+              "sigpending"
+              "sigprocmask"
+              "sigreturn"
+              "sigsuspend"
+              "clock_nanosleep_time64"
+              "clock_gettime64"
+              "clock_getres_time64"
+              "timer_gettime64"
+              "timer_settime64"
+              "timerfd_gettime64"
+              "timerfd_settime64"
+              "mmap2"
+              "futex_time64"
+              "_llseek"
+              "stat64"
+              "fstat64"
+              "lstat64"
+              "fstatat64"
+              "statfs64"
+              "fstatfs64"
+              "truncate64"
+              "ftruncate64"
+              "fadvise64_64"
+              "utimensat_time64"
+              "fcntl64"
+              "sendfile64"
+              "ppoll_time64"
+              "_newselect"
+              "pselect6_time64"
+              "semtimedop_time64"
+              "socketcall"
+              "recvmmsg_time64"
+            ];
+            deny = commonDeny;
+          };
+        };
       };
-    };
 
     dbus = {
       talks = [

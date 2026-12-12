@@ -110,55 +110,81 @@ impl UmuShortcutData {
     }
 }
 
+const UMU_SECCOMP_ARCH_KEYS: [(&str, &str, &str); 2] = [
+    ("x86_64", "X-UMU-Seccomp-X86_64", "UMU_SECCOMP_X86_64"),
+    ("x86", "X-UMU-Seccomp-X86", "UMU_SECCOMP_X86"),
+];
+
 fn apply_seccomp_allow_block(
     sb: &mut SandboxFormData,
     decl: &SbRunConfig,
+    arch: &str,
+    sec_clear: bool,
     sec_allow: &str,
     sec_block: &str,
 ) {
-    if sec_allow.is_empty() && sec_block.is_empty() {
+    if !sec_clear && sec_allow.is_empty() && sec_block.is_empty() {
         return;
     }
+    let Some(target) = sb.seccomp_arch.get_mut(arch) else {
+        return;
+    };
     let block_set: HashSet<&str> = sec_block
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let mut allowed: Vec<String> = decl
-        .seccomp
-        .allow
-        .iter()
-        .filter(|s| !block_set.contains(s.as_str()))
-        .cloned()
-        .collect();
+    let mut allowed: Vec<String> = if sec_clear {
+        Vec::new()
+    } else {
+        decl.seccomp
+            .arch
+            .get(arch)
+            .map(|a| {
+                a.allow
+                    .iter()
+                    .filter(|s| !block_set.contains(s.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     for item in sec_allow
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         if !block_set.contains(item)
-            && decl.is_valid_seccomp_rule(item)
+            && decl.is_valid_seccomp_rule(arch, item)
             && !allowed.iter().any(|a| a == item)
         {
             allowed.push(item.to_string());
         }
     }
-    sb.seccomp_allowed = allowed;
+    target.allow = allowed;
 }
 
-fn apply_seccomp_deny_str(sb: &mut SandboxFormData, sec_deny: &str) {
+fn apply_seccomp_deny_str(
+    sb: &mut SandboxFormData,
+    decl: &SbRunConfig,
+    arch: &str,
+    sec_deny: &str,
+) {
     if sec_deny.is_empty() {
         return;
     }
+    let Some(target) = sb.seccomp_arch.get_mut(arch) else {
+        return;
+    };
     for entry in sec_deny.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let mut parts = entry.splitn(3, ':');
         if let (Some(n), Some(a), Some(csv)) = (parts.next(), parts.next(), parts.next()) {
-            let list = sb
-                .seccomp_deny
+            let list = target
+                .deny
                 .entry((n.trim().to_string(), a.trim().to_string()))
                 .or_default();
             for rule in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if !list.iter().any(|x| x == rule) {
+                if decl.is_valid_seccomp_rule(arch, rule) && !list.iter().any(|x| x == rule) {
                     list.push(rule.to_string());
                 }
             }
@@ -203,8 +229,6 @@ fn load_sandbox_from_desktop(
         ("X-UMU-X11-Dir", &mut sb.x11_dir),
         ("X-UMU-SHM-Dir", &mut sb.shm_dir),
         ("X-UMU-Tmp-Dir", &mut sb.tmp_dir),
-        ("X-UMU-Seccomp-Action", &mut sb.seccomp_action),
-        ("X-UMU-Seccomp-Notify", &mut sb.seccomp_notify),
     ] {
         let val = read_str(key);
         if !val.is_empty() {
@@ -230,13 +254,34 @@ fn load_sandbox_from_desktop(
     sb.runtime.tmpfs = read_bool("X-UMU-Tmpfs", sb.runtime.tmpfs);
     sb.runtime.vpnify = read_bool("X-UMU-Vpnify", sb.runtime.vpnify);
 
-    apply_seccomp_allow_block(
-        &mut sb,
-        decl,
-        &read_str("X-UMU-Seccomp-Allow"),
-        &read_str("X-UMU-Seccomp-Block"),
-    );
-    apply_seccomp_deny_str(&mut sb, &read_str("X-UMU-Seccomp-Deny"));
+    for (arch, key_prefix, _) in UMU_SECCOMP_ARCH_KEYS {
+        if let Some(target) = sb.seccomp_arch.get_mut(arch) {
+            target.enable = read_bool(key_prefix, target.enable);
+            let act = read_str(&format!("{key_prefix}-Action"));
+            if !act.is_empty() {
+                target.action = act;
+            }
+            let not = read_str(&format!("{key_prefix}-Notify"));
+            if !not.is_empty() {
+                target.notify = not;
+            }
+        }
+        let sec_clear = read_bool(&format!("{key_prefix}-Clear"), false);
+        apply_seccomp_allow_block(
+            &mut sb,
+            decl,
+            arch,
+            sec_clear,
+            &read_str(&format!("{key_prefix}-Allow")),
+            &read_str(&format!("{key_prefix}-Block")),
+        );
+        apply_seccomp_deny_str(
+            &mut sb,
+            decl,
+            arch,
+            &read_str(&format!("{key_prefix}-Deny")),
+        );
+    }
 
     let bridges_raw = read_str("X-UMU-Bridges");
     if !bridges_raw.is_empty() {
@@ -397,7 +442,7 @@ pub fn resolve_actual_exe_from_lnk(
     (actual_exe, lnk_arg)
 }
 
-fn write_desktop_entry_file(target_desktop: &Path, props: &[(&str, &str)]) -> io::Result<()> {
+fn write_desktop_entry_file(target_desktop: &Path, props: &[(String, String)]) -> io::Result<()> {
     let mut desktop_content = String::from("[Desktop Entry]\n");
     for (k, v) in props {
         let _ = writeln!(desktop_content, "{k}={v}");
@@ -433,16 +478,40 @@ struct DesktopEntryWrite<'a> {
     lnk_path: &'a str,
 }
 
+fn push_seccomp_desktop_props(
+    props: &mut Vec<(String, String)>,
+    sb: &SandboxFormData,
+    decl: &SbRunConfig,
+) {
+    let bool_str = |b: bool| if b { "1" } else { "0" };
+    let diffs = sb.seccomp_diff(decl);
+    for (arch, key_prefix, _) in UMU_SECCOMP_ARCH_KEYS {
+        if let Some(ac) = sb.seccomp_arch.get(arch) {
+            props.push((key_prefix.to_string(), bool_str(ac.enable).to_string()));
+            props.push((format!("{key_prefix}-Action"), ac.action.clone()));
+            props.push((format!("{key_prefix}-Notify"), ac.notify.clone()));
+        }
+        if let Some(diff) = diffs.get(arch) {
+            props.push((
+                format!("{key_prefix}-Clear"),
+                bool_str(diff.clear).to_string(),
+            ));
+            props.push((format!("{key_prefix}-Allow"), diff.allow.join(",")));
+            props.push((format!("{key_prefix}-Block"), diff.block.join(",")));
+            props.push((
+                format!("{key_prefix}-Deny"),
+                format_seccomp_deny_str(&diff.deny),
+            ));
+        }
+    }
+}
+
 fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
     let sb = ctx
         .data
         .sandbox
         .clone()
         .unwrap_or_else(|| SandboxFormData::umu_defaults(ctx.decl, ctx.ui_cfg));
-    let diff = sb.seccomp_diff(ctx.decl);
-    let sec_allow_str = diff.allow.join(",");
-    let sec_block_str = diff.block.join(",");
-    let sec_deny_str = format_seccomp_deny_str(&diff.deny);
     let bridges_str = sb.bridges.join(" ");
 
     let bool_str = |b: bool| if b { "1" } else { "0" };
@@ -457,7 +526,7 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ctx.target.to_string_lossy()
     );
 
-    let props = [
+    let mut props: Vec<(String, String)> = [
         ("Type", "Application"),
         ("Name", ctx.data.name.as_str()),
         ("Exec", exec_cmd.as_str()),
@@ -505,22 +574,29 @@ fn write_shortcut_desktop_file(ctx: &DesktopEntryWrite<'_>) -> io::Result<()> {
         ("X-UMU-Tmp-Dir", sb.tmp_dir.as_str()),
         ("X-UMU-Landlock", bool_str(sb.sec.landlock)),
         ("X-UMU-Seccomp", bool_str(sb.sec.seccomp)),
-        ("X-UMU-Seccomp-Action", sb.seccomp_action.as_str()),
-        ("X-UMU-Seccomp-Notify", sb.seccomp_notify.as_str()),
-        ("X-UMU-Seccomp-Allow", sec_allow_str.as_str()),
-        ("X-UMU-Seccomp-Block", sec_block_str.as_str()),
-        ("X-UMU-Seccomp-Deny", sec_deny_str.as_str()),
-        ("X-UMU-Share-Pid", bool_str(sb.runtime.share_pid)),
-        ("X-UMU-Portals", bool_str(sb.sec.portals)),
-        ("X-UMU-Flatpak-Portal", bool_str(sb.flatpak_portal)),
-        ("X-UMU-Tmpfs", bool_str(sb.runtime.tmpfs)),
-        ("X-UMU-Vpnify", bool_str(sb.runtime.vpnify)),
-        ("X-UMU-Bridges", bridges_str.as_str()),
-        ("X-UMU-Bwrap-Args", sb.bwrap_args.as_str()),
-        ("X-UMU-Env", sb.extra_env.as_str()),
-        ("X-UMU-Extra-Paths", ctx.data.extra_paths.as_str()),
-        ("X-UMU-Lnk-Path", ctx.lnk_path),
-    ];
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    push_seccomp_desktop_props(&mut props, &sb, ctx.decl);
+
+    props.extend(
+        [
+            ("X-UMU-Share-Pid", bool_str(sb.runtime.share_pid)),
+            ("X-UMU-Portals", bool_str(sb.sec.portals)),
+            ("X-UMU-Flatpak-Portal", bool_str(sb.flatpak_portal)),
+            ("X-UMU-Tmpfs", bool_str(sb.runtime.tmpfs)),
+            ("X-UMU-Vpnify", bool_str(sb.runtime.vpnify)),
+            ("X-UMU-Bridges", bridges_str.as_str()),
+            ("X-UMU-Bwrap-Args", sb.bwrap_args.as_str()),
+            ("X-UMU-Env", sb.extra_env.as_str()),
+            ("X-UMU-Extra-Paths", ctx.data.extra_paths.as_str()),
+            ("X-UMU-Lnk-Path", ctx.lnk_path),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
     write_desktop_entry_file(ctx.target, &props)
 }
 
@@ -641,8 +717,6 @@ fn apply_sandbox_env_overrides(sb: &mut SandboxFormData, decl: &SbRunConfig) {
         ("UMU_WEBCAM", &mut sb.webcam),
         ("UMU_DBUS_MODE", &mut sb.dbus),
         ("UMU_DBUS_ARGS", &mut sb.dbus_args),
-        ("UMU_SECCOMP_ACTION", &mut sb.seccomp_action),
-        ("UMU_SECCOMP_NOTIFY", &mut sb.seccomp_notify),
         ("UMU_BWRAP_ARGS", &mut sb.bwrap_args),
         ("UMU_SB_ENV", &mut sb.extra_env),
         ("UMU_EXTRA_PATHS", &mut sb.extra_paths),
@@ -663,11 +737,23 @@ fn apply_sandbox_env_overrides(sb: &mut SandboxFormData, decl: &SbRunConfig) {
     if let Some(br) = read_env_str("UMU_BRIDGES") {
         sb.bridges = br.split_whitespace().map(ToString::to_string).collect();
     }
-    let sec_allow = read_env_str("UMU_SECCOMP_ALLOW").unwrap_or_default();
-    let sec_block = read_env_str("UMU_SECCOMP_BLOCK").unwrap_or_default();
-    apply_seccomp_allow_block(sb, decl, &sec_allow, &sec_block);
-    if let Some(deny) = read_env_str("UMU_SECCOMP_DENY") {
-        apply_seccomp_deny_str(sb, &deny);
+    for (arch, _, env_prefix) in UMU_SECCOMP_ARCH_KEYS {
+        if let Some(target) = sb.seccomp_arch.get_mut(arch) {
+            target.enable = read_env_bool(env_prefix, target.enable);
+            if let Some(v) = read_env_str(&format!("{env_prefix}_ACTION")) {
+                target.action = v;
+            }
+            if let Some(v) = read_env_str(&format!("{env_prefix}_NOTIFY")) {
+                target.notify = v;
+            }
+        }
+        let sec_clear = read_env_bool(&format!("{env_prefix}_CLEAR"), false);
+        let sec_allow = read_env_str(&format!("{env_prefix}_ALLOW")).unwrap_or_default();
+        let sec_block = read_env_str(&format!("{env_prefix}_BLOCK")).unwrap_or_default();
+        apply_seccomp_allow_block(sb, decl, arch, sec_clear, &sec_allow, &sec_block);
+        if let Some(deny) = read_env_str(&format!("{env_prefix}_DENY")) {
+            apply_seccomp_deny_str(sb, decl, arch, &deny);
+        }
     }
 }
 
@@ -1393,7 +1479,7 @@ impl UmuOptionsWidget {
             .sandbox
             .clone()
             .unwrap_or_else(|| SandboxFormData::umu_defaults(self.sb_widget.decl(), &self.ui_cfg));
-        let diff = sb.seccomp_diff(self.sb_widget.decl());
+        let diffs = sb.seccomp_diff(self.sb_widget.decl());
 
         let mut envs = HashMap::new();
         envs.insert("UMU_PROTON_TYPE".into(), data.proton);
@@ -1455,14 +1541,22 @@ impl UmuOptionsWidget {
         envs.insert("UMU_TMP_DIR".into(), sb.tmp_dir);
         envs.insert("UMU_LANDLOCK".into(), bool_str(sb.sec.landlock).into());
         envs.insert("UMU_SECCOMP".into(), bool_str(sb.sec.seccomp).into());
-        envs.insert("UMU_SECCOMP_ACTION".into(), sb.seccomp_action);
-        envs.insert("UMU_SECCOMP_NOTIFY".into(), sb.seccomp_notify);
-        envs.insert("UMU_SECCOMP_ALLOW".into(), diff.allow.join(","));
-        envs.insert("UMU_SECCOMP_BLOCK".into(), diff.block.join(","));
-        envs.insert(
-            "UMU_SECCOMP_DENY".into(),
-            format_seccomp_deny_str(&diff.deny),
-        );
+        for (arch, _, env_prefix) in UMU_SECCOMP_ARCH_KEYS {
+            if let Some(ac) = sb.seccomp_arch.get(arch) {
+                envs.insert(env_prefix.into(), bool_str(ac.enable).into());
+                envs.insert(format!("{env_prefix}_ACTION"), ac.action.clone());
+                envs.insert(format!("{env_prefix}_NOTIFY"), ac.notify.clone());
+            }
+            if let Some(diff) = diffs.get(arch) {
+                envs.insert(format!("{env_prefix}_CLEAR"), bool_str(diff.clear).into());
+                envs.insert(format!("{env_prefix}_ALLOW"), diff.allow.join(","));
+                envs.insert(format!("{env_prefix}_BLOCK"), diff.block.join(","));
+                envs.insert(
+                    format!("{env_prefix}_DENY"),
+                    format_seccomp_deny_str(&diff.deny),
+                );
+            }
+        }
         envs.insert(
             "UMU_SHARE_PID".into(),
             bool_str(sb.runtime.share_pid).into(),

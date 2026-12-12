@@ -414,17 +414,47 @@ let
                     default = true;
                     description = "Default org.freedesktop.portal.Flatpak toggle in UMU sandbox preset.";
                   };
-                  seccomp_allow = lib.mkOption {
-                    type = lib.types.listOf lib.types.str;
-                    default = [
-                      "@10:ptrace"
-                      "process_vm_readv"
-                      "process_vm_writev"
-                      "modify_ldt"
-                      "personality"
-                      "userfaultfd"
-                    ];
-                    description = "Extra seccomp allow rules added for UMU sandbox presets.";
+                  seccomp = lib.mkOption {
+                    type = lib.types.submodule {
+                      options = {
+                        arch = lib.mkOption {
+                          type = lib.types.submodule {
+                            options = lib.genAttrs [ "x86_64" "x86" ] (
+                              archName:
+                              lib.mkOption {
+                                type = lib.types.submodule {
+                                  options = {
+                                    enable = lib.mkOption {
+                                      type = lib.types.bool;
+                                      default = true;
+                                      description = "Default ${archName} seccomp enable toggle in UMU sandbox preset.";
+                                    };
+                                    allow = lib.mkOption {
+                                      type = lib.types.listOf lib.types.str;
+                                      default = [
+                                        "@10:ptrace"
+                                        "process_vm_readv"
+                                        "process_vm_writev"
+                                        "modify_ldt"
+                                        "personality"
+                                        "userfaultfd"
+                                      ];
+                                      description = "Extra ${archName} seccomp allow rules added for UMU sandbox presets.";
+                                    };
+                                  };
+                                };
+                                default = { };
+                                description = "Default ${archName} seccomp preset for UMU.";
+                              }
+                            );
+                          };
+                          default = { };
+                          description = "Per-architecture seccomp presets for UMU.";
+                        };
+                      };
+                    };
+                    default = { };
+                    description = "Seccomp overrides for UMU sandbox presets.";
                   };
                 };
               };

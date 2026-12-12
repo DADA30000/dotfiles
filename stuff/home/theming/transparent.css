@@ -757,13 +757,18 @@ aside [class*="bannerSVGWrapper_"] {
 }
 
 .channelTextArea_f75fb0,
-[class*="channelTextArea_"],
-[class*="scrollableContainer_"] {
+[class*="channelTextArea_"] {
   background: var(--magic-glass-panel-strong) !important;
   border-radius: var(--panel-radius) !important;
   border: var(--border-thickness) solid var(--magic-glass-border) !important;
   transition: border-color 0.2s ease;
-  overflow: hidden !important;
+  overflow: visible !important;
+}
+
+[class*="channelTextArea_"] [class*="scrollableContainer_"] {
+  background: transparent !important;
+  border: none !important;
+  border-radius: var(--panel-radius) !important;
 }
 
 .channelTextArea_f75fb0:focus-within,

@@ -160,7 +160,7 @@ let
     x11 = "sandboxed";
     gpu = true;
     dbus.talks = [ "com.feralinteractive.GameMode" ];
-    seccomp.deny.log.eperm = [ "fchown" ];
+    seccomp.arch.x86_64.deny.log.eperm = [ "fchown" ];
     binds = {
       mkdir = [
         "$XDG_CONFIG_HOME/openvr"
@@ -196,7 +196,7 @@ let
     webcam = "portal";
     share_pid = true;
     flatpak_portal = true;
-    seccomp.allow = [ "capset" ];
+    seccomp.arch.x86_64.allow = [ "capset" ];
     binds.rw = [ "$XDG_CONFIG_HOME/Vencord" ];
     additional_outside_commands = ''
       ln -sf "$HOME/.nixpak/${appId}/home/''${XDG_CONFIG_HOME#"$HOME/"}/discord" "$XDG_CONFIG_HOME/discord"
@@ -377,26 +377,34 @@ let
       sandboxed = mkSandbox {
         inherit appId;
         network = "sandboxed";
+        microphone = "portal";
         pulse = "sandboxed";
         gpu = true;
         wayland.mode = "sandboxed";
         gamepad = true;
         landlock = false;
         x11 = "sandboxed";
-        tmp = "sandboxed";
-        shm = "sandboxed";
         share_pid = true;
         flatpak_portal = true;
-        seccomp.allow = [
-          "ipc"
-          "capset"
-          "@10:ptrace"
-          "process_vm_readv"
-          "process_vm_writev"
-          "modify_ldt"
-          "personality"
-          "userfaultfd"
-        ];
+        seccomp.arch =
+          let
+            steamCommonAllow = [
+              "capset"
+              "@10:ptrace"
+              "process_vm_readv"
+              "process_vm_writev"
+              "modify_ldt"
+              "personality"
+              "userfaultfd"
+            ];
+          in
+          {
+            x86_64.allow = steamCommonAllow;
+            x86 = {
+              enable = true;
+              allow = steamCommonAllow ++ [ "ipc" ];
+            };
+          };
         dbus = {
           owns = [ "com.steampowered.*" ];
           talks = [ "com.feralinteractive.GameMode" ];

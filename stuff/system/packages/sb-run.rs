@@ -881,8 +881,85 @@ struct SeccompRule {
     verdict: SeccompVerdict,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SeccompArch {
+    X86_64,
+    X86,
+}
+
+impl SeccompArch {
+    const ALL: [Self; 2] = [Self::X86_64, Self::X86];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::X86 => "x86",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "x86_64" => Self::X86_64,
+            "x86" => Self::X86,
+            other => fail_exit(&format!(
+                "invalid seccomp architecture '{other}' (expected: x86_64, x86)"
+            )),
+        }
+    }
+
+    const fn from_audit_arch(arch: u32) -> Option<Self> {
+        if arch == AUDIT_ARCH_X86_64 {
+            Some(Self::X86_64)
+        } else if arch == AUDIT_ARCH_I386 {
+            Some(Self::X86)
+        } else {
+            None
+        }
+    }
+
+    const fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => AUDIT_ARCH_X86_64,
+            Self::X86 => AUDIT_ARCH_I386,
+        }
+    }
+
+    const fn is_64bit(self) -> bool {
+        matches!(self, Self::X86_64)
+    }
+}
+
+#[derive(Clone)]
+struct SeccompArchConfig {
+    enable: bool,
+    action: SeccompAction,
+    notify: SeccompNotify,
+    allow: Vec<String>,
+    deny: BTreeMap<(SeccompNotify, SeccompAction), Vec<String>>,
+}
+
+impl SeccompArchConfig {
+    const fn defaults(arch: SeccompArch) -> Self {
+        Self {
+            enable: matches!(arch, SeccompArch::X86_64),
+            action: SeccompAction::Eperm,
+            notify: SeccompNotify::Notify,
+            allow: Vec::new(),
+            deny: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_seccomp_arches() -> BTreeMap<SeccompArch, SeccompArchConfig> {
+    SeccompArch::ALL
+        .into_iter()
+        .map(|arch| (arch, SeccompArchConfig::defaults(arch)))
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct SeccompCliOp {
+    arch: Option<SeccompArch>,
     kind: SeccompCliOpKind,
 }
 
@@ -1445,12 +1522,10 @@ struct SandboxConfig {
     gdbus_bin: PathBuf,
     syscalls_file: PathBuf,
     wayland_protocols_file: PathBuf,
-    seccomp_action: SeccompAction,
-    seccomp_notify: SeccompNotify,
     seccomp_notify_settings: NotifySettings,
     seccomp_fields: SeccompReportFields,
-    seccomp_allow: Vec<String>,
-    seccomp_deny: BTreeMap<(SeccompNotify, SeccompAction), Vec<String>>,
+    seccomp_arch: BTreeMap<SeccompArch, SeccompArchConfig>,
+    cli_seccomp_arch: Option<SeccompArch>,
     seccomp_cli_ops: Vec<SeccompCliOp>,
     pasta_args: Vec<String>,
     pasta_dns: String,
@@ -1537,12 +1612,10 @@ impl SandboxConfig {
             gdbus_bin: PathBuf::new(),
             syscalls_file: PathBuf::new(),
             wayland_protocols_file: PathBuf::new(),
-            seccomp_action: SeccompAction::Eperm,
-            seccomp_notify: SeccompNotify::Notify,
             seccomp_notify_settings: NotifySettings::seccomp_defaults(),
             seccomp_fields: SeccompReportFields::all(),
-            seccomp_allow: Vec::new(),
-            seccomp_deny: BTreeMap::new(),
+            seccomp_arch: default_seccomp_arches(),
+            cli_seccomp_arch: None,
             seccomp_cli_ops: Vec::new(),
             pasta_args: Vec::new(),
             pasta_dns: String::new(),
@@ -1652,12 +1725,6 @@ impl SandboxConfig {
                 self.flags &= !CFG_SECCOMP;
             }
         }
-        if let Some(act) = sec_v.opt_str("action", "seccomp") {
-            self.seccomp_action = SeccompAction::parse(&act);
-        }
-        if let Some(not) = sec_v.opt_str("notify", "seccomp") {
-            self.seccomp_notify = SeccompNotify::parse(&not);
-        }
         if let Some(ns_v) = sec_v.as_obj("seccomp").get("notify_settings") {
             self.seccomp_notify_settings
                 .apply_json(ns_v, "seccomp.notify_settings");
@@ -1676,30 +1743,47 @@ impl SandboxConfig {
                 self.seccomp_fields.set_bit(bit, *enabled);
             }
         }
-        self.seccomp_allow
-            .extend(sec_v.opt_str_list("allow", "seccomp"));
-
-        if let Some(deny_v) = sec_v.as_obj("seccomp").get("deny") {
-            for (notify_key, actions_v) in deny_v.as_obj("seccomp.deny") {
-                let notify = SeccompNotify::parse(notify_key);
-                let ctx = format!("seccomp.deny.{notify_key}");
-                for (action_key, rules_v) in actions_v.as_obj(&ctx) {
-                    let action = SeccompAction::parse(action_key);
-                    let list = match rules_v {
-                        JsonValue::Array(arr) => arr
-                            .iter()
-                            .map(|item| match item {
-                                JsonValue::Str(s) => s.clone(),
-                                _ => fail_exit(&format!("non-string item in '{ctx}.{action_key}'")),
-                            })
-                            .collect::<Vec<_>>(),
-                        _ => fail_exit(&format!("'{ctx}.{action_key}' must be an array")),
-                    };
-                    if !list.is_empty() {
-                        self.seccomp_deny
-                            .entry((notify, action))
-                            .or_default()
-                            .extend(list);
+        if let Some(arch_map_v) = sec_v.as_obj("seccomp").get("arch") {
+            for (arch_key, arch_v) in arch_map_v.as_obj("seccomp.arch") {
+                let arch = SeccompArch::parse(arch_key);
+                let arch_ctx = format!("seccomp.arch.{arch_key}");
+                let entry = self
+                    .seccomp_arch
+                    .entry(arch)
+                    .or_insert_with(|| SeccompArchConfig::defaults(arch));
+                if let Some(en) = arch_v.opt_bool("enable", &arch_ctx) {
+                    entry.enable = en;
+                }
+                if let Some(act) = arch_v.opt_str("action", &arch_ctx) {
+                    entry.action = SeccompAction::parse(&act);
+                }
+                if let Some(not) = arch_v.opt_str("notify", &arch_ctx) {
+                    entry.notify = SeccompNotify::parse(&not);
+                }
+                entry.allow.extend(arch_v.opt_str_list("allow", &arch_ctx));
+                if let Some(deny_v) = arch_v.as_obj(&arch_ctx).get("deny") {
+                    let deny_ctx = format!("{arch_ctx}.deny");
+                    for (notify_key, actions_v) in deny_v.as_obj(&deny_ctx) {
+                        let notify = SeccompNotify::parse(notify_key);
+                        let ctx = format!("{deny_ctx}.{notify_key}");
+                        for (action_key, rules_v) in actions_v.as_obj(&ctx) {
+                            let action = SeccompAction::parse(action_key);
+                            let list = match rules_v {
+                                JsonValue::Array(arr) => arr
+                                    .iter()
+                                    .map(|item| match item {
+                                        JsonValue::Str(s) => s.clone(),
+                                        _ => fail_exit(&format!(
+                                            "non-string item in '{ctx}.{action_key}'"
+                                        )),
+                                    })
+                                    .collect::<Vec<_>>(),
+                                _ => fail_exit(&format!("'{ctx}.{action_key}' must be an array")),
+                            };
+                            if !list.is_empty() {
+                                entry.deny.entry((notify, action)).or_default().extend(list);
+                            }
+                        }
                     }
                 }
             }
@@ -2261,7 +2345,19 @@ fn parse_seccomp_notify_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut us
     let has_next = *i + 1 < args.len();
     match args[*i].as_str() {
         "--seccomp-notify" if has_next => {
-            cfg.seccomp_notify = SeccompNotify::parse(&args[*i + 1]);
+            let notify = SeccompNotify::parse(&args[*i + 1]);
+            match cfg.cli_seccomp_arch {
+                Some(arch) => {
+                    if let Some(ac) = cfg.seccomp_arch.get_mut(&arch) {
+                        ac.notify = notify;
+                    }
+                }
+                None => {
+                    for ac in cfg.seccomp_arch.values_mut() {
+                        ac.notify = notify;
+                    }
+                }
+            }
             *i += 2;
         }
         "--seccomp-notify-urgency" if has_next => {
@@ -2288,30 +2384,16 @@ fn parse_seccomp_notify_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut us
     true
 }
 
-fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
-    if parse_seccomp_notify_arg(cfg, args, i) {
-        return true;
-    }
+fn parse_seccomp_rule_cli_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
     let has_next = *i + 1 < args.len();
     match args[*i].as_str() {
-        "--seccomp" => {
-            cfg.flags |= CFG_SECCOMP;
-            *i += 1;
-        }
-        "--no-seccomp" => {
-            cfg.flags &= !CFG_SECCOMP;
-            *i += 1;
-        }
-        "--seccomp-action" if has_next => {
-            cfg.seccomp_action = SeccompAction::parse(&args[*i + 1]);
-            *i += 2;
-        }
         "--seccomp-fields" if has_next => {
             cfg.seccomp_fields.apply_cli_spec(&args[*i + 1]);
             *i += 2;
         }
         "--seccomp-clear" => {
             cfg.seccomp_cli_ops.push(SeccompCliOp {
+                arch: cfg.cli_seccomp_arch,
                 kind: SeccompCliOpKind::Clear,
             });
             *i += 1;
@@ -2323,6 +2405,7 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
                 .filter(|s| !s.is_empty())
             {
                 cfg.seccomp_cli_ops.push(SeccompCliOp {
+                    arch: cfg.cli_seccomp_arch,
                     kind: SeccompCliOpKind::Allow(item.to_string()),
                 });
             }
@@ -2335,6 +2418,7 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
                 .filter(|s| !s.is_empty())
             {
                 cfg.seccomp_cli_ops.push(SeccompCliOp {
+                    arch: cfg.cli_seccomp_arch,
                     kind: SeccompCliOpKind::Block(item.to_string()),
                 });
             }
@@ -2350,6 +2434,7 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
             let action = SeccompAction::parse(a_str.trim());
             for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.seccomp_cli_ops.push(SeccompCliOp {
+                    arch: cfg.cli_seccomp_arch,
                     kind: SeccompCliOpKind::Deny(notify, action, item.to_string()),
                 });
             }
@@ -2358,6 +2443,7 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
         "--seccomp-file" if has_next => {
             let path = PathBuf::from(expand_env_path(&args[*i + 1]));
             cfg.seccomp_cli_ops.push(SeccompCliOp {
+                arch: cfg.cli_seccomp_arch,
                 kind: SeccompCliOpKind::File(path),
             });
             cfg.flags |= CFG_SECCOMP;
@@ -2370,6 +2456,61 @@ fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) ->
         "--edit-seccomp" => {
             cfg.flags |= CFG_EDIT_SECCOMP | CFG_SECCOMP;
             *i += 1;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn parse_seccomp_arg(cfg: &mut SandboxConfig, args: &[String], i: &mut usize) -> bool {
+    if parse_seccomp_notify_arg(cfg, args, i) || parse_seccomp_rule_cli_arg(cfg, args, i) {
+        return true;
+    }
+    let has_next = *i + 1 < args.len();
+    match args[*i].as_str() {
+        "--seccomp-arch" if has_next => {
+            let raw = args[*i + 1].trim();
+            cfg.cli_seccomp_arch = if raw == "all" {
+                None
+            } else {
+                Some(SeccompArch::parse(raw))
+            };
+            *i += 2;
+        }
+        "--seccomp" => {
+            cfg.flags |= CFG_SECCOMP;
+            if let Some(arch) = cfg.cli_seccomp_arch
+                && let Some(ac) = cfg.seccomp_arch.get_mut(&arch)
+            {
+                ac.enable = true;
+            }
+            *i += 1;
+        }
+        "--no-seccomp" => {
+            if let Some(arch) = cfg.cli_seccomp_arch {
+                if let Some(ac) = cfg.seccomp_arch.get_mut(&arch) {
+                    ac.enable = false;
+                }
+            } else {
+                cfg.flags &= !CFG_SECCOMP;
+            }
+            *i += 1;
+        }
+        "--seccomp-action" if has_next => {
+            let action = SeccompAction::parse(&args[*i + 1]);
+            match cfg.cli_seccomp_arch {
+                Some(arch) => {
+                    if let Some(ac) = cfg.seccomp_arch.get_mut(&arch) {
+                        ac.action = action;
+                    }
+                }
+                None => {
+                    for ac in cfg.seccomp_arch.values_mut() {
+                        ac.action = action;
+                    }
+                }
+            }
+            *i += 2;
         }
         _ => return false,
     }
@@ -2901,33 +3042,55 @@ fn rule_syscall_name(raw: &str) -> &str {
 fn apply_seccomp_cli_ops(cfg: &mut SandboxConfig) {
     let ops = std::mem::take(&mut cfg.seccomp_cli_ops);
     for op in ops {
-        match op.kind {
-            SeccompCliOpKind::Clear => cfg.seccomp_allow.clear(),
-            SeccompCliOpKind::File(path) => {
-                cfg.seccomp_allow = load_seccomp_file_list(&path);
-            }
-            SeccompCliOpKind::Allow(rule) => {
-                if !cfg.seccomp_allow.contains(&rule) {
-                    cfg.seccomp_allow.push(rule);
+        let targets: Vec<SeccompArch> = op
+            .arch
+            .map_or_else(|| SeccompArch::ALL.to_vec(), |a| vec![a]);
+        if let SeccompCliOpKind::File(ref path) = op.kind {
+            let loaded = load_seccomp_file(path);
+            for arch in targets {
+                let Some(ac) = cfg.seccomp_arch.get_mut(&arch) else {
+                    continue;
+                };
+                match &loaded {
+                    LoadedSeccompFile::List(list) => ac.allow.clone_from(list),
+                    LoadedSeccompFile::PerArch(map) => {
+                        if let Some(list) = map.get(&arch) {
+                            ac.allow.clone_from(list);
+                        }
+                    }
                 }
             }
-            SeccompCliOpKind::Block(rule) => {
-                let is_plain = !rule.starts_with('@') && !rule.contains(':');
-                if is_plain && !cfg.seccomp_allow.is_empty() {
-                    cfg.seccomp_allow
-                        .retain(|entry| rule_syscall_name(entry) != rule);
-                } else {
-                    cfg.seccomp_deny
-                        .entry((cfg.seccomp_notify, cfg.seccomp_action))
+            continue;
+        }
+        for arch in targets {
+            let Some(ac) = cfg.seccomp_arch.get_mut(&arch) else {
+                continue;
+            };
+            match &op.kind {
+                SeccompCliOpKind::Clear => ac.allow.clear(),
+                SeccompCliOpKind::File(_) => {}
+                SeccompCliOpKind::Allow(rule) => {
+                    if !ac.allow.contains(rule) {
+                        ac.allow.push(rule.clone());
+                    }
+                }
+                SeccompCliOpKind::Block(rule) => {
+                    let is_plain = !rule.starts_with('@') && !rule.contains(':');
+                    if is_plain && !ac.allow.is_empty() {
+                        ac.allow.retain(|entry| rule_syscall_name(entry) != rule);
+                    } else {
+                        ac.deny
+                            .entry((ac.notify, ac.action))
+                            .or_default()
+                            .push(rule.clone());
+                    }
+                }
+                SeccompCliOpKind::Deny(notify, action, rule) => {
+                    ac.deny
+                        .entry((*notify, *action))
                         .or_default()
-                        .push(rule);
+                        .push(rule.clone());
                 }
-            }
-            SeccompCliOpKind::Deny(notify, action, rule) => {
-                cfg.seccomp_deny
-                    .entry((notify, action))
-                    .or_default()
-                    .push(rule);
             }
         }
     }
@@ -3181,59 +3344,55 @@ fn prepare_singbox_config(cfg: &mut SandboxConfig, sandbox_runtime: &Path) {
 // Seccomp Table, BPF Compiler, and Notification Supervisor
 // ---------------------------------------------------------------------------
 
+struct ArchSyscallTable {
+    by_name: HashMap<String, u32>,
+    by_nr: HashMap<u32, String>,
+}
+
 struct SyscallTable {
-    x86_64: HashMap<String, u32>,
-    i386: HashMap<String, u32>,
-    x86_64_names: HashMap<u32, String>,
-    i386_names: HashMap<u32, String>,
+    arches: BTreeMap<SeccompArch, ArchSyscallTable>,
 }
 
 impl SyscallTable {
     fn load(path: &Path) -> Self {
         let root = read_and_parse_json_file(path);
-        let parse_arch = |arch: &str| -> (HashMap<String, u32>, HashMap<u32, String>) {
+        let mut arches = BTreeMap::new();
+        for arch in SeccompArch::ALL {
+            let key = arch.as_str();
             let mut by_name = HashMap::new();
             let mut by_nr = HashMap::new();
-            for (name, val) in root.get_req(arch, "syscalls").as_obj(arch) {
+            for (name, val) in root.get_req(key, "syscalls").as_obj(key) {
                 if let JsonValue::Int(n) = val
                     && let Ok(nr) = u32::try_from(*n)
                 {
                     by_name.insert(name.clone(), nr);
                     by_nr.entry(nr).or_insert_with(|| name.clone());
                 } else {
-                    fail_exit(&format!("invalid syscall number for '{arch}.{name}'"));
+                    fail_exit(&format!("invalid syscall number for '{key}.{name}'"));
                 }
             }
-            (by_name, by_nr)
-        };
-        let (x86_64, x86_64_names) = parse_arch("x86_64");
-        let (i386, i386_names) = parse_arch("i386");
-        Self {
-            x86_64,
-            i386,
-            x86_64_names,
-            i386_names,
+            arches.insert(arch, ArchSyscallTable { by_name, by_nr });
         }
+        Self { arches }
     }
 
-    fn resolve_name(&self, arch: u32, nr: u32) -> (&'static str, String) {
-        if arch == AUDIT_ARCH_X86_64 {
-            let name = self
-                .x86_64_names
-                .get(&nr)
-                .cloned()
-                .unwrap_or_else(|| format!("syscall_{nr}"));
-            ("x86_64", name)
-        } else if arch == AUDIT_ARCH_I386 {
-            let name = self
-                .i386_names
-                .get(&nr)
-                .cloned()
-                .unwrap_or_else(|| format!("syscall_{nr}"));
-            ("i386", name)
-        } else {
-            ("unknown", format!("syscall_{nr}"))
-        }
+    fn get(&self, arch: SeccompArch, name: &str) -> Option<u32> {
+        self.arches.get(&arch)?.by_name.get(name).copied()
+    }
+
+    fn resolve_name(&self, audit_arch: u32, nr: u32) -> (&'static str, String) {
+        SeccompArch::from_audit_arch(audit_arch).map_or_else(
+            || ("unknown", format!("syscall_{nr}")),
+            |arch| {
+                let name = self
+                    .arches
+                    .get(&arch)
+                    .and_then(|t| t.by_nr.get(&nr))
+                    .cloned()
+                    .unwrap_or_else(|| format!("syscall_{nr}"));
+                (arch.as_str(), name)
+            },
+        )
     }
 }
 
@@ -3259,7 +3418,25 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
     SockFilter { code, jt, jf, k }
 }
 
-fn load_seccomp_file_list(path: &Path) -> Vec<String> {
+enum LoadedSeccompFile {
+    List(Vec<String>),
+    PerArch(BTreeMap<SeccompArch, Vec<String>>),
+}
+
+fn json_str_array(val: JsonValue, ctx: &str) -> Vec<String> {
+    match val {
+        JsonValue::Array(arr) => arr
+            .into_iter()
+            .map(|item| match item {
+                JsonValue::Str(s) => s,
+                _ => fail_exit(&format!("{ctx} must contain strings")),
+            })
+            .collect(),
+        _ => fail_exit(&format!("{ctx} must be a string array")),
+    }
+}
+
+fn load_seccomp_file(path: &Path) -> LoadedSeccompFile {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| {
         fail_exit(&format!(
             "failed to read seccomp file '{}': {e}",
@@ -3267,27 +3444,34 @@ fn load_seccomp_file_list(path: &Path) -> Vec<String> {
         ))
     });
     let trimmed = raw.trim();
-    if trimmed.starts_with('[') {
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
         let val = parse_json(trimmed).unwrap_or_else(|e| {
             fail_exit(&format!("invalid seccomp JSON '{}': {e}", path.display()))
         });
         match val {
-            JsonValue::Array(arr) => arr
-                .into_iter()
-                .map(|item| match item {
-                    JsonValue::Str(s) => s,
-                    _ => fail_exit("seccomp JSON array must contain strings"),
-                })
-                .collect(),
-            _ => fail_exit("seccomp JSON file must be a string array"),
+            JsonValue::Array(_) => {
+                LoadedSeccompFile::List(json_str_array(val, "seccomp JSON array"))
+            }
+            JsonValue::Object(obj) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in obj {
+                    let arch = SeccompArch::parse(&k);
+                    let rules = json_str_array(v, &format!("seccomp JSON '{k}'"));
+                    map.insert(arch, rules);
+                }
+                LoadedSeccompFile::PerArch(map)
+            }
+            _ => fail_exit("seccomp JSON file must be an array or object"),
         }
     } else {
-        trimmed
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            .map(ToString::to_string)
-            .collect()
+        LoadedSeccompFile::List(
+            trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .map(ToString::to_string)
+                .collect(),
+        )
     }
 }
 
@@ -3361,7 +3545,12 @@ fn parse_seccomp_cond(raw: &str) -> SeccompCond {
     }
 }
 
-fn parse_seccomp_rule(raw: &str, verdict: SeccompVerdict, table: &SyscallTable) -> SeccompRule {
+fn parse_seccomp_rule(
+    raw: &str,
+    verdict: SeccompVerdict,
+    arch: SeccompArch,
+    table: &SyscallTable,
+) -> SeccompRule {
     let s = raw.trim();
     if s.is_empty() {
         fail_exit("empty seccomp rule");
@@ -3395,8 +3584,11 @@ fn parse_seccomp_rule(raw: &str, verdict: SeccompVerdict, table: &SyscallTable) 
     if syscall.is_empty() {
         fail_exit(&format!("missing syscall name in seccomp rule '{s}'"));
     }
-    if !table.x86_64.contains_key(syscall) && !table.i386.contains_key(syscall) {
-        fail_exit(&format!("unknown seccomp syscall '{syscall}'"));
+    if table.get(arch, syscall).is_none() {
+        fail_exit(&format!(
+            "unknown seccomp syscall '{syscall}' for arch '{}'",
+            arch.as_str()
+        ));
     }
 
     SeccompRule {
@@ -3414,28 +3606,51 @@ struct CompiledRule {
     verdict: SeccompVerdict,
 }
 
-struct SeccompPolicy {
-    x86_64: HashMap<u32, Vec<CompiledRule>>,
-    i386: HashMap<u32, Vec<CompiledRule>>,
+struct ArchPolicy {
+    enable: bool,
+    chains: HashMap<u32, Vec<CompiledRule>>,
     default_verdict: SeccompVerdict,
     any_log: bool,
     any_notify: bool,
 }
 
-impl SeccompPolicy {
-    fn from_rules(
-        rules: &[SeccompRule],
-        allow_empty: bool,
-        default_notify: SeccompNotify,
-        default_action: SeccompAction,
-        table: &SyscallTable,
-    ) -> Self {
-        let default_verdict = if allow_empty {
+impl ArchPolicy {
+    fn from_arch_config(arch: SeccompArch, ac: &SeccompArchConfig, table: &SyscallTable) -> Self {
+        if !ac.enable {
+            let default_verdict = SeccompVerdict::Deny {
+                notify: ac.notify,
+                action: ac.action,
+            };
+            return Self {
+                enable: false,
+                chains: HashMap::new(),
+                default_verdict,
+                any_log: ac.notify.logs(),
+                any_notify: ac.notify.notifies(),
+            };
+        }
+
+        let mut rules = Vec::with_capacity(ac.allow.len() + 16);
+        for raw in &ac.allow {
+            rules.push(parse_seccomp_rule(raw, SeccompVerdict::Allow, arch, table));
+        }
+        for (&(notify, action), list) in &ac.deny {
+            for raw in list {
+                rules.push(parse_seccomp_rule(
+                    raw,
+                    SeccompVerdict::Deny { notify, action },
+                    arch,
+                    table,
+                ));
+            }
+        }
+
+        let default_verdict = if ac.allow.is_empty() {
             SeccompVerdict::Allow
         } else {
             SeccompVerdict::Deny {
-                notify: default_notify,
-                action: default_action,
+                notify: ac.notify,
+                action: ac.action,
             }
         };
 
@@ -3448,28 +3663,22 @@ impl SeccompPolicy {
             SeccompVerdict::Deny { notify, .. } if notify.notifies()
         );
 
-        let mut x86_64: HashMap<u32, Vec<CompiledRule>> = HashMap::new();
-        let mut i386: HashMap<u32, Vec<CompiledRule>> = HashMap::new();
-
+        let mut chains: HashMap<u32, Vec<CompiledRule>> = HashMap::new();
         for rule in rules {
             if let SeccompVerdict::Deny { notify, .. } = rule.verdict {
                 any_log |= notify.logs();
                 any_notify |= notify.notifies();
             }
-            let compiled = CompiledRule {
-                priority: rule.priority,
-                conds: rule.conds.clone(),
-                verdict: rule.verdict,
-            };
-            if let Some(&nr) = table.x86_64.get(&rule.syscall) {
-                x86_64.entry(nr).or_default().push(compiled.clone());
-            }
-            if let Some(&nr) = table.i386.get(&rule.syscall) {
-                i386.entry(nr).or_default().push(compiled);
+            if let Some(nr) = table.get(arch, &rule.syscall) {
+                chains.entry(nr).or_default().push(CompiledRule {
+                    priority: rule.priority,
+                    conds: rule.conds,
+                    verdict: rule.verdict,
+                });
             }
         }
 
-        let sort_chain = |chain: &mut Vec<CompiledRule>| {
+        for chain in chains.values_mut() {
             chain.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
@@ -3480,18 +3689,47 @@ impl SeccompPolicy {
                         a_allow.cmp(&b_allow)
                     })
             });
-        };
-        for chain in x86_64.values_mut() {
-            sort_chain(chain);
-        }
-        for chain in i386.values_mut() {
-            sort_chain(chain);
         }
 
         Self {
-            x86_64,
-            i386,
+            enable: true,
+            chains,
             default_verdict,
+            any_log,
+            any_notify,
+        }
+    }
+}
+
+struct SeccompPolicy {
+    arches: BTreeMap<SeccompArch, ArchPolicy>,
+    unknown_verdict: SeccompVerdict,
+    any_log: bool,
+    any_notify: bool,
+}
+
+impl SeccompPolicy {
+    fn from_config(cfg: &SandboxConfig, table: &SyscallTable) -> Self {
+        let mut arches = BTreeMap::new();
+        let mut any_log = false;
+        let mut any_notify = false;
+        for arch in SeccompArch::ALL {
+            let ac = cfg
+                .seccomp_arch
+                .get(&arch)
+                .cloned()
+                .unwrap_or_else(|| SeccompArchConfig::defaults(arch));
+            let ap = ArchPolicy::from_arch_config(arch, &ac, table);
+            any_log |= ap.any_log;
+            any_notify |= ap.any_notify;
+            arches.insert(arch, ap);
+        }
+        Self {
+            arches,
+            unknown_verdict: SeccompVerdict::Deny {
+                notify: SeccompNotify::None,
+                action: SeccompAction::Kill,
+            },
             any_log,
             any_notify,
         }
@@ -3505,70 +3743,96 @@ impl SeccompPolicy {
         self.any_notify
     }
 
-    fn match_verdict(&self, arch: u32, nr: u32, args: [u64; 6]) -> SeccompVerdict {
-        let (map, is_64bit) = if arch == AUDIT_ARCH_X86_64 {
-            (&self.x86_64, true)
-        } else if arch == AUDIT_ARCH_I386 {
-            (&self.i386, false)
-        } else {
-            return self.default_verdict;
+    fn match_verdict(&self, audit_arch: u32, nr: u32, args: [u64; 6]) -> SeccompVerdict {
+        let Some(arch) = SeccompArch::from_audit_arch(audit_arch) else {
+            return self.unknown_verdict;
         };
-        if let Some(chain) = map.get(&nr) {
+        let Some(ap) = self.arches.get(&arch) else {
+            return self.unknown_verdict;
+        };
+        if !ap.enable {
+            return ap.default_verdict;
+        }
+        if let Some(chain) = ap.chains.get(&nr) {
+            let is_64bit = arch.is_64bit();
             for rule in chain {
                 if rule.conds.iter().all(|c| c.matches(args, is_64bit)) {
                     return rule.verdict;
                 }
             }
         }
-        self.default_verdict
+        ap.default_verdict
     }
 }
 
 fn print_seccomp_list(cfg: &SandboxConfig) {
-    let mode = if cfg.seccomp_allow.is_empty() {
-        "denylist"
-    } else {
-        "allowlist"
-    };
     safe_println!(
-        "default: notify={} action={} mode={mode} fields={}",
-        cfg.seccomp_notify.as_str(),
-        cfg.seccomp_action.as_str(),
+        "seccomp: enable={} fields={}",
+        (cfg.flags & CFG_SECCOMP) != 0,
         cfg.seccomp_fields.format_enabled().join(",")
     );
-    if cfg.seccomp_allow.is_empty() {
-        safe_println!("allow: (empty)");
-    } else {
-        safe_println!("allow ({}):", cfg.seccomp_allow.len());
-        for rule in &cfg.seccomp_allow {
-            safe_println!("  {rule}");
+    for arch in SeccompArch::ALL {
+        let Some(ac) = cfg.seccomp_arch.get(&arch) else {
+            continue;
+        };
+        let mode = if !ac.enable {
+            "blocked"
+        } else if ac.allow.is_empty() {
+            "denylist"
+        } else {
+            "allowlist"
+        };
+        safe_println!(
+            "[{}] enable={} notify={} action={} mode={mode}",
+            arch.as_str(),
+            ac.enable,
+            ac.notify.as_str(),
+            ac.action.as_str()
+        );
+        if ac.allow.is_empty() {
+            safe_println!("  allow: (empty)");
+        } else {
+            safe_println!("  allow ({}):", ac.allow.len());
+            for rule in &ac.allow {
+                safe_println!("    {rule}");
+            }
         }
-    }
-    for notify in [
-        SeccompNotify::None,
-        SeccompNotify::Log,
-        SeccompNotify::Notify,
-        SeccompNotify::NotifyLog,
-    ] {
-        for action in [
-            SeccompAction::Eperm,
-            SeccompAction::Enosys,
-            SeccompAction::Eacces,
-            SeccompAction::Einval,
-            SeccompAction::Enotsup,
-            SeccompAction::Kill,
-            SeccompAction::Trap,
+        for notify in [
+            SeccompNotify::None,
+            SeccompNotify::Log,
+            SeccompNotify::Notify,
+            SeccompNotify::NotifyLog,
         ] {
-            if let Some(list) = cfg.seccomp_deny.get(&(notify, action))
-                && !list.is_empty()
-            {
-                safe_println!("deny.{}.{}:", notify.as_str(), action.as_str());
-                for rule in list {
-                    safe_println!("  {rule}");
+            for action in [
+                SeccompAction::Eperm,
+                SeccompAction::Enosys,
+                SeccompAction::Eacces,
+                SeccompAction::Einval,
+                SeccompAction::Enotsup,
+                SeccompAction::Kill,
+                SeccompAction::Trap,
+            ] {
+                if let Some(list) = ac.deny.get(&(notify, action))
+                    && !list.is_empty()
+                {
+                    safe_println!("  deny.{}.{}:", notify.as_str(), action.as_str());
+                    for rule in list {
+                        safe_println!("    {rule}");
+                    }
                 }
             }
         }
     }
+}
+
+fn format_seccomp_json_list(items: &[String], indent: &str) -> String {
+    let mut buf = String::from("[\n");
+    for (idx, item) in items.iter().enumerate() {
+        let comma = if idx + 1 < items.len() { "," } else { "" };
+        let _ = writeln!(buf, "{indent}  \"{item}\"{comma}");
+    }
+    let _ = write!(buf, "{indent}]");
+    buf
 }
 
 fn resolve_seccomp_policy(
@@ -3577,46 +3841,63 @@ fn resolve_seccomp_policy(
     runtime: &Path,
 ) -> SeccompPolicy {
     if (cfg.flags & CFG_EDIT_SECCOMP) != 0 {
-        let mut json_buf = String::from("[\n");
-        for (idx, item) in cfg.seccomp_allow.iter().enumerate() {
-            let comma = if idx + 1 < cfg.seccomp_allow.len() {
-                ","
-            } else {
-                ""
-            };
-            let _ = writeln!(json_buf, "  \"{item}\"{comma}");
-        }
-        json_buf.push_str("]\n");
+        let json_buf = if let Some(arch) = cfg.cli_seccomp_arch {
+            let list = cfg
+                .seccomp_arch
+                .get(&arch)
+                .map_or(&[][..], |ac| ac.allow.as_slice());
+            format!("{}\n", format_seccomp_json_list(list, ""))
+        } else {
+            let mut obj = String::from("{\n");
+            for (idx, arch) in SeccompArch::ALL.iter().enumerate() {
+                let list = cfg
+                    .seccomp_arch
+                    .get(arch)
+                    .map_or(&[][..], |ac| ac.allow.as_slice());
+                let comma = if idx + 1 < SeccompArch::ALL.len() {
+                    ","
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    obj,
+                    "  \"{}\": {}{comma}",
+                    arch.as_str(),
+                    format_seccomp_json_list(list, "  ")
+                );
+            }
+            obj.push_str("}\n");
+            obj
+        };
 
         let edit_path = runtime.join("seccomp-edit.json");
         if let Err(e) = fs::write(&edit_path, json_buf) {
             fail_exit(&format!("failed to write '{}': {e}", edit_path.display()));
         }
         run_user_editor(&edit_path);
-        cfg.seccomp_allow = load_seccomp_file_list(&edit_path);
-    }
-
-    let mut rules = Vec::with_capacity(cfg.seccomp_allow.len() + 16);
-    for raw in &cfg.seccomp_allow {
-        rules.push(parse_seccomp_rule(raw, SeccompVerdict::Allow, table));
-    }
-    for (&(notify, action), list) in &cfg.seccomp_deny {
-        for raw in list {
-            rules.push(parse_seccomp_rule(
-                raw,
-                SeccompVerdict::Deny { notify, action },
-                table,
-            ));
+        match load_seccomp_file(&edit_path) {
+            LoadedSeccompFile::List(list) => {
+                if let Some(arch) = cfg.cli_seccomp_arch {
+                    if let Some(ac) = cfg.seccomp_arch.get_mut(&arch) {
+                        ac.allow = list;
+                    }
+                } else {
+                    for ac in cfg.seccomp_arch.values_mut() {
+                        ac.allow.clone_from(&list);
+                    }
+                }
+            }
+            LoadedSeccompFile::PerArch(map) => {
+                for (arch, list) in map {
+                    if let Some(ac) = cfg.seccomp_arch.get_mut(&arch) {
+                        ac.allow = list;
+                    }
+                }
+            }
         }
     }
 
-    let policy = SeccompPolicy::from_rules(
-        &rules,
-        cfg.seccomp_allow.is_empty(),
-        cfg.seccomp_notify,
-        cfg.seccomp_action,
-        table,
-    );
+    let policy = SeccompPolicy::from_config(cfg, table);
 
     if (cfg.flags & CFG_SECCOMP_LIST) != 0 {
         print_seccomp_list(cfg);
@@ -3625,7 +3906,19 @@ fn resolve_seccomp_policy(
         }
     }
     if (cfg.flags & CFG_EDIT_SECCOMP) != 0 && cfg.command.is_empty() {
-        safe_println!("{}", cfg.seccomp_allow.join(","));
+        if let Some(arch) = cfg.cli_seccomp_arch {
+            let list = cfg
+                .seccomp_arch
+                .get(&arch)
+                .map_or(&[][..], |ac| ac.allow.as_slice());
+            safe_println!("{}", list.join(","));
+        } else {
+            for arch in SeccompArch::ALL {
+                if let Some(ac) = cfg.seccomp_arch.get(&arch) {
+                    safe_println!("{}: {}", arch.as_str(), ac.allow.join(","));
+                }
+            }
+        }
         exit(0);
     }
 
@@ -3637,13 +3930,13 @@ fn rule_allows_userns(raw: &str) -> bool {
     name == "unshare" || ((name == "clone" || name == "clone3") && !raw.contains("!&0x7e020080"))
 }
 
-fn seccomp_allows_userns(cfg: &SandboxConfig) -> bool {
-    if (cfg.flags & CFG_SECCOMP) == 0 {
-        return true;
+fn arch_allows_userns(ac: &SeccompArchConfig) -> bool {
+    if !ac.enable {
+        return false;
     }
-    if cfg.seccomp_allow.is_empty() {
+    if ac.allow.is_empty() {
         let blocked_in = |notify: SeccompNotify, action: SeccompAction, needle: &str| {
-            cfg.seccomp_deny
+            ac.deny
                 .get(&(notify, action))
                 .is_some_and(|rules| rules.iter().any(|r| rule_syscall_name(r) == needle))
         };
@@ -3667,7 +3960,14 @@ fn seccomp_allows_userns(cfg: &SandboxConfig) -> bool {
         });
         return !blocked_unshare;
     }
-    cfg.seccomp_allow.iter().any(|r| rule_allows_userns(r))
+    ac.allow.iter().any(|r| rule_allows_userns(r))
+}
+
+fn seccomp_allows_userns(cfg: &SandboxConfig) -> bool {
+    if (cfg.flags & CFG_SECCOMP) == 0 {
+        return true;
+    }
+    cfg.seccomp_arch.values().any(arch_allows_userns)
 }
 
 fn split_u64_words(val: u64) -> (u32, u32) {
@@ -3914,26 +4214,45 @@ fn compile_arch_filter(
 }
 
 fn compile_seccomp_bpf(policy: &SeccompPolicy) -> Vec<u8> {
-    let default_ret = policy.default_verdict.bpf_ret();
+    let mut blocks: Vec<(SeccompArch, Vec<SockFilter>)> =
+        Vec::with_capacity(SeccompArch::ALL.len());
+    for arch in SeccompArch::ALL {
+        let Some(ap) = policy.arches.get(&arch) else {
+            continue;
+        };
+        let mut arch_insns = Vec::new();
+        if ap.enable {
+            compile_arch_filter(
+                &mut arch_insns,
+                &ap.chains,
+                ap.default_verdict.bpf_ret(),
+                arch.is_64bit(),
+            );
+        } else {
+            arch_insns.push(bpf_stmt(BPF_RET | BPF_K, ap.default_verdict.bpf_ret()));
+        }
+        blocks.push((arch, arch_insns));
+    }
 
-    let mut x64_insns = Vec::new();
-    compile_arch_filter(&mut x64_insns, &policy.x86_64, default_ret, true);
+    let header_len = 2 + blocks.len() * 2;
+    let body_len: usize = blocks.iter().map(|(_, b)| b.len()).sum();
+    let mut insns = Vec::with_capacity(header_len + body_len);
 
-    let mut i386_insns = Vec::new();
-    compile_arch_filter(&mut i386_insns, &policy.i386, default_ret, false);
-
-    let x64_skip = u32::try_from(x64_insns.len())
-        .unwrap_or_else(|_| fail_exit("seccomp BPF program too large"));
-
-    let mut insns = Vec::with_capacity(5 + x64_insns.len() + i386_insns.len());
     insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 4));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 3, 0));
-    insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 1, 0));
-    insns.push(bpf_stmt(BPF_RET | BPF_K, default_ret));
-    insns.push(bpf_stmt(BPF_JMP | BPF_JA, x64_skip));
+    let mut offset = 0usize;
+    for (idx, (arch, block)) in blocks.iter().enumerate() {
+        let remaining_after_ja = (blocks.len() - idx - 1) * 2 + 1;
+        let skip = u32::try_from(remaining_after_ja + offset)
+            .unwrap_or_else(|_| fail_exit("seccomp BPF program too large"));
+        insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch(), 0, 1));
+        insns.push(bpf_stmt(BPF_JMP | BPF_JA, skip));
+        offset += block.len();
+    }
+    insns.push(bpf_stmt(BPF_RET | BPF_K, policy.unknown_verdict.bpf_ret()));
 
-    insns.extend_from_slice(&x64_insns);
-    insns.extend_from_slice(&i386_insns);
+    for (_, block) in blocks {
+        insns.extend_from_slice(&block);
+    }
 
     if insns.len() > 4096 {
         fail_exit("compiled seccomp BPF exceeds 4096 instructions");
@@ -4899,7 +5218,8 @@ fn print_help_and_exit() -> ! {
         "  --pasta-arg <ARG>                 Extra argument passed to pasta\n",
         "  --bridge <SPEC>                   TCP bridge rule (from|to:[addr:]ports)\n",
         "  --vpnify                          Wrap sandbox execution inside vpnify\n",
-        "  --seccomp / --no-seccomp          Enable/disable seccomp syscall filter\n",
+        "  --seccomp-arch <ARCH>             Target arch for following seccomp flags: x86_64 | x86 | all\n",
+        "  --seccomp / --no-seccomp          Enable/disable seccomp (master or active --seccomp-arch; disabling an arch blocks all its syscalls)\n",
         "  --seccomp-action <ACT>            Default action: eperm | enosys | eacces | einval | enotsup | kill | trap\n",
         "  --seccomp-notify <MODE>           Default notify: notify | log | notify_log | none\n",
         "  --seccomp-notify-urgency <LVL>    Seccomp notify urgency: low | normal | critical\n",
@@ -4911,10 +5231,10 @@ fn print_help_and_exit() -> ! {
         "  --seccomp-block <RULES>           Block syscalls or add default deny rules\n",
         "  --seccomp-deny <N:A:RULES>        Add deny rules for notify:action:rules\n",
         "  --seccomp-clear                   Clear seccomp allow list before subsequent allow/file\n",
-        "  --seccomp-file <PATH>             Custom allowed syscalls file (JSON array or lines)\n",
+        "  --seccomp-file <PATH>             Custom allowed syscalls file (JSON array/object or lines)\n",
         "  --syscalls-file <PATH>            Custom syscall number table JSON\n",
         "  --wayland-protocols-file <PATH>   Custom Wayland protocol signature table JSON\n",
-        "  --seccomp-list                    Print effective seccomp rules and policy\n",
+        "  --seccomp-list                    Print effective per-arch seccomp rules and policy\n",
         "  --edit-seccomp                    Edit allowed syscalls in $EDITOR\n",
         "  --gpu / --no-gpu                  Toggle GPU acceleration\n",
         "  --gamepad / --no-gamepad          Toggle gamepad/controller access\n",
@@ -6060,12 +6380,10 @@ impl SandboxConfig {
             gdbus_bin: parent.gdbus_bin.clone(),
             syscalls_file: parent.syscalls_file.clone(),
             wayland_protocols_file: parent.wayland_protocols_file.clone(),
-            seccomp_action: parent.seccomp_action,
-            seccomp_notify: parent.seccomp_notify,
             seccomp_notify_settings: parent.seccomp_notify_settings.clone(),
             seccomp_fields: parent.seccomp_fields,
-            seccomp_allow: Vec::new(),
-            seccomp_deny: BTreeMap::new(),
+            seccomp_arch: default_seccomp_arches(),
+            cli_seccomp_arch: None,
             seccomp_cli_ops: Vec::new(),
             pasta_args: Vec::new(),
             pasta_dns: String::new(),
@@ -12582,5 +12900,118 @@ mod tests {
             expand_env_path("/prefix:${SB_TEST_UNSET_VAR:-/a:/b}:$1:$$"),
             "/prefix:/a:/b:$1:$$"
         );
+    }
+
+    #[test]
+    fn test_per_arch_seccomp_policy_and_cli() {
+        let def_cfg = SandboxConfig::from_optional_json(None);
+        assert!(def_cfg.seccomp_arch[&SeccompArch::X86_64].enable);
+        assert!(!def_cfg.seccomp_arch[&SeccompArch::X86].enable);
+
+        let Ok(parsed) = parse_json(
+            r#"{
+                "seccomp": {
+                    "enable": true,
+                    "arch": {
+                        "x86_64": {
+                            "enable": true,
+                            "action": "eperm",
+                            "notify": "notify",
+                            "allow": ["read"]
+                        },
+                        "x86": {
+                            "enable": false,
+                            "action": "kill",
+                            "notify": "none",
+                            "allow": ["read"]
+                        }
+                    }
+                }
+            }"#,
+        ) else {
+            panic!("valid json");
+        };
+        let mut cfg = SandboxConfig::from_optional_json(Some(&parsed));
+        assert!((cfg.flags & CFG_SECCOMP) != 0);
+
+        let mut arches = BTreeMap::new();
+        let mut x64_by_name = HashMap::new();
+        x64_by_name.insert("read".into(), 0u32);
+        x64_by_name.insert("write".into(), 1u32);
+        let mut x64_by_nr = HashMap::new();
+        x64_by_nr.insert(0u32, "read".into());
+        x64_by_nr.insert(1u32, "write".into());
+        arches.insert(
+            SeccompArch::X86_64,
+            ArchSyscallTable {
+                by_name: x64_by_name,
+                by_nr: x64_by_nr,
+            },
+        );
+
+        let mut x86_by_name = HashMap::new();
+        x86_by_name.insert("read".into(), 3u32);
+        x86_by_name.insert("write".into(), 4u32);
+        let mut x86_by_nr = HashMap::new();
+        x86_by_nr.insert(3u32, "read".into());
+        x86_by_nr.insert(4u32, "write".into());
+        arches.insert(
+            SeccompArch::X86,
+            ArchSyscallTable {
+                by_name: x86_by_name,
+                by_nr: x86_by_nr,
+            },
+        );
+        let table = SyscallTable { arches };
+
+        let policy = SeccompPolicy::from_config(&cfg, &table);
+        assert_eq!(
+            policy.match_verdict(AUDIT_ARCH_X86_64, 0, [0; 6]),
+            SeccompVerdict::Allow
+        );
+        assert_eq!(
+            policy.match_verdict(AUDIT_ARCH_X86_64, 1, [0; 6]),
+            SeccompVerdict::Deny {
+                notify: SeccompNotify::Notify,
+                action: SeccompAction::Eperm,
+            }
+        );
+        // Disabling an arch blocks all syscalls on that arch using its configured verdict.
+        assert_eq!(
+            policy.match_verdict(AUDIT_ARCH_I386, 3, [0; 6]),
+            SeccompVerdict::Deny {
+                notify: SeccompNotify::None,
+                action: SeccompAction::Kill,
+            }
+        );
+
+        let bpf = compile_seccomp_bpf(&policy);
+        assert!(!bpf.is_empty() && bpf.len().is_multiple_of(8));
+
+        // Verify CLI --seccomp-arch scoping.
+        let args: Vec<String> = [
+            "--seccomp-arch",
+            "x86",
+            "--seccomp",
+            "--seccomp-arch",
+            "x86_64",
+            "--no-seccomp",
+            "--seccomp-arch",
+            "all",
+            "--seccomp-allow",
+            "write",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut idx = 0usize;
+        while idx < args.len() {
+            assert!(parse_seccomp_arg(&mut cfg, &args, &mut idx));
+        }
+        assert!((cfg.flags & CFG_SECCOMP) != 0);
+        assert!(cfg.seccomp_arch[&SeccompArch::X86].enable);
+        assert!(!cfg.seccomp_arch[&SeccompArch::X86_64].enable);
+        assert_eq!(cfg.seccomp_cli_ops.len(), 1);
+        assert_eq!(cfg.seccomp_cli_ops[0].arch, None);
     }
 }
