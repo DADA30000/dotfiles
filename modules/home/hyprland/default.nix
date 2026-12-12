@@ -1144,6 +1144,7 @@ in
                   "session"
                   "clock"
                   "workspaces"
+                  "privacy"
                   "notifications"
                   "vpn"
                   "tray"
@@ -1168,7 +1169,6 @@ in
               {
                 id = "right";
                 members = [
-                  "privacy"
                   "input_volume"
                   "volume"
                   "bluetooth"
