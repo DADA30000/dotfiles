@@ -201,7 +201,6 @@ in
         vim-suda
         pkgs.vimPlugins.conform-nvim
         pkgs.vimPlugins.auto-save-nvim
-        pkgs.vimPlugins.netrw-nvim
         pkgs.vimPlugins.nvim-dap
         pkgs.vimPlugins.nvim-dap-ui
         pkgs.vimPlugins.nvim-dap-virtual-text

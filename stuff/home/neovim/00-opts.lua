@@ -1,3 +1,7 @@
+-- Disable built-in netrw in favor of Neovim 0.13 built-in dir.lua
+vim.g.loaded_netrw = 1
+vim.g.loaded_netrwPlugin = 1
+
 -- ============================================================================
 -- CENTRAL CONFIGURATION OPTIONS
 -- ============================================================================

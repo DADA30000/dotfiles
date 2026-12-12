@@ -1,6 +1,5 @@
 -- === THEME & NATIVE HIGHLIGHTS ===
 vim.g.onedark_config = { style = _G.OPTS.editor.onedark_style }
-vim.g.netrw_keepdir = 0
 vim.cmd("colorscheme " .. _G.OPTS.editor.colorscheme)
 
 -- Pure Lua highlights replacing legacy vimscript highlight commands
@@ -185,6 +184,9 @@ _G.GetWindowTitle = function()
 			return cmd:match("^([^%s]+)") or cmd
 		end
 		return "term"
+	elseif vim.bo[bufnr].filetype == "directory" then
+		local clean = bufname:gsub("/+$", "")
+		return clean == "" and "/" or (vim.fn.fnamemodify(clean, ":t") .. "/")
 	elseif bufname == "" then
 		return "[No Name]"
 	else
@@ -225,6 +227,9 @@ _G.MyTabLine = function()
 			else
 				tabname = " term"
 			end
+		elseif bufnr and vim.bo[bufnr].filetype == "directory" then
+			local clean = bufname:gsub("/+$", "")
+			tabname = clean == "" and "/" or (vim.fn.fnamemodify(clean, ":t") .. "/")
 		elseif bufname == "" then
 			tabname = "[No Name]"
 		else
