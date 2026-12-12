@@ -35,11 +35,11 @@ let
     nativeBuildInputs = [ pkgs.pkg-config ];
     dontUnpack = true;
     buildInputs = [
-      config.wayland.windowManager.hyprland.package
+      config.wayland.windowManager.hyprland.finalPackage
     ]
-    ++ config.wayland.windowManager.hyprland.package.buildInputs;
+    ++ config.wayland.windowManager.hyprland.finalPackage.buildInputs;
     buildPhase = ''
-      export PKG_CONFIG_PATH="${config.wayland.windowManager.hyprland.package.dev}/share/pkgconfig:$PKG_CONFIG_PATH"
+      export PKG_CONFIG_PATH="${config.wayland.windowManager.hyprland.finalPackage.dev}/share/pkgconfig:$PKG_CONFIG_PATH"
       $CXX -shared -fPIC --no-gnu-unique -std=c++23 \
         $(pkg-config --cflags hyprland) \
         ${../../../stuff/home/hyprland/hypr-session-lock-blur.cpp} -o libhypr-session-lock-blur.so
@@ -93,6 +93,7 @@ in
     };
     wayland.windowManager.hyprland = {
       enable = true;
+      package = pkgs.hyprland.override { enableXWayland = false; };
       systemd.enable = false;
       xwayland.enable = false;
       configType = "lua";
@@ -690,7 +691,7 @@ in
               mode = "allow";
             }
             {
-              binary = lib.escapeRegex "${config.wayland.windowManager.hyprland.portalPackage}/libexec/.xdg-desktop-portal-hyprland-wrapped";
+              binary = lib.escapeRegex "${config.wayland.windowManager.hyprland.finalPortalPackage}/libexec/.xdg-desktop-portal-hyprland-wrapped";
               type = "screencopy";
               mode = "allow";
             }
