@@ -151,6 +151,10 @@ in
       enable = true;
       powerOnBoot = false;
       input.General.ClassicBondedOnly = false;
+      settings.General = {
+        PairableTimeout = 0;
+        Privacy = "device";
+      };
     };
 
   };
@@ -308,6 +312,7 @@ in
       "workqueue.power_efficient=Y"
       "drm.panic_screen=qr_code"
       "zfs.spa_slop_shift=8"
+      "cfg80211.ieee80211_regdom=CR"
     ];
 
     bootspec.writer = ''

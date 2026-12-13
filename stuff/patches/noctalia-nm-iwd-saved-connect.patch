@@ -1,0 +1,101 @@
+diff --git a/src/dbus/network/network_manager_service.cpp b/src/dbus/network/network_manager_service.cpp
+index 1cbda0d..3514399 100644
+--- a/src/dbus/network/network_manager_service.cpp
++++ b/src/dbus/network/network_manager_service.cpp
+@@ -516,6 +516,18 @@ bool NetworkManagerService::activateAccessPoint(const AccessPointInfo& ap) {
+               return;
+             }
+             if (err.has_value()) {
++              if (err->getName() != sdbus::Error::Name{"org.freedesktop.NetworkManager.PermissionDenied"}) {
++                if (const auto saved = m_savedWifi.find(ap.ssid);
++                    saved != m_savedWifi.end() && !saved->second.paths.empty()) {
++                  kLog.debug(
++                      "ActivateConnection(/) failed for ssid={}: {}; retrying saved profile path(s)", ap.ssid,
++                      err->what()
++                  );
++                  auto candidates = std::make_shared<std::vector<std::string>>(saved->second.paths);
++                  tryActivateSavedAccessPoint(ap, candidates, 0, connectRequestErrorBody(*err));
++                  return;
++                }
++              }
+               kLog.debug("ActivateConnection(/) failed for ssid={}: {}; trying AddAndActivate", ap.ssid, err->what());
+               if (!ap.requiresCredentials()) {
+                 addAndActivateAccessPoint(ap, std::nullopt);
+@@ -544,6 +556,62 @@ bool NetworkManagerService::activateAccessPoint(const AccessPointInfo& ap) {
+   return addAndActivateAccessPoint(ap, std::nullopt);
+ }
+ 
++void NetworkManagerService::tryActivateSavedAccessPoint(
++    const AccessPointInfo& ap, const std::shared_ptr<std::vector<std::string>>& candidates, std::size_t index,
++    std::string lastErrorBody
++) {
++  if (!available() || index >= candidates->size()) {
++    kLog.debug("ActivateConnection(saved) failed for all {} profile(s) for ssid={}", candidates->size(), ap.ssid);
++    if (!ap.requiresCredentials()) {
++      addAndActivateAccessPoint(ap, std::nullopt);
++    } else {
++      notifyConnectFailed(ap.ssid, std::move(lastErrorBody));
++      m_emitOnNextRefresh = true;
++      refresh();
++    }
++    return;
++  }
++
++  const std::string connectionPath = (*candidates)[index];
++  const std::weak_ptr<int> lifetimeToken = m_lifetimeToken;
++  try {
++    // Pass the saved connection path explicitly so NetworkManager bypasses
++    // nm_device_get_best_connection() (which fails with "no connections
++    // available for activation" while NMDeviceIwd is mid-scan).
++    m_nm->callMethodAsync("ActivateConnection")
++        .onInterface(kNmInterface)
++        .withArguments(
++            sdbus::ObjectPath{connectionPath}, sdbus::ObjectPath{ap.devicePath}, sdbus::ObjectPath{ap.path}
++        )
++        .uponReplyInvoke([this, lifetimeToken, ap, candidates, index, connectionPath](
++                             std::optional<sdbus::Error> err, const sdbus::ObjectPath& activePath
++                         ) {
++          if (lifetimeToken.expired()) {
++            return;
++          }
++          if (err.has_value()) {
++            kLog.debug("ActivateConnection(saved) failed ssid={} path={}: {}", ap.ssid, connectionPath, err->what());
++            if (err->getName() == sdbus::Error::Name{"org.freedesktop.NetworkManager.PermissionDenied"}) {
++              notifyConnectFailed(ap.ssid, connectRequestErrorBody(*err));
++              m_emitOnNextRefresh = true;
++              refresh();
++              return;
++            }
++            tryActivateSavedAccessPoint(ap, candidates, index + 1, connectRequestErrorBody(*err));
++            return;
++          }
++          kLog.info("activating ap ssid={} path={} active={}", ap.ssid, connectionPath, std::string(activePath));
++          // The saved profile is not ours to persist or delete; watch only to report failure.
++          watchPendingAccessPointActivation(ap.ssid, ap.devicePath, std::string(), activePath);
++          m_emitOnNextRefresh = true;
++          refresh();
++        });
++  } catch (const sdbus::Error& e) {
++    kLog.debug("ActivateConnection(saved) dispatch failed ssid={} path={}: {}", ap.ssid, connectionPath, e.what());
++    tryActivateSavedAccessPoint(ap, candidates, index + 1, connectRequestErrorBody(e));
++  }
++}
++
+ bool NetworkManagerService::activateAccessPoint(const AccessPointInfo& ap, const std::string& psk) {
+   if (ap.devicePath.empty() || ap.path.empty()) {
+     return false;
+diff --git a/src/dbus/network/network_manager_service.h b/src/dbus/network/network_manager_service.h
+index 475e214..1246149 100644
+--- a/src/dbus/network/network_manager_service.h
++++ b/src/dbus/network/network_manager_service.h
+@@ -128,6 +128,10 @@ private:
+   void collectWifiDevices(
+       const std::function<void(std::vector<std::string> devicePaths, std::int64_t lastScanBaseline)>& done
+   );
++  void tryActivateSavedAccessPoint(
++      const AccessPointInfo& ap, const std::shared_ptr<std::vector<std::string>>& candidates, std::size_t index,
++      std::string lastErrorBody
++  );
+   void tryActivateWiredConnection(const std::shared_ptr<std::vector<std::string>>& candidates, std::size_t index);
+   void tryActivateCellularConnection(const std::shared_ptr<std::vector<std::string>>& candidates, std::size_t index);
+   // Shared deactivate-by-profile-paths machinery used by the VPN and cellular
