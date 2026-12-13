@@ -271,8 +271,9 @@ nav[class*="guilds_"] {
 .container__133bf > .container__9293f,
 .container_f391e3 > .container__9293f,
 .container__01ae2 > .container__9293f,
-[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"]:not(:has(> [class*="chat_"])),
 [class*="chatLayerWrapper_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"] > [class*="themed_"][class*="container_"],
 .container_fb64c9 > .container__9293f,
 .homeWrapper__0920e > .container__9293f,
 [class*="homeWrapper_"] > [class*="themed_"][class*="container_"],
@@ -306,6 +307,8 @@ nav[class*="guilds_"] {
 [class*="content_"] > [class*="container_"]:has(> [class*="membersWrap_"]):hover,
 [class*="content_"] > [class*="membersWrap_"]:hover,
 [class*="content_"] > [class*="scrollerBase_"]:has(.vc-shc-container):hover,
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])):hover,
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"] > [class*="chat_"]:hover,
 [class*="peopleColumn_"]:hover,
 [class*="nowPlayingColumn_"]:hover,
 [class*="guildsNav_"]:hover {
@@ -399,8 +402,9 @@ nav[class*="container_"],
 .subtitleContainer_f75fb0,
 [class*="subtitleContainer_"],
 [class*="page_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
-[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"]:not(:has(> [class*="chat_"])),
 [class*="chatLayerWrapper_"] > [class*="container_"] > [class*="themed_"][class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"] > [class*="themed_"][class*="container_"],
 [class*="homeWrapper_"] > [class*="themed_"][class*="container_"] {
   margin-bottom: var(--gap) !important;
 }
@@ -409,6 +413,8 @@ nav[class*="container_"],
 [class*="subtitleContainer_"] > [class*="title_"][class*="container_"] {
   border: none !important;
   background: transparent !important;
+  height: calc(var(--custom-channel-header-height, 48px) - var(--border-thickness) * 2) !important;
+  min-height: 0 !important;
 }
 
 .chatContent_f75fb0,
@@ -625,6 +631,10 @@ div[style*="min-width"]:has(+ [class*="chatLayerWrapper_"][class*="connectedLeft
   inset-inline-start: calc(var(--chat-resize-handle-width) * -1) !important;
 }
 
+[class*="page_"] > div:has(> [class*="chatLayerWrapper_"]) {
+  position: relative !important;
+}
+
 [class*="page_"] > [class*="chatLayerWrapper_"] {
   inset-inline-end: var(--gap) !important;
   height: calc(100% - var(--gap)) !important;
@@ -634,20 +644,27 @@ div[style*="min-width"]:has(+ [class*="chatLayerWrapper_"][class*="connectedLeft
 [class*="container__01ae2"],
 .chatLayerWrapper__01ae2,
 [class*="chatLayerWrapper_"],
-[class*="chatLayerWrapper_"] > [class*="container_"] {
+[class*="chatLayerWrapper_"] > [class*="container_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"]:has(> [class*="chat_"]) {
   background: transparent !important;
   border: none !important;
+  border-radius: 0 !important;
 }
 
 .container__01ae2 > .chat_f75fb0,
 .container__01ae2 [class*="chat_"],
-[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])) {
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])),
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"] > [class*="chat_"] {
   background: var(--magic-glass-panel) !important;
   border-radius: var(--panel-radius) !important;
   border: var(--border-thickness) solid var(--magic-glass-border) !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+  transition: border-color 0.2s ease;
 }
 
-[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])) [class*="chatContent_"] {
+[class*="chatLayerWrapper_"] > [class*="container_"] > [class*="chat_"]:not(:has(> [class*="subtitleContainer_"])) [class*="chatContent_"],
+[class*="chatLayerWrapper_"] > [class*="container_"] > section[class*="container_"] > [class*="chat_"] [class*="chatContent_"] {
   background: transparent !important;
   border: none !important;
   border-radius: 0 !important;

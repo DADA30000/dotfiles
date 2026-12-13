@@ -271,25 +271,67 @@ end
 local function apply_decorations(buf, dir, banner_cnt, qh_lnum, entries)
 	api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 
-	-- Banner highlights
+	-- Banner highlights (matches netrw syntax: Comment base, subtle value/quick-help accents)
+	local function hl_span(row, col, end_col, group)
+		if end_col > col then
+			api.nvim_buf_set_extmark(buf, ns, row, col, {
+				end_col = end_col,
+				hl_group = group,
+				priority = 110,
+			})
+		end
+	end
+
 	if banner_cnt > 0 then
 		for i = 0, banner_cnt - 1 do
 			local line = api.nvim_buf_get_lines(buf, i, i + 1, false)[1] or ""
-			local hl = "Comment"
-			if i == 1 then
-				hl = "Title"
-			elseif i == 2 then
-				hl = "Directory"
-			elseif qh_lnum and (i + 1) == qh_lnum then
-				hl = "Special"
-			elseif line:find("Copy/Move Tgt:", 1, true) or line:find("Hiding:", 1, true) or line:find("Showing:", 1, true) then
-				hl = "Identifier"
+			if qh_lnum and (i + 1) == qh_lnum then
+				local body_start = line:match('^"%s+Quick Help:%s+()')
+				if body_start then
+					hl_span(i, 0, body_start - 1, "Comment")
+					local pos = body_start
+					while pos <= #line do
+						local next_nonspace = line:match("%s*()", pos)
+						pos = next_nonspace or (#line + 1)
+						if pos > #line then
+							break
+						end
+						if line:sub(pos, pos) == "(" then
+							local ts, te = line:find("^%b()", pos)
+							if ts then
+								hl_span(i, ts - 1, te, "Number")
+								pos = te + 1
+							else
+								pos = pos + 1
+							end
+						else
+							local ks, ke = line:find("^[^%s:]+", pos)
+							if ks and line:sub(ke + 1, ke + 1) == ":" then
+								hl_span(i, ks - 1, ke, "Function")
+								hl_span(i, ke, ke + 1, "Delimiter")
+								local next_sep = line:find("  ", ke + 2, true)
+								pos = next_sep and (next_sep + 2) or (#line + 1)
+							else
+								local _, we = line:find("^%S+", pos)
+								pos = we and (we + 1) or (#line + 1)
+							end
+						end
+					end
+				else
+					hl_span(i, 0, #line, "Comment")
+				end
+			else
+				local val_start = line:match('^"%s+Sorted by%s+()')
+					or line:match('^"%s+Copy/Move Tgt:%s+()')
+					or line:match('^"%s+Hiding:%s+()')
+					or line:match('^"%s+Showing:%s+()')
+				if val_start then
+					hl_span(i, 0, val_start - 1, "Comment")
+					hl_span(i, val_start - 1, #line, "Statement")
+				else
+					hl_span(i, 0, #line, "Comment")
+				end
 			end
-			api.nvim_buf_set_extmark(buf, ns, i, 0, {
-				end_col = #line,
-				hl_group = hl,
-				priority = 110,
-			})
 		end
 	end
 
@@ -414,7 +456,6 @@ api.nvim_create_autocmd("User", {
 		if state.show_banner then
 			local sort_label = state.sort_by .. (state.sort_reverse and " reversed" or "")
 			out[#out + 1] = '" ============================================================================'
-			out[#out + 1] = '" Directory Listing'
 			out[#out + 1] = '"   ' .. dir
 			out[#out + 1] = '"   Sorted by      ' .. sort_label
 			if state.target_dir then
