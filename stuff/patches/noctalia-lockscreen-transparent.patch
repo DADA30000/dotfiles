@@ -1,8 +1,8 @@
 diff --git a/src/config/config_types.h b/src/config/config_types.h
-index 0c97f04..6c6c9f5 100644
+index 38d9c27..c662642 100644
 --- a/src/config/config_types.h
 +++ b/src/config/config_types.h
-@@ -625,6 +625,8 @@ struct LockscreenConfig {
+@@ -621,6 +621,8 @@ struct LockscreenConfig {
    bool fingerprint = true;
    bool allowEmptyPassword = false;
    bool blurredDesktop = false;
@@ -24,11 +24,102 @@ index 85bb74b..80acb30 100644
          enumArrayField(
              &LockscreenConfig::transitions, "transition", kLockscreenTransitions, std::optional<LockscreenTransition>{}
          ),
+diff --git a/src/shell/desktop/desktop_widget_layout.h b/src/shell/desktop/desktop_widget_layout.h
+index fd60fb0..8cbe18d 100644
+--- a/src/shell/desktop/desktop_widget_layout.h
++++ b/src/shell/desktop/desktop_widget_layout.h
+@@ -7,10 +7,13 @@
+ #include <algorithm>
+ #include <span>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ namespace desktop_widgets {
+ 
++  inline bool isWildcardOutput(std::string_view selector) noexcept { return selector == "*"; }
++
+   inline float widgetContentScale(float baseUiScale) { return std::max(0.01F, baseUiScale); }
+ 
+   inline void widgetNodeScale(const DesktopWidgetState& state, float& outScaleX, float& outScaleY) {
+@@ -87,11 +90,28 @@ namespace desktop_widgets {
+     return static_cast<float>(std::max(1, output.effectiveLogicalHeight()));
+   }
+ 
++  inline DesktopWidgetState projectStateToOutput(const DesktopWidgetState& state, const WaylandOutput& output) {
++    DesktopWidgetState projected = state;
++    const float width = outputLogicalWidth(output);
++    const float height = outputLogicalHeight(output);
++    if (projected.placementWidth > 0.0F && projected.placementHeight > 0.0F) {
++      projected.cx *= width / projected.placementWidth;
++      projected.cy *= height / projected.placementHeight;
++    }
++    projected.placementWidth = width;
++    projected.placementHeight = height;
++    projected.outputName = outputKey(output);
++    return projected;
++  }
++
+   class PlacementMapper {
+   public:
+     bool remapForOutputChange(std::span<const WaylandOutput> outputs, std::vector<DesktopWidgetState>& widgets) const {
+       bool changed = false;
+       for (auto& widget : widgets) {
++        if (isWildcardOutput(widget.outputName)) {
++          continue;
++        }
+         const WaylandOutput* output = selectOutput(outputs, widget.outputName).output;
+         if (output == nullptr) {
+           continue;
+@@ -122,6 +142,9 @@ namespace desktop_widgets {
+     void
+     rebaseForCurrentOutputs(std::span<const WaylandOutput> outputs, std::vector<DesktopWidgetState>& widgets) const {
+       for (auto& widget : widgets) {
++        if (isWildcardOutput(widget.outputName)) {
++          continue;
++        }
+         const WaylandOutput* output = selectOutput(outputs, widget.outputName).output;
+         if (output == nullptr) {
+           continue;
+@@ -138,6 +161,18 @@ namespace desktop_widgets {
+   // kDesktopWidgetMinVisibleFraction of the widget's rotated AABB remains on screen. The caller
+   // passes the widget's current box size as intrinsicWidth/intrinsicHeight, so no extra scale
+   // multiplier is applied here.
++  inline const WaylandOutput* clampStateToOutput(
++      const WaylandOutput& output, DesktopWidgetState& state, float intrinsicWidth, float intrinsicHeight
++  ) {
++    const WidgetTransformClampResult clamped = clampWidgetCenterToOutput(
++        state.cx, state.cy, intrinsicWidth, intrinsicHeight, 1.0F, state.rotationRad, outputLogicalWidth(output),
++        outputLogicalHeight(output), kDesktopWidgetMinVisibleFraction
++    );
++    state.cx = clamped.cx;
++    state.cy = clamped.cy;
++    return &output;
++  }
++
+   inline const WaylandOutput* clampStateToOutput(
+       std::span<const WaylandOutput> outputs, DesktopWidgetState& state, float intrinsicWidth, float intrinsicHeight
+   ) {
+@@ -145,13 +180,7 @@ namespace desktop_widgets {
+     if (output == nullptr) {
+       return nullptr;
+     }
+-    const WidgetTransformClampResult clamped = clampWidgetCenterToOutput(
+-        state.cx, state.cy, intrinsicWidth, intrinsicHeight, 1.0F, state.rotationRad, outputLogicalWidth(*output),
+-        outputLogicalHeight(*output), kDesktopWidgetMinVisibleFraction
+-    );
+-    state.cx = clamped.cx;
+-    state.cy = clamped.cy;
+-    return output;
++    return clampStateToOutput(*output, state, intrinsicWidth, intrinsicHeight);
+   }
+ 
+   inline const WaylandOutput* clampStateToOutput(
 diff --git a/src/shell/lockscreen/lock_screen.cpp b/src/shell/lockscreen/lock_screen.cpp
-index 32fb894..500ebde 100644
+index b7703d9..31c2930 100644
 --- a/src/shell/lockscreen/lock_screen.cpp
 +++ b/src/shell/lockscreen/lock_screen.cpp
-@@ -988,6 +988,9 @@ bool LockScreen::shouldCaptureDesktop() const {
+@@ -986,6 +986,9 @@ bool LockScreen::shouldCaptureDesktop() const {
      return false;
    }
    const auto& lockscreen = m_configService->config().lockscreen;
@@ -38,7 +129,7 @@ index 32fb894..500ebde 100644
    return lockscreen.blurredDesktop || (!m_transitionSuppressed && !lockscreen.transitions.empty());
  }
  
-@@ -1144,13 +1147,14 @@ void LockScreen::chooseTransition() {
+@@ -1142,13 +1145,14 @@ void LockScreen::chooseTransition() {
    if (m_transitionSuppressed) {
      return;
    }
@@ -56,7 +147,7 @@ index 32fb894..500ebde 100644
    m_transitionDurationMs = config.transitionDurationMs;
    if (config.transitions.empty()) {
      return;
-@@ -1214,6 +1218,7 @@ void LockScreen::applyLockscreenStyle(LockSurface& surface) const {
+@@ -1212,6 +1216,7 @@ void LockScreen::applyLockscreenStyle(LockSurface& surface) const {
      return;
    }
    const auto& lockscreen = m_configService->config().lockscreen;
@@ -65,10 +156,18 @@ index 32fb894..500ebde 100644
  }
  
 diff --git a/src/shell/lockscreen/lock_surface.cpp b/src/shell/lockscreen/lock_surface.cpp
-index 76ead0b..af01096 100644
+index bab3d2f..611c512 100644
 --- a/src/shell/lockscreen/lock_surface.cpp
 +++ b/src/shell/lockscreen/lock_surface.cpp
-@@ -114,20 +114,18 @@ namespace {
+@@ -10,6 +10,7 @@
+ #include "render/core/render_styles.h"
+ #include "render/core/shared_texture_cache.h"
+ #include "render/render_context.h"
++#include "shell/desktop/desktop_widget_layout.h"
+ #include "shell/lockscreen/lockscreen_login_box.h"
+ #include "shell/lockscreen/lockscreen_session_actions.h"
+ #include "shell/lockscreen/lockscreen_transition_cover.h"
+@@ -114,20 +115,18 @@ namespace {
      return ButtonVariant::Default;
    }
  
@@ -91,7 +190,7 @@ index 76ead0b..af01096 100644
    }
  
    std::string weekdayAbbrev(const std::string& isoDate) {
-@@ -711,7 +709,7 @@ bool LockSurface::initialize(ext_session_lock_v1* lock, wl_output* output, std::
+@@ -714,7 +713,7 @@ bool LockSurface::initialize(ext_session_lock_v1* lock, wl_output* output, std::
  
    // Upload the immutable cover before the lock request is flushed. The first
    // configured lock-surface frame can then be the captured desktop immediately.
@@ -100,7 +199,7 @@ index 76ead0b..af01096 100644
      m_transitionPhase = TransitionPhase::Disabled;
      m_transitionProgress = 1.0F;
      syncTransitionCover();
-@@ -831,6 +829,20 @@ void LockSurface::setWallpaperPath(std::string wallpaperPath) {
+@@ -834,6 +833,20 @@ void LockSurface::setWallpaperPath(std::string wallpaperPath) {
    requestLayout();
  }
  
@@ -121,7 +220,7 @@ index 76ead0b..af01096 100644
  void LockSurface::setWallpaperFillMode(WallpaperFillMode fillMode) {
    if (m_wallpaperFillMode == fillMode) {
      return;
-@@ -893,7 +905,8 @@ void LockSurface::configureTransition(
+@@ -896,7 +909,8 @@ void LockSurface::configureTransition(
    m_transitionProgress = 1.0F;
    m_enterTransitionRequested = false;
  
@@ -131,7 +230,7 @@ index 76ead0b..af01096 100644
      m_transitionPhase = TransitionPhase::Disabled;
      syncTransitionCover();
      return;
-@@ -922,10 +935,11 @@ void LockSurface::startExitTransition() {
+@@ -925,10 +939,11 @@ void LockSurface::startExitTransition() {
      return;
    }
  
@@ -145,7 +244,7 @@ index 76ead0b..af01096 100644
      m_transitionPhase = TransitionPhase::ExitComplete;
      notifyTransitionStateChanged();
      return;
-@@ -1220,6 +1234,43 @@ void LockSurface::layoutTransitionCover() {
+@@ -1207,6 +1222,43 @@ void LockSurface::layoutTransitionCover() {
  }
  
  void LockSurface::syncTransitionCover() {
@@ -189,7 +288,7 @@ index 76ead0b..af01096 100644
    if (m_transitionCover == nullptr) {
      return;
    }
-@@ -1286,6 +1337,11 @@ void LockSurface::prepareFrame(bool needsUpdate, bool needsLayout) {
+@@ -1273,6 +1325,11 @@ void LockSurface::prepareFrame(bool needsUpdate, bool needsLayout) {
    Renderer& renderer = renderTarget().renderer();
  
    if (m_transitionPhase == TransitionPhase::Cover) {
@@ -201,7 +300,20 @@ index 76ead0b..af01096 100644
      if (ensureTransitionCaptureTexture()) {
        UiPhaseScope layoutPhase(UiPhase::Layout);
        layoutCoverOnly(width(), height());
-@@ -1415,34 +1471,69 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+@@ -1386,6 +1443,12 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+         loginBox != nullptr) {
+       float cx = loginBox->cx;
+       float cy = loginBox->cy;
++      if (desktop_widgets::isWildcardOutput(loginBox->outputName)
++          && loginBox->placementWidth > 0.0F
++          && loginBox->placementHeight > 0.0F) {
++        cx *= sw / loginBox->placementWidth;
++        cy *= sh / loginBox->placementHeight;
++      }
+       // Fit height to visible chrome so disabling media/weather/sessions does not leave empty panel space.
+       panelHeight = lockscreen_login_box::defaultPanelHeight(loginStyle.layout, showSession, showInfoConfigured);
+       panelWidth = lockscreen_login_box::resolvePanelWidth(sw, loginBox->boxWidth, loginStyle.layout);
+@@ -1402,34 +1465,69 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
    m_backgroundLayer->setPosition(0.0F, 0.0F);
    m_backgroundLayer->setSize(sw, sh);
  
@@ -298,7 +410,7 @@ index 76ead0b..af01096 100644
      }
    }
  
-@@ -2100,6 +2191,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
+@@ -2087,6 +2185,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
  }
  
  void LockSurface::applyWallpaperTexture() {
@@ -308,7 +420,7 @@ index 76ead0b..af01096 100644
    if (usesDesktopCaptureBackground()) {
      applyBlurredDesktopTexture();
      if (m_blurredDesktopTexture.id != 0) {
-@@ -2237,7 +2331,7 @@ void LockSurface::releaseCaptureTextures() {
+@@ -2219,7 +2320,7 @@ void LockSurface::releaseCaptureTextures() {
  }
  
  void LockSurface::applyBlurredDesktopTexture() {
@@ -318,7 +430,7 @@ index 76ead0b..af01096 100644
    }
  
 diff --git a/src/shell/lockscreen/lock_surface.h b/src/shell/lockscreen/lock_surface.h
-index e23ceca..e586c44 100644
+index 0751ee5..79f4283 100644
 --- a/src/shell/lockscreen/lock_surface.h
 +++ b/src/shell/lockscreen/lock_surface.h
 @@ -60,6 +60,7 @@ public:
@@ -329,7 +441,7 @@ index e23ceca..e586c44 100644
    void setWallpaperFillMode(WallpaperFillMode fillMode);
    void setWallpaperCoverage(TextureCoverage coverage);
    void setWallpaperFillColor(Color fillColor);
-@@ -228,6 +229,8 @@ private:
+@@ -225,6 +226,8 @@ private:
    TextureCoverage m_wallpaperCoverage;
    Color m_wallpaperFillColor = rgba(0.0F, 0.0F, 0.0F, 0.0F);
    bool m_wallpaperDirty = false;
@@ -339,10 +451,33 @@ index e23ceca..e586c44 100644
    std::function<void()> m_onLogin;
    std::function<void()> m_onCycleLayout;
 diff --git a/src/shell/lockscreen/lockscreen_login_box.cpp b/src/shell/lockscreen/lockscreen_login_box.cpp
-index 74d9a3d..f665657 100644
+index 0d7ef0c..5172d59 100644
 --- a/src/shell/lockscreen/lockscreen_login_box.cpp
 +++ b/src/shell/lockscreen/lockscreen_login_box.cpp
-@@ -302,13 +302,13 @@ namespace lockscreen_login_box {
+@@ -254,28 +254,35 @@ namespace lockscreen_login_box {
+   const DesktopWidgetState* findForOutput(
+       const std::vector<DesktopWidgetState>& widgets, std::span<const WaylandOutput> outputs, std::string_view outputKey
+   ) {
++    const DesktopWidgetState* wildcard = nullptr;
+     for (const auto& widget : widgets) {
+       if (!isLoginBoxWidget(widget) || widget.outputName.empty()) {
+         continue;
+       }
++      if (desktop_widgets::isWildcardOutput(widget.outputName)) {
++        if (wildcard == nullptr) {
++          wildcard = &widget;
++        }
++        continue;
++      }
+       const auto selection = desktop_widgets::selectOutput(outputs, widget.outputName);
+       if (selection.output != nullptr && desktop_widgets::outputKey(*selection.output) == outputKey) {
+         return &widget;
+       }
+     }
+-    return nullptr;
++    return wildcard;
+   }
+ 
    LoginBoxStyle resolveStyle(const std::unordered_map<std::string, WidgetSettingValue>& settings) {
      LoginBoxStyle style;
      style.layout = resolveLayout(settings);
@@ -359,7 +494,7 @@ index 74d9a3d..f665657 100644
      style.inputRadius = std::clamp(readFloat(settings, kInputRadiusKey, style.inputRadius), 0.0F, 32.0F);
      style.centerPasswordText = readBool(settings, kCenterPasswordTextKey, style.centerPasswordText);
      style.showLoginButton = readBool(settings, kShowLoginButtonKey, style.showLoginButton);
-@@ -337,13 +337,13 @@ namespace lockscreen_login_box {
+@@ -304,13 +311,13 @@ namespace lockscreen_login_box {
        settings.insert_or_assign(std::string(kShowKeyboardLayoutKey), true);
        settings.insert_or_assign(std::string(kShowPasswordRevealKey), true);
        settings.insert_or_assign(std::string(kShowUnlockHintKey), true);
@@ -376,8 +511,39 @@ index 74d9a3d..f665657 100644
        settings.insert_or_assign("background_radius", 12.0);
      }
    }
+@@ -377,6 +384,12 @@ namespace lockscreen_login_box {
+       if (!isLoginBoxWidget(widget)) {
+         continue;
+       }
++      if (desktop_widgets::isWildcardOutput(widget.outputName)) {
++        widget.rotationRad = 0.0F;
++        widget.type = std::string(kWidgetType);
++        normalizeSettings(widget.settings);
++        continue;
++      }
+       const auto selection = desktop_widgets::selectOutput(outputs, widget.outputName);
+       if (selection.ambiguous) {
+         kLog.warn(
+@@ -443,6 +456,17 @@ namespace lockscreen_login_box {
+     }
+ 
+     const auto isAssigned = [&](const DesktopWidgetState& widget) {
++      if (desktop_widgets::isWildcardOutput(widget.outputName)) {
++        for (const auto& output : outputs) {
++          if (!output.done || output.output == nullptr || !output.hasUsableGeometry()) {
++            continue;
++          }
++          if (findForOutput(widgets, outputs, desktop_widgets::outputKey(output)) == &widget) {
++            return true;
++          }
++        }
++        return false;
++      }
+       const auto selection = desktop_widgets::selectOutput(outputs, widget.outputName);
+       return selection.output != nullptr
+           && findForOutput(widgets, outputs, desktop_widgets::outputKey(*selection.output)) == &widget;
 diff --git a/src/shell/lockscreen/lockscreen_login_box.h b/src/shell/lockscreen/lockscreen_login_box.h
-index 827c91d..123a30c 100644
+index 226ce32..2ad5661 100644
 --- a/src/shell/lockscreen/lockscreen_login_box.h
 +++ b/src/shell/lockscreen/lockscreen_login_box.h
 @@ -44,11 +44,11 @@ namespace lockscreen_login_box {
@@ -397,3 +563,224 @@ index 827c91d..123a30c 100644
      bool centerPasswordText = false;
      bool showLoginButton = true;
      bool showCapsLock = true;
+diff --git a/src/shell/lockscreen/lockscreen_widgets_controller.cpp b/src/shell/lockscreen/lockscreen_widgets_controller.cpp
+index 738ae2c..6518422 100644
+--- a/src/shell/lockscreen/lockscreen_widgets_controller.cpp
++++ b/src/shell/lockscreen/lockscreen_widgets_controller.cpp
+@@ -444,6 +444,10 @@ void LockscreenWidgetsController::normalizeSnapshot() {
+       continue;
+     }
+ 
++    if (desktop_widgets::isWildcardOutput(widget.outputName)) {
++      continue;
++    }
++
+     if (desktop_widgets::selectOutput(m_wayland->outputs(), widget.outputName).ambiguous) {
+       kLog.warn(
+           "widget {} output selector '{}' matches multiple monitors; use a unique description or serial", widget.id,
+diff --git a/src/shell/lockscreen/lockscreen_widgets_host.cpp b/src/shell/lockscreen/lockscreen_widgets_host.cpp
+index 8c91cba..5a3da33 100644
+--- a/src/shell/lockscreen/lockscreen_widgets_host.cpp
++++ b/src/shell/lockscreen/lockscreen_widgets_host.cpp
+@@ -134,9 +134,10 @@ bool LockscreenWidgetsHost::wantsSecondTicks() const {
+   return false;
+ }
+ 
+-LockscreenWidgetsHost::WidgetInstance* LockscreenWidgetsHost::findInstance(const std::string& id) {
++LockscreenWidgetsHost::WidgetInstance*
++LockscreenWidgetsHost::findInstance(const std::string& id, const LockSurface* surface) {
+   for (auto& instance : m_instances) {
+-    if (instance->state.id == id) {
++    if (instance->state.id == id && instance->surface == surface) {
+       return instance.get();
+     }
+   }
+@@ -175,62 +176,85 @@ void LockscreenWidgetsHost::syncSurfaces(LockScreen& lockScreen) {
+     return instance->surface == nullptr;
+   });
+ 
++  struct TargetSurface {
++    LockSurface* surface = nullptr;
++    const WaylandOutput* output = nullptr;
++    DesktopWidgetState state;
++  };
++
+   for (const auto& state : m_snapshot.widgets) {
+     if (!state.enabled || lockscreen_login_box::isLoginBoxWidget(state)) {
+       continue;
+     }
+ 
+-    const WaylandOutput* output = desktop_widgets::resolveStateOutput(*m_wayland, state);
+-    if (output == nullptr) {
+-      std::erase_if(m_instances, [this, &state](std::unique_ptr<WidgetInstance>& instance) {
+-        if (instance->state.id == state.id) {
+-          detachFromSurface(*instance);
+-          return true;
++    std::vector<TargetSurface> targets;
++    if (desktop_widgets::isWildcardOutput(state.outputName)) {
++      for (const auto& output : m_wayland->outputs()) {
++        if (!output.done || output.output == nullptr || !output.hasUsableGeometry()) {
++          continue;
+         }
+-        return false;
+-      });
+-      continue;
++        LockSurface* surface = findSurfaceForOutput(lockScreen, desktop_widgets::outputKey(output));
++        if (surface == nullptr) {
++          continue;
++        }
++        targets.push_back(TargetSurface{
++            .surface = surface,
++            .output = &output,
++            .state = desktop_widgets::projectStateToOutput(state, output),
++        });
++      }
++    } else if (const WaylandOutput* output = desktop_widgets::resolveStateOutput(*m_wayland, state); output != nullptr) {
++      if (LockSurface* surface = findSurfaceForOutput(lockScreen, desktop_widgets::outputKey(*output));
++          surface != nullptr) {
++        targets.push_back(TargetSurface{
++            .surface = surface,
++            .output = output,
++            .state = state,
++        });
++      }
+     }
+ 
+-    const std::string outputKey = desktop_widgets::outputKey(*output);
+-    LockSurface* surface = findSurfaceForOutput(lockScreen, outputKey);
+-    if (surface == nullptr) {
+-      std::erase_if(m_instances, [this, &state](std::unique_ptr<WidgetInstance>& instance) {
+-        if (instance->state.id == state.id) {
+-          detachFromSurface(*instance);
+-          return true;
+-        }
++    std::erase_if(m_instances, [this, &state, &targets](std::unique_ptr<WidgetInstance>& instance) {
++      if (instance->state.id != state.id) {
+         return false;
++      }
++      const bool keep = std::ranges::any_of(targets, [&](const TargetSurface& target) {
++        return target.surface == instance->surface;
+       });
+-      continue;
+-    }
++      if (!keep) {
++        detachFromSurface(*instance);
++        return true;
++      }
++      return false;
++    });
+ 
+-    WidgetInstance* existing = findInstance(state.id);
+-    if (existing == nullptr) {
+-      createInstance(state, *surface, *output);
+-      continue;
+-    }
++    for (const auto& target : targets) {
++      WidgetInstance* existing = findInstance(state.id, target.surface);
++      if (existing == nullptr) {
++        createInstance(target.state, *target.surface, *target.output);
++        continue;
++      }
+ 
+-    const bool widgetDefinitionChanged = existing->state.type != state.type
+-        || existing->state.settings != state.settings
+-        || existing->surface != surface;
++      const bool widgetDefinitionChanged =
++          existing->state.type != target.state.type || existing->state.settings != target.state.settings;
+ 
+-    if (widgetDefinitionChanged) {
+-      std::erase_if(m_instances, [this, &state](std::unique_ptr<WidgetInstance>& instance) {
+-        if (instance->state.id != state.id) {
+-          return false;
+-        }
+-        detachFromSurface(*instance);
+-        return true;
+-      });
+-      createInstance(state, *surface, *output);
+-      continue;
+-    }
++      if (widgetDefinitionChanged) {
++        std::erase_if(m_instances, [this, &state, &target](std::unique_ptr<WidgetInstance>& instance) {
++          if (instance->state.id != state.id || instance->surface != target.surface) {
++            return false;
++          }
++          detachFromSurface(*instance);
++          return true;
++        });
++        createInstance(target.state, *target.surface, *target.output);
++        continue;
++      }
+ 
+-    if (!(existing->state == state)) {
+-      existing->state = state;
+-      if (existing->surface != nullptr) {
+-        existing->surface->requestLayout();
++      if (!(existing->state == target.state)) {
++        existing->state = target.state;
++        if (existing->surface != nullptr) {
++          existing->surface->requestLayout();
++        }
+       }
+     }
+   }
+@@ -263,7 +287,7 @@ void LockscreenWidgetsHost::createInstance(
+   const float intrinsicHeight = std::max(1.0F, widget->intrinsicHeight());
+ 
+   DesktopWidgetState clampedState = state;
+-  desktop_widgets::clampStateToOutput(*m_wayland, clampedState, intrinsicWidth, intrinsicHeight);
++  desktop_widgets::clampStateToOutput(output, clampedState, intrinsicWidth, intrinsicHeight);
+ 
+   auto instance = std::make_unique<WidgetInstance>();
+   instance->state = std::move(clampedState);
+@@ -298,7 +322,6 @@ void LockscreenWidgetsHost::createInstance(
+ 
+   m_instances.push_back(std::move(instance));
+   attachToSurface(*m_instances.back());
+-  (void)output;
+ }
+ 
+ void LockscreenWidgetsHost::attachToSurface(WidgetInstance& instance) {
+@@ -418,13 +441,26 @@ void LockscreenWidgetsHost::prepareFrame(LockSurface& surface, bool needsUpdate,
+     }
+ 
+     if (m_wayland != nullptr) {
++      const WaylandOutput* output = m_wayland->findOutputByWl(surface.output());
+       DesktopWidgetState currentState = instance->state;
+       if (const DesktopWidgetState* origState = findStateById(m_snapshot, instance->state.id); origState != nullptr) {
+-        currentState = *origState;
++        if (desktop_widgets::isWildcardOutput(origState->outputName)) {
++          if (output != nullptr) {
++            currentState = desktop_widgets::projectStateToOutput(*origState, *output);
++          }
++        } else {
++          currentState = *origState;
++        }
++      }
++      if (output != nullptr) {
++        desktop_widgets::clampStateToOutput(
++            *output, currentState, instance->intrinsicWidth, instance->intrinsicHeight
++        );
++      } else {
++        desktop_widgets::clampStateToOutput(
++            *m_wayland, currentState, instance->intrinsicWidth, instance->intrinsicHeight
++        );
+       }
+-      desktop_widgets::clampStateToOutput(
+-          *m_wayland, currentState, instance->intrinsicWidth, instance->intrinsicHeight
+-      );
+       instance->state = currentState;
+     }
+ 
+diff --git a/src/shell/lockscreen/lockscreen_widgets_host.h b/src/shell/lockscreen/lockscreen_widgets_host.h
+index 89a08f2..b143a48 100644
+--- a/src/shell/lockscreen/lockscreen_widgets_host.h
++++ b/src/shell/lockscreen/lockscreen_widgets_host.h
+@@ -52,7 +52,7 @@ private:
+   void attachToSurface(WidgetInstance& instance);
+   void detachFromSurface(WidgetInstance& instance);
+   void syncSurfaceFrameTick(LockSurface* surface);
+-  WidgetInstance* findInstance(const std::string& id);
++  WidgetInstance* findInstance(const std::string& id, const LockSurface* surface);
+   LockSurface* findSurfaceForOutput(LockScreen& lockScreen, const std::string& outputKey) const;
+ 
+   WaylandConnection* m_wayland = nullptr;

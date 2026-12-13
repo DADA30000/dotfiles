@@ -1061,6 +1061,68 @@ in
             background_opacity = 0.05;
           };
 
+          lockscreen_widgets = {
+            enabled = true;
+            schema_version = 2;
+            widget_order = [
+              "login_box"
+              "clock"
+            ];
+            grid = {
+              cell_size = 16;
+              major_interval = 4;
+              visible = true;
+            };
+            widget = {
+              login_box = {
+                type = "login_box";
+                output = "*";
+                enabled = true;
+                box_width = 810.0;
+                box_height = 196.0;
+                cx = 800.0;
+                cy = 786.0;
+                placement_width = 1600.0;
+                placement_height = 1000.0;
+                rotation = 0.0;
+                settings = {
+                  background_color = "surface";
+                  background_opacity = 0.0;
+                  background_radius = 12.0;
+                  center_password_text = false;
+                  input_opacity = 0.25;
+                  input_radius = 6.0;
+                  layout = "regular";
+                  show_caps_lock = true;
+                  show_keyboard_layout = true;
+                  show_login_button = true;
+                  show_media = true;
+                  show_media_controls = true;
+                  show_password_reveal = true;
+                  show_session_buttons = true;
+                  show_unlock_hint = true;
+                  show_weather = true;
+                };
+              };
+              clock = {
+                type = "clock";
+                output = "*";
+                enabled = true;
+                box_width = 240.0;
+                box_height = 96.0;
+                cx = 800.0;
+                cy = 308.0;
+                placement_width = 1600.0;
+                placement_height = 1000.0;
+                rotation = 0.0;
+                settings = {
+                  background_opacity = 0.0;
+                  format = "{:%H:%M:%S}";
+                };
+              };
+            };
+          };
+
           shell = {
             font_family = "Noto Sans";
             setup_wizard_enabled = false;

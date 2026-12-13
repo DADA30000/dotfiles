@@ -56,6 +56,7 @@ fn main() {
         "--setenv=XDG_DATA_HOME",
         "--setenv=DISPLAY",
         "--setenv=GTK_THEME",
+        "--setenv=QT_QPA_PLATFORMTHEME",
     ] {
         run0_args.push((*var).into());
     }
