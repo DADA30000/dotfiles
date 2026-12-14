@@ -494,6 +494,18 @@ in
           Type = "notify";
           ExecReload = "${pkgs.systemd}/bin/busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig";
         };
+        systemd-exit = {
+          overrideStrategy = "asDropin";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = pkgs.writeShellScript "systemd-exit-terminate-user" ''
+              uid="$(${pkgs.coreutils}/bin/id -u)"
+              if [ ! -e "/run/user/$uid/skip-terminate-user" ]; then
+                ${pkgs.systemd}/bin/loginctl --no-ask-password terminate-user "" || true
+              fi
+            '';
+          };
+        };
       };
     };
 
@@ -829,6 +841,40 @@ in
         tuigreet-patched = pkgs.tuigreet.overrideAttrs (prev: {
           patches = (prev.patches or [ ]) ++ [ ../../../stuff/patches/tuigreet.patch ];
         });
+        tuigreetSessionWrapper = pkgs.writeShellScript "tuigreet-session-wrapper" ''
+          if [ "''${1:-}" = "--" ]; then
+            shift
+          fi
+          target_cmd="$*"
+
+          uid="$(${pkgs.coreutils}/bin/id -u)"
+          runtime_dir="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+          skip_flag="$runtime_dir/skip-terminate-user"
+
+          ${config.programs.uwsm.package}/bin/uwsm stop >/dev/null 2>&1 || true
+
+          ${pkgs.coreutils}/bin/mkdir -p "$runtime_dir" 2>/dev/null || true
+          : > "$skip_flag" 2>/dev/null || true
+          if ${pkgs.systemd}/bin/systemctl --user is-active --quiet default.target 2>/dev/null || [ -S "$runtime_dir/systemd/private" ]; then
+            ${pkgs.systemd}/bin/systemctl --user exit >/dev/null 2>&1 || true
+          fi
+          ${pkgs.systemd}/bin/systemctl --no-ask-password stop "user@''${uid}.service" >/dev/null 2>&1 || true
+          ${pkgs.coreutils}/bin/rm -f "$skip_flag" 2>/dev/null || true
+
+          current_sid="''${XDG_SESSION_ID:-}"
+          if [ -n "$current_sid" ]; then
+            for sid in $(${pkgs.systemd}/bin/loginctl list-sessions --no-legend 2>/dev/null | ${pkgs.gawk}/bin/awk -v u="$uid" '$2 == u {print $1}'); do
+              [ "$sid" = "$current_sid" ] && continue
+              cls="$(${pkgs.systemd}/bin/loginctl show-session "$sid" -p Class --value 2>/dev/null || true)"
+              [ "$cls" = "manager" ] || [ "$cls" = "manager-early" ] && continue
+              ${pkgs.systemd}/bin/loginctl --no-ask-password terminate-session "$sid" >/dev/null 2>&1 || true
+            done
+          fi
+
+          ${pkgs.systemd}/bin/systemctl --no-ask-password start "user@''${uid}.service" >/dev/null 2>&1 || true
+
+          exec /bin/sh -c "$target_cmd"
+        '';
       in
       {
         enable = true;
@@ -838,7 +884,7 @@ in
             inherit user;
           };
           default_session = {
-            command = "${tuigreet-patched}/bin/tuigreet --user-menu --time --cmd \"env UWSM_WAIT_VARNAMES_SETTLETIME=0 uwsm start -g -1 hyprland-uwsm.desktop > /dev/null 2>&1\"";
+            command = "${tuigreet-patched}/bin/tuigreet --user-menu --time --session-wrapper ${tuigreetSessionWrapper} --cmd \"env UWSM_WAIT_VARNAMES_SETTLETIME=0 uwsm start -g -1 hyprland-uwsm.desktop > /dev/null 2>&1\"";
             user = "greeter";
           };
         };
@@ -932,7 +978,8 @@ in
           if (action.id == "org.freedesktop.systemd1.manage-units") {
             var unit = action.lookup("unit");
             if (unit === "sunshine@" + subject.user + ".service" ||
-                unit === "opentabletdriver@" + subject.user + ".service") {
+                unit === "opentabletdriver@" + subject.user + ".service" ||
+                unit === "user@" + subject.uid + ".service") {
               return polkit.Result.YES;
             }
           }

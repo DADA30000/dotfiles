@@ -156,7 +156,7 @@ index b7703d9..31c2930 100644
  }
  
 diff --git a/src/shell/lockscreen/lock_surface.cpp b/src/shell/lockscreen/lock_surface.cpp
-index bab3d2f..611c512 100644
+index bab3d2f..ee5f104 100644
 --- a/src/shell/lockscreen/lock_surface.cpp
 +++ b/src/shell/lockscreen/lock_surface.cpp
 @@ -10,6 +10,7 @@
@@ -190,6 +190,15 @@ index bab3d2f..611c512 100644
    }
  
    std::string weekdayAbbrev(const std::string& isoDate) {
+@@ -551,7 +550,7 @@ LockSurface::LockSurface(WaylandConnection& connection, ConfigService* config) :
+           .text = "",
+           .glyph = "keyboard",
+           .fontSize = Style::fontSizeCaption,
+-          .variant = ButtonVariant::Secondary,
++          .variant = ButtonVariant::Default,
+           .visible = false,
+           .onClick =
+               [this] {
 @@ -714,7 +713,7 @@ bool LockSurface::initialize(ext_session_lock_v1* lock, wl_output* output, std::
  
    // Upload the immutable cover before the lock request is flushed. The first
@@ -410,7 +419,15 @@ index bab3d2f..611c512 100644
      }
    }
  
-@@ -2087,6 +2185,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
+@@ -1634,6 +1732,7 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+   }
+ 
+   if (showLayoutChip) {
++    m_layoutChip->setSurfaceOpacity(loginStyle.inputOpacity);
+     m_layoutChip->setStyleRadius(loginStyle.inputRadius);
+     m_layoutChip->setMaxWidth(kLayoutChipMaxWidth);
+     m_layoutChip->setFontSize(captionSize);
+@@ -2087,6 +2186,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
  }
  
  void LockSurface::applyWallpaperTexture() {
@@ -420,7 +437,7 @@ index bab3d2f..611c512 100644
    if (usesDesktopCaptureBackground()) {
      applyBlurredDesktopTexture();
      if (m_blurredDesktopTexture.id != 0) {
-@@ -2219,7 +2320,7 @@ void LockSurface::releaseCaptureTextures() {
+@@ -2219,7 +2321,7 @@ void LockSurface::releaseCaptureTextures() {
  }
  
  void LockSurface::applyBlurredDesktopTexture() {
@@ -784,3 +801,26 @@ index 89a08f2..b143a48 100644
    LockSurface* findSurfaceForOutput(LockScreen& lockScreen, const std::string& outputKey) const;
  
    WaylandConnection* m_wayland = nullptr;
+diff --git a/src/shell/render/programs/wallpaper_program.cpp b/src/shell/render/programs/wallpaper_program.cpp
+index fc31427..5dc3a3c 100644
+--- a/src/shell/render/programs/wallpaper_program.cpp
++++ b/src/shell/render/programs/wallpaper_program.cpp
+@@ -466,7 +466,7 @@ vec4 crtColor(vec2 uv, float progress, float edge) {
+     vec2 sampleUV = clamp((uv - 0.5) / vec2(scaleX, scaleY) + 0.5, 0.0, 1.0);
+     vec4 texel = sampleSource(u_source1, sampleUV, u_imageWidth1, u_imageHeight1, u_sourceKind1, u_sourceColor1);
+     vec3 color = mix(texel.rgb, vec3(1.0), whiten);
+-    float content = mask * dotFade;
++    float content = mask * dotFade * texel.a;
+     float glow = exp(-max(dist, 0.0) * 90.0) * whiten * dotFade * 0.6;
+ 
+     float alpha = clamp(content + glow, 0.0, 1.0);
+@@ -480,7 +480,8 @@ void main() {
+ 
+     float edge = mix(0.0015, 0.02, u_smoothness * u_smoothness);
+     vec4 crt = crtColor(uv, u_progress, edge);
+-    gl_FragColor = vec4(crt.rgb + color2.rgb * (1.0 - crt.a), 1.0);
++    vec4 dst = vec4(color2.rgb * color2.a, color2.a);
++    gl_FragColor = vec4(crt.rgb + dst.rgb * (1.0 - crt.a), crt.a + dst.a * (1.0 - crt.a));
+ }
+ )";
+ 

@@ -1,8 +1,21 @@
+diff --git a/crates/tuigreet/src/info.rs b/crates/tuigreet/src/info.rs
+index 73c8f82..def228a 100644
+--- a/crates/tuigreet/src/info.rs
++++ b/crates/tuigreet/src/info.rs
+@@ -190,7 +190,7 @@ pub fn get_users(min_uid: u32, max_uid: u32) -> Vec<User> {
+   let users = unsafe { uzers::all_users() };
+ 
+   users
+-    .filter(|user| user.uid() >= min_uid && user.uid() <= max_uid)
++    .filter(|u| u.uid() >= min_uid && u.uid() <= max_uid && !u.shell().to_string_lossy().ends_with("nologin") && !u.shell().to_string_lossy().ends_with("false"))
+     .map(|user| {
+       User {
+         username: user.name().to_string_lossy().to_string(),
 diff --git a/crates/tuigreet/src/ipc.rs b/crates/tuigreet/src/ipc.rs
-index 2569b22..d1a36bd 100644
+index 08a683f..4e2ba61 100644
 --- a/crates/tuigreet/src/ipc.rs
 +++ b/crates/tuigreet/src/ipc.rs
-@@ -98,7 +98,7 @@ impl Ipc {
+@@ -92,7 +92,7 @@ impl Ipc {
        };
  
        self
@@ -11,7 +24,7 @@ index 2569b22..d1a36bd 100644
          .await?;
      }
  
-@@ -108,6 +108,7 @@ impl Ipc {
+@@ -102,6 +102,7 @@ impl Ipc {
    async fn parse_response(
      &mut self,
      greeter: &mut Greeter,
@@ -19,7 +32,7 @@ index 2569b22..d1a36bd 100644
      response: Response,
    ) -> Result<(), Box<dyn Error>> {
      // XXX: Do not display actual message from greetd, which may contain entered
-@@ -273,12 +274,17 @@ impl Ipc {
+@@ -248,12 +249,17 @@ impl Ipc {
          match error_type {
            ErrorType::AuthError => {
              greeter.message = Some(fl!("failed"));
@@ -43,12 +56,69 @@ index 2569b22..d1a36bd 100644
            },
  
            ErrorType::Error => {
-diff --git a/crates/tuigreet/src/info.rs b/crates/tuigreet/src/info.rs
-index e5a3c21..84f0b2a 100644
---- a/crates/tuigreet/src/info.rs
-+++ b/crates/tuigreet/src/info.rs
-@@ -228,3 +228,3 @@ pub fn get_users(min_uid: u32, max_uid: u32) -> Vec<User> {
-   users
--    .filter(|user| user.uid() >= min_uid && user.uid() <= max_uid)
-+    .filter(|u| u.uid() >= min_uid && u.uid() <= max_uid && !u.shell().to_string_lossy().ends_with("nologin") && !u.shell().to_string_lossy().ends_with("false"))
-     .map(|user| {
+@@ -315,12 +321,17 @@ impl<'a> DefaultCommand<'a> {
+   }
+ }
+ 
++fn shell_quote(input: &str) -> String {
++  format!("'{}'", input.replace('\'', "'\\''"))
++}
++
+ fn wrap_session_command<'a>(
+   greeter: &Greeter,
+   session: Option<&Session>,
+   default: &'a DefaultCommand<'a>,
+ ) -> (Cow<'a, str>, Vec<String>) {
+   let mut env: Vec<String> = vec![];
++  let mut command: Cow<'a, str> = Cow::Borrowed(default.command());
+ 
+   match session {
+     // If the target is a defined session, we *should* be able to deduce all the
+@@ -348,29 +359,25 @@ fn wrap_session_command<'a>(
+         ));
+       }
+ 
+-      if *session_type == SessionType::X11 {
+-        if let Some(ref wrap) = greeter.xsession_wrapper {
+-          return (Cow::Owned(format!("{} {}", wrap, default.command())), env);
+-        }
+-      } else if let Some(ref wrap) = greeter.session_wrapper {
+-        return (Cow::Owned(format!("{} {}", wrap, default.command())), env);
++      if *session_type == SessionType::X11
++        && let Some(ref wrap) = greeter.xsession_wrapper
++      {
++        command = Cow::Owned(format!("{wrap} {command}"));
+       }
+     },
+ 
+     _ => {
+-      // If a wrapper script is used, assume that it is able to set up the
+-      // required environment.
+-      if let Some(ref wrap) = greeter.session_wrapper {
+-        return (Cow::Owned(format!("{} {}", wrap, default.command())), env);
+-      }
+-      // Otherwise, set up the environment from the provided argument.
+       if let Some(base_env) = default.env() {
+         env.append(&mut base_env.clone());
+       }
+     },
+   }
+ 
+-  (Cow::Borrowed(default.command()), env)
++  if let Some(ref wrap) = greeter.session_wrapper {
++    command = Cow::Owned(format!("{wrap} -- {}", shell_quote(&command)));
++  }
++
++  (command, env)
+ }
+ 
+ #[cfg(test)]
+@@ -421,7 +428,7 @@ mod test {
+     let (command, env) =
+       wrap_session_command(&greeter, Some(&session), &default);
+ 
+-    assert_eq!(command.as_ref(), "/wrapper.sh Session1Cmd");
++    assert_eq!(command.as_ref(), "/wrapper.sh -- 'Session1Cmd'");
+     assert_eq!(env, vec!["XDG_SESSION_TYPE=wayland"]);
+   }
+ 

@@ -897,6 +897,7 @@ in
             ../../../stuff/patches/noctalia-cpu-freq.patch
             ../../../stuff/patches/noctalia-suppress-sound.patch
             ../../../stuff/patches/noctalia-nm-iwd-saved-connect.patch
+            ../../../stuff/patches/noctalia-logind-session-fallback.patch
           ];
         });
         customPalettes.transparent-blue = {

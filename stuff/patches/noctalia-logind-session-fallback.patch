@@ -1,0 +1,190 @@
+diff --git a/src/dbus/logind/logind_service.cpp b/src/dbus/logind/logind_service.cpp
+index 0a1cb8e..d97b32a 100644
+--- a/src/dbus/logind/logind_service.cpp
++++ b/src/dbus/logind/logind_service.cpp
+@@ -12,6 +12,7 @@
+ #include <string>
+ #include <unistd.h>
+ #include <utility>
++#include <vector>
+ 
+ namespace {
+   constexpr Logger kLog("logind");
+@@ -20,6 +21,7 @@ namespace {
+   const sdbus::ObjectPath kLogindObjectPath{"/org/freedesktop/login1"};
+   constexpr auto kLogindManagerInterface = "org.freedesktop.login1.Manager";
+   constexpr auto kLogindSessionInterface = "org.freedesktop.login1.Session";
++  constexpr auto kLogindUserInterface = "org.freedesktop.login1.User";
+ 
+   // Inhibit locks stay alive until every duplicate of the fd is closed. Our detached
+   // process launcher double-forks without closing fds, so without CLOEXEC `systemctl
+@@ -52,12 +54,73 @@ namespace {
+         }
+       }
+ 
+-      sdbus::ObjectPath sessionPath;
+-      managerProxy->callMethod("GetSessionByPID")
++      try {
++        sdbus::ObjectPath sessionPath;
++        managerProxy->callMethod("GetSessionByPID")
++            .onInterface(kLogindManagerInterface)
++            .withArguments(static_cast<std::uint32_t>(::getpid()))
++            .storeResultsTo(sessionPath);
++        return sessionPath;
++      } catch (const sdbus::Error& e) {
++        kLog.debug("failed to resolve logind session via PID {}: {}", ::getpid(), e.what());
++      }
++
++      using SessionRef = sdbus::Struct<std::string, sdbus::ObjectPath>;
++      sdbus::ObjectPath userPath;
++      managerProxy->callMethod("GetUser")
+           .onInterface(kLogindManagerInterface)
+-          .withArguments(static_cast<std::uint32_t>(::getpid()))
+-          .storeResultsTo(sessionPath);
+-      return sessionPath;
++          .withArguments(static_cast<std::uint32_t>(::getuid()))
++          .storeResultsTo(userPath);
++      auto userProxy = sdbus::createProxy(connection, kLogindBusName, userPath);
++
++      try {
++        const auto display = userProxy->getProperty("Display").onInterface(kLogindUserInterface).get<SessionRef>();
++        const auto& displayId = display.get<0>();
++        const auto& displayPath = display.get<1>();
++        if (!displayId.empty() && !displayPath.empty() && displayPath != "/") {
++          return displayPath;
++        }
++      } catch (const sdbus::Error& e) {
++        kLog.debug("failed to read logind User.Display property: {}", e.what());
++      }
++
++      const auto sessions =
++          userProxy->getProperty("Sessions").onInterface(kLogindUserInterface).get<std::vector<SessionRef>>();
++      std::optional<sdbus::ObjectPath> fallbackPath;
++      for (const auto& entry : sessions) {
++        const auto& id = entry.get<0>();
++        const auto& path = entry.get<1>();
++        if (id.empty() || path.empty() || path == "/") {
++          continue;
++        }
++        try {
++          auto sessionProxy = sdbus::createProxy(connection, kLogindBusName, path);
++          const auto sessionClass =
++              sessionProxy->getProperty("Class").onInterface(kLogindSessionInterface).get<std::string>();
++          if (sessionClass != "user" && sessionClass != "user-early" && sessionClass != "user-incomplete") {
++            continue;
++          }
++          const auto type =
++              sessionProxy->getProperty("Type").onInterface(kLogindSessionInterface).get<std::string>();
++          const auto state =
++              sessionProxy->getProperty("State").onInterface(kLogindSessionInterface).get<std::string>();
++          const bool graphical = (type == "wayland" || type == "x11");
++          if (graphical && state == "active") {
++            return path;
++          }
++          if (!fallbackPath.has_value() || graphical) {
++            fallbackPath = path;
++          }
++        } catch (const sdbus::Error&) {
++          if (!fallbackPath.has_value()) {
++            fallbackPath = path;
++          }
++        }
++      }
++      if (fallbackPath.has_value()) {
++        return *fallbackPath;
++      }
++      return std::nullopt;
+     } catch (const sdbus::Error& e) {
+       kLog.warn("failed to resolve logind session: {}", e.what());
+       return std::nullopt;
+diff --git a/src/system/brightness_service.cpp b/src/system/brightness_service.cpp
+index 9a6e9fa..c3f9c4e 100644
+--- a/src/system/brightness_service.cpp
++++ b/src/system/brightness_service.cpp
+@@ -148,6 +148,7 @@ namespace {
+   const sdbus::ServiceName kLogindBusName{"org.freedesktop.login1"};
+   constexpr auto kLogindManagerInterface = "org.freedesktop.login1.Manager";
+   constexpr auto kLogindSessionInterface = "org.freedesktop.login1.Session";
++  constexpr auto kLogindUserInterface = "org.freedesktop.login1.User";
+ 
+   std::string joinBrightnessDisplayIds(const BrightnessService& service) {
+     std::string out;
+@@ -409,12 +410,73 @@ namespace {
+         }
+       }
+ 
+-      sdbus::ObjectPath sessionPath;
+-      managerProxy->callMethod("GetSessionByPID")
++      try {
++        sdbus::ObjectPath sessionPath;
++        managerProxy->callMethod("GetSessionByPID")
++            .onInterface(kLogindManagerInterface)
++            .withArguments(static_cast<std::uint32_t>(::getpid()))
++            .storeResultsTo(sessionPath);
++        return sessionPath;
++      } catch (const sdbus::Error& e) {
++        kLog.debug("failed to resolve logind session via PID {}: {}", ::getpid(), e.what());
++      }
++
++      using SessionRef = sdbus::Struct<std::string, sdbus::ObjectPath>;
++      sdbus::ObjectPath userPath;
++      managerProxy->callMethod("GetUser")
+           .onInterface(kLogindManagerInterface)
+-          .withArguments(static_cast<std::uint32_t>(::getpid()))
+-          .storeResultsTo(sessionPath);
+-      return sessionPath;
++          .withArguments(static_cast<std::uint32_t>(::getuid()))
++          .storeResultsTo(userPath);
++      auto userProxy = sdbus::createProxy(connection, kLogindBusName, userPath);
++
++      try {
++        const auto display = userProxy->getProperty("Display").onInterface(kLogindUserInterface).get<SessionRef>();
++        const auto& displayId = display.get<0>();
++        const auto& displayPath = display.get<1>();
++        if (!displayId.empty() && !displayPath.empty() && displayPath != "/") {
++          return displayPath;
++        }
++      } catch (const sdbus::Error& e) {
++        kLog.debug("failed to read logind User.Display property: {}", e.what());
++      }
++
++      const auto sessions =
++          userProxy->getProperty("Sessions").onInterface(kLogindUserInterface).get<std::vector<SessionRef>>();
++      std::optional<sdbus::ObjectPath> fallbackPath;
++      for (const auto& entry : sessions) {
++        const auto& id = entry.get<0>();
++        const auto& path = entry.get<1>();
++        if (id.empty() || path.empty() || path == "/") {
++          continue;
++        }
++        try {
++          auto sessionProxy = sdbus::createProxy(connection, kLogindBusName, path);
++          const auto sessionClass =
++              sessionProxy->getProperty("Class").onInterface(kLogindSessionInterface).get<std::string>();
++          if (sessionClass != "user" && sessionClass != "user-early" && sessionClass != "user-incomplete") {
++            continue;
++          }
++          const auto type =
++              sessionProxy->getProperty("Type").onInterface(kLogindSessionInterface).get<std::string>();
++          const auto state =
++              sessionProxy->getProperty("State").onInterface(kLogindSessionInterface).get<std::string>();
++          const bool graphical = (type == "wayland" || type == "x11");
++          if (graphical && state == "active") {
++            return path;
++          }
++          if (!fallbackPath.has_value() || graphical) {
++            fallbackPath = path;
++          }
++        } catch (const sdbus::Error&) {
++          if (!fallbackPath.has_value()) {
++            fallbackPath = path;
++          }
++        }
++      }
++      if (fallbackPath.has_value()) {
++        return *fallbackPath;
++      }
++      return sdbus::ObjectPath{"/org/freedesktop/login1/session/auto"};
+     } catch (const sdbus::Error& e) {
+       kLog.warn("failed to resolve logind session: {}", e.what());
+       return sdbus::ObjectPath{"/org/freedesktop/login1/session/auto"};
