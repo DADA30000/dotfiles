@@ -47,9 +47,10 @@ in
         nvidiaSettings = false;
         videoAcceleration = true;
         moduleParams.nvidia = {
-          NVreg_RegistryDwords = "RmLogonRC=0x1;RmEngineContextSwitchTimeoutUs=0x01FFFFFF";
+          NVreg_RegistryDwords = "RmEngineContextSwitchTimeoutUs=0x01FFFFFF";
           NVreg_EnableS0ixPowerManagement = 1;
-          NVreg_DynamicPowerManagementVideoMemoryThreshold = 0;
+          NVreg_DynamicPowerManagementVideoMemoryThreshold = 1024;
+          NVreg_S0ixPowerManagementVideoMemoryThreshold = 1024;
         };
         prime = {
           # Dummy values

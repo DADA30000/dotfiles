@@ -922,28 +922,19 @@ in
       enable = true;
       pd.enable = true;
       settings = {
-        RADEON_DPM_PERF_LEVEL_ON_AC = "high";
-        CPU_ENERGY_PERF_POLICY_ON_AC = "performance";
-
         CPU_DRIVER_OPMODE_ON_AC = "active";
         CPU_DRIVER_OPMODE_ON_BAT = "active";
         CPU_DRIVER_OPMODE_ON_SAV = "active";
-
         CPU_SCALING_GOVERNOR_ON_AC = "performance";
         CPU_SCALING_GOVERNOR_ON_BAT = "powersave";
         CPU_SCALING_GOVERNOR_ON_SAV = "powersave";
-
         CPU_BOOST_ON_AC = 1;
         CPU_BOOST_ON_BAT = 1;
         CPU_BOOST_ON_SAV = 0;
-
+        PCIE_ASPM_ON_AC = "performance";
         PCIE_ASPM_ON_SAV = "powersupersave";
         AMDGPU_ABM_LEVEL_ON_BAT = 0;
         AMDGPU_ABM_LEVEL_ON_SAV = 4;
-        WIFI_PWR_ON_BAT = "off";
-        SOUND_POWER_SAVE_ON_AC = 0;
-        USB_EXCLUDE_AUDIO = 0;
-        #USB_AUTOSUSPEND = 1;
       };
     };
 
