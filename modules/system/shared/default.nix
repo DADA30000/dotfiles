@@ -186,7 +186,10 @@ in
     filesystems.enable = false;
     settings = {
       etc.harden-gitconfig = false;
-      debug.panic-reboot = false;
+      debug = {
+        panic-reboot = false;
+        debugfs = true;
+      };
       network = {
         random-mac = false;
         tcp-sack = true;
@@ -922,6 +925,7 @@ in
       enable = true;
       pd.enable = true;
       settings = {
+        USB_AUTOSUSPEND = 0;
         CPU_DRIVER_OPMODE_ON_AC = "active";
         CPU_DRIVER_OPMODE_ON_BAT = "active";
         CPU_DRIVER_OPMODE_ON_SAV = "active";

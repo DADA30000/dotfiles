@@ -468,8 +468,8 @@ in
       })
 
       (lib.mkIf config.services.accounts-daemon.enable {
-        accounts-daemon.serviceConfig = (
-          mkDefaults {
+        accounts-daemon.serviceConfig =
+          (mkDefaults {
             NoNewPrivileges = true;
             ProtectClock = true;
             ProtectHostname = true;
@@ -483,32 +483,37 @@ in
             InaccessiblePaths = noSystemdPriv;
             SystemCallErrorNumber = "EPERM";
             UMask = "0077";
-          }
-        ) // {
-          # Replace upstream ~@mount denylist with strict allowlist
-          SystemCallFilter = lib.mkForce [
-            ""
-            "@system-service"
-            "~@mount"
-            "~@privileged"
-            "~@resources"
-          ];
-        };
+          })
+          // {
+            # Replace upstream ~@mount denylist with strict allowlist
+            SystemCallFilter = lib.mkForce [
+              ""
+              "@system-service"
+              "~@mount"
+              "~@privileged"
+              "~@resources"
+            ];
+          };
       })
 
       (lib.mkIf config.services.usbguard.enable {
         # libqb IPC uses abstract @usbguard socket + /dev/shm/qb-* (needs shared IPC/netns)
-        usbguard.serviceConfig = mkDefaults {
-          KeyringMode = "private";
-          ProtectClock = true;
-          ProtectHostname = true;
-          ProtectKernelLogs = true;
-          ProtectKernelTunables = true;
-          ProtectProc = "invisible";
-          ProcSubset = "pid";
-          RestrictSUIDSGID = true;
-          InaccessiblePaths = noDbusOrSystemd;
-        };
+        usbguard.serviceConfig =
+          (mkDefaults {
+            RestrictSUIDSGID = true;
+            OOMScoreAdjust = -1000;
+            KeyringMode = "private";
+            ProtectClock = true;
+            ProtectHostname = true;
+            ProtectKernelLogs = true;
+            ProtectKernelTunables = true;
+            ProtectProc = "invisible";
+            ProcSubset = "pid";
+            InaccessiblePaths = noDbusOrSystemd;
+          })
+          // {
+            ProtectSystem = lib.mkForce "strict";
+          };
         usbguard-dbus.serviceConfig = mkDefaults (
           tight
           // {
