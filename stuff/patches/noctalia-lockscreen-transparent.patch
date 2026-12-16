@@ -195,7 +195,7 @@ index bab3d2f..ee5f104 100644
            .glyph = "keyboard",
            .fontSize = Style::fontSizeCaption,
 -          .variant = ButtonVariant::Secondary,
-+          .variant = ButtonVariant::Default,
++          .variant = ButtonVariant::Primary,
            .visible = false,
            .onClick =
                [this] {
@@ -419,15 +419,7 @@ index bab3d2f..ee5f104 100644
      }
    }
  
-@@ -1634,6 +1732,7 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
-   }
- 
-   if (showLayoutChip) {
-+    m_layoutChip->setSurfaceOpacity(loginStyle.inputOpacity);
-     m_layoutChip->setStyleRadius(loginStyle.inputRadius);
-     m_layoutChip->setMaxWidth(kLayoutChipMaxWidth);
-     m_layoutChip->setFontSize(captionSize);
-@@ -2087,6 +2186,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
+@@ -2087,6 +2185,9 @@ std::string LockSurface::resolveStatusText(const lockscreen_login_box::LoginBoxS
  }
  
  void LockSurface::applyWallpaperTexture() {
@@ -437,7 +429,7 @@ index bab3d2f..ee5f104 100644
    if (usesDesktopCaptureBackground()) {
      applyBlurredDesktopTexture();
      if (m_blurredDesktopTexture.id != 0) {
-@@ -2219,7 +2321,7 @@ void LockSurface::releaseCaptureTextures() {
+@@ -2219,7 +2320,7 @@ void LockSurface::releaseCaptureTextures() {
  }
  
  void LockSurface::applyBlurredDesktopTexture() {

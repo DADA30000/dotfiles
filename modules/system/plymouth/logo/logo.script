@@ -103,6 +103,7 @@ stars_n = 0;
 
 //full_msg = "";
 msgs_line = [NULL,NULL,NULL,NULL,NULL];
+msgs_text = ["","","","",""];
 
 /**/
 
@@ -326,6 +327,23 @@ fun strlen(string) {
 
 }
   
+fun layoutMessages() {
+
+	dist = 1;
+
+	for(i = 0; i < 5; i++) {
+
+		if (msgs_line[i] != NULL) {
+
+			msgs_line[i].SetPosition(screen_x + (screen_width / 2) - (msgs_line[i].GetImage().GetWidth() / 2), screen_y + (screen_height - msgs_line[i].GetImage().GetHeight()) - 20*dist);
+			dist++;
+
+		}
+
+	}
+
+}
+
 /*
  * This function will display the most current message */
 fun messageHandler(msg) {
@@ -350,27 +368,52 @@ fun messageHandler(msg) {
 	for(i = 4; i > 0; i--) {
 
 		msgs_line[i] = msgs_line[i - 1];
+		msgs_text[i] = msgs_text[i - 1];
 	
 	}
 	
 	msgs_line[0] = Sprite(Image.Text(msg, 1, 1, 1));
-	
-	dist = 1;
-	
+	msgs_text[0] = msg;
+
+	layoutMessages();
+
+}
+
+Plymouth.SetMessageFunction(messageHandler);
+
+fun hideMessageHandler(msg) {
+
+	if ((msg == "") || !msg) {
+
+		return 0;
+
+	}
+
+	if (msg.SubString(0, 5) == "keys:") {
+
+		msg = msg.SubString(5, strlen(msg));
+
+	}
+
+	if (msg.SubString(0, 17) == "fsckd-cancel-msg:")
+		msg = msg.SubString(17, strlen(msg));
+
 	for(i = 0; i < 5; i++) {
 
-		if (msgs_line[i] != NULL) {
+		if (msgs_text[i] == msg) {
 
-			msgs_line[i].SetPosition(screen_x + (screen_width / 2) - (msgs_line[i].GetImage().GetWidth() / 2), screen_y + (screen_height - msgs_line[i].GetImage().GetHeight()) - 20*dist);
-			dist++;
+			msgs_line[i] = NULL;
+			msgs_text[i] = "";
 
 		}
 
 	}
 
+	layoutMessages();
+
 }
 
-Plymouth.SetMessageFunction(messageHandler);
+Plymouth.SetHideMessageFunction(hideMessageHandler);
 
 /**/
 
