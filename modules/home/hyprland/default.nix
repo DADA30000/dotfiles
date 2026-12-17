@@ -8,6 +8,16 @@
 }:
 let
   cfg = config.hyprland;
+  oo7PortalPatched = pkgs.oo7-portal.overrideAttrs (prev: {
+    postPatch = (prev.postPatch or "") + ''
+      substituteInPlace "$cargoDepsCopy"/source-registry-0/ashpd-*/src/desktop/secret.rs \
+        --replace-fail \
+          '#[serde(with = "optional", skip_serializing_if = "Option::is_none")]
+          token: Option<String>,' \
+          '#[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+          token: Option<String>,'
+    '';
+  });
   hyprlandPreviewSharePickerPkg = pkgs.hyprland-preview-share-picker.overrideAttrs (prev: {
     patches = (prev.patches or [ ]) ++ [ ../../../stuff/patches/hyprland-preview-share-picker.patch ];
     nativeBuildInputs = (prev.nativeBuildInputs or [ ]) ++ [
@@ -757,7 +767,7 @@ in
         };
         extraPortals = [
           pkgs.xdg-desktop-portal-gtk
-          pkgs.oo7-portal
+          oo7PortalPatched
         ];
       };
     };
@@ -841,7 +851,7 @@ in
         Service = {
           Type = "dbus";
           BusName = "org.freedesktop.impl.portal.desktop.oo7";
-          ExecStart = "${pkgs.oo7-portal}/libexec/oo7-portal";
+          ExecStart = "${oo7PortalPatched}/libexec/oo7-portal";
 
           NoNewPrivileges = true;
           ProtectSystem = "strict";

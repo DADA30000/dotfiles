@@ -55,7 +55,7 @@ let
       pname = "sing-box-extended";
       inherit version src;
       patches = [ ../../../stuff/patches/sing-box.patch ];
-      vendorHash = "sha256-MPPPgYDVIRayKkaBJ/ezFGDzCax4LdusTwXAhck4gCQ=";
+      vendorHash = "sha256-Un1/UDplYkJRKXAW6NgsivOUe3AhuUAx3/uhXpJ2qbQ=";
       overrideModAttrs = _: {
         name = "sing-box-extended-go-modules-${
           builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")

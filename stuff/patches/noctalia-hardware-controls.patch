@@ -1,37 +1,26 @@
 diff --git a/src/shell/control_center/tabs/monitor_tab.cpp b/src/shell/control_center/tabs/monitor_tab.cpp
-index a634dbb..7634f78 100644
+index e163e77..cb6ea12 100644
 --- a/src/shell/control_center/tabs/monitor_tab.cpp
 +++ b/src/shell/control_center/tabs/monitor_tab.cpp
-@@ -1,18 +1,26 @@
- #include "shell/control_center/tabs/monitor_tab.h"
+@@ -15,6 +15,15 @@
+ #include <memory>
+ #include <string>
  
- #include "config/config_service.h"
 +#include "system/process.h"
- #include "i18n/i18n.h"
- #include "render/core/renderer.h"
- #include "shell/panel/panel_button_style.h"
- #include "system/brightness_service.h"
- #include "ui/builders.h"
 +#include "ui/controls/button.h"
 +#include "ui/controls/input.h"
- #include "ui/controls/scroll_view.h"
- #include "ui/palette.h"
- 
- #include <algorithm>
- #include <cmath>
 +#include <format>
- #include <memory>
 +#include <mutex>
 +#include <nlohmann/json.hpp>
- #include <string>
 +#include <thread>
 +#include <unordered_map>
- 
++
  using namespace control_center;
  
-@@ -22,6 +30,68 @@ namespace {
-   constexpr auto kBrightnessCommitInterval = std::chrono::milliseconds(16);
-   constexpr auto kBrightnessStateHoldoff = std::chrono::milliseconds(180);
+ namespace {
+@@ -55,6 +64,113 @@ namespace {
+     return std::to_string(static_cast<int>(std::round(brightness * 100.0F))) + "%";
+   }
  
 +  std::string runHyprctl(const std::vector<std::string>& args) {
 +    auto r = process::runSync(args);
@@ -95,13 +84,6 @@ index a634dbb..7634f78 100644
 +    }).detach();
 +  }
 +
-   std::string buildDisplayListKey(const std::vector<BrightnessDisplay>& displays) {
-     std::string key;
-     for (const auto& d : displays) {
-@@ -32,6 +102,39 @@ namespace {
-     return key;
-   }
- 
 +  static std::unordered_map<std::string, double> s_cachedHz;
 +  static std::mutex s_hzMutex;
 +  static std::chrono::steady_clock::time_point s_lastHzQuery{};
@@ -135,36 +117,40 @@ index a634dbb..7634f78 100644
 +    return 0.0;
 +  }
 +
-   std::string formatDisplayInfo(const BrightnessDisplay& display) {
-     // Show the native hardware resolution; the fractionally-scaled logical size confuses
-     // users who expect the panel's real pixel count. The scale is surfaced separately below.
-@@ -44,17 +147,23 @@ namespace {
-       resolutionText = std::to_string(width) + "x" + std::to_string(height);
-     }
- 
++  std::string formatDisplayInfoWithHz(const BrightnessDisplay& display) {
++    std::string base = formatDisplayInfo(display);
 +    const double hz = getCachedMonitorHz(display.id);
-+    std::string hzText;
-+    if (hz > 0.0) {
-+      hzText = std::format("@ {:.0F} Гц ", hz);
++    if (hz <= 0.0) {
++      return base;
 +    }
++    if (const auto pos = base.find(" @ "); pos != std::string::npos) {
++      return std::format("{} @ {:.0F} Гц ({})", base.substr(0, pos), hz, base.substr(pos + 3));
++    }
++    return std::format("{} @ {:.0F} Гц", base, hz);
++  }
 +
-     const int logicalWidth = display.logicalWidth;
-     const int logicalHeight = display.logicalHeight;
-     if (physicalWidth <= 0 || physicalHeight <= 0 || logicalWidth <= 0 || logicalHeight <= 0) {
--      return resolutionText;
-+      return resolutionText + " " + hzText;
-     }
+ } // namespace
  
-     const double scaleX = static_cast<double>(physicalWidth) / static_cast<double>(logicalWidth);
-     const double scaleY = static_cast<double>(physicalHeight) / static_cast<double>(logicalHeight);
-     const double scale = std::max(0.01, (scaleX + scaleY) * 0.5);
-     const int scalePercent = static_cast<int>(std::lround(scale * 100.0));
--    return resolutionText + " @ " + std::to_string(scalePercent) + "%";
-+    return resolutionText + " " + hzText + "(" + std::to_string(scalePercent) + "%)";
-   }
+ MonitorTab::MonitorTab(BrightnessService* brightness, ConfigService* config)
+@@ -211,7 +327,7 @@ void MonitorTab::doUpdate(Renderer& renderer) {
  
-   std::string formatBrightnessValue(const BrightnessDisplay& display, float brightness) {
-@@ -410,6 +519,43 @@ void MonitorTab::rebuildCards(Renderer& /*renderer*/) {
+     card.slider->setEnabled(display->controllable);
+ 
+-    const std::string infoText = formatDisplayInfo(*display);
++    const std::string infoText = formatDisplayInfoWithHz(*display);
+     if (card.detailsLabel != nullptr && card.lastDisplayInfo != infoText) {
+       card.detailsLabel->setText(infoText);
+       card.lastDisplayInfo = infoText;
+@@ -322,7 +438,7 @@ void MonitorTab::rebuildCards(Renderer& /*renderer*/) {
+     );
+     card->addChild(std::move(headerRow));
+ 
+-    const std::string infoText = formatDisplayInfo(display);
++    const std::string infoText = formatDisplayInfoWithHz(display);
+     Label* detailsLabelPtr = nullptr;
+     card->addChild(
+         ui::label({
+@@ -401,6 +517,43 @@ void MonitorTab::rebuildCards(Renderer& /*renderer*/) {
  
      card->addChild(std::move(sliderRow));
  
@@ -209,49 +195,35 @@ index a634dbb..7634f78 100644
      m_cardsLayout->addChild(std::move(card));
  
 diff --git a/src/shell/control_center/tabs/power_tab.cpp b/src/shell/control_center/tabs/power_tab.cpp
-index 56781d1..8426e36 100644
+index 56781d1..15db1bd 100644
 --- a/src/shell/control_center/tabs/power_tab.cpp
 +++ b/src/shell/control_center/tabs/power_tab.cpp
-@@ -1,21 +1,38 @@
- #include "shell/control_center/tabs/power_tab.h"
+@@ -17,6 +17,24 @@
+ #include <optional>
+ #include <string>
  
 +#include "core/deferred_call.h"
-+#include "system/process.h"
- #include "dbus/power/power_profiles_service.h"
- #include "dbus/upower/upower_service.h"
- #include "i18n/i18n.h"
- #include "render/core/renderer.h"
 +#include "shell/panel/panel_manager.h"
 +#include "system/nvidia_status.h"
- #include "time/time_format.h"
- #include "ui/builders.h"
++#include "system/process.h"
 +#include "ui/controls/button.h"
 +#include "ui/controls/input.h"
 +#include "ui/controls/segmented.h"
- #include "ui/controls/toggle.h"
- #include "ui/palette.h"
 +#include "util/file_utils.h"
 +#include "util/string_utils.h"
- 
- #include <algorithm>
- #include <chrono>
- #include <cstdint>
 +#include <cstring>
 +#include <filesystem>
- #include <format>
 +#include <fstream>
- #include <memory>
 +#include <mutex>
- #include <optional>
- #include <string>
 +#include <sys/socket.h>
 +#include <sys/un.h>
 +#include <thread>
 +#include <unistd.h>
- 
++
  using namespace control_center;
  
-@@ -60,6 +77,219 @@ namespace {
+ namespace {
+@@ -60,6 +78,219 @@ namespace {
      return state.configuredStart == state.effectiveStart && state.configuredEnd == state.effectiveEnd;
    }
  
@@ -471,7 +443,7 @@ index 56781d1..8426e36 100644
  } // namespace
  
  PowerTab::ChargeLimitMode PowerTab::classifyChargeLimit(const UPowerChargeLimitState& state) noexcept {
-@@ -139,6 +369,8 @@ std::unique_ptr<Flex> PowerTab::create() {
+@@ -139,6 +370,8 @@ std::unique_ptr<Flex> PowerTab::create() {
    content->setAlign(FlexAlign::Stretch);
    content->setGap(Style::spaceMd * scale);
  
@@ -480,7 +452,7 @@ index 56781d1..8426e36 100644
    buildStatusCard(*content, scale);
    buildProfilesCard(*content, scale);
    buildChargingCard(*content, scale);
-@@ -216,7 +448,7 @@ void PowerTab::buildStatusCard(Flex& root, float scale) {
+@@ -216,7 +449,7 @@ void PowerTab::buildStatusCard(Flex& root, float scale) {
        ui::progressBar({
            .out = &m_levelBar,
            .fill = colorSpecFromRole(ColorRole::Primary),
@@ -489,7 +461,7 @@ index 56781d1..8426e36 100644
            .radius = Style::sliderTrackHeight * scale * 0.5F,
            .progress = 0.0F,
            .height = Style::sliderTrackHeight * scale,
-@@ -327,6 +559,157 @@ void PowerTab::buildProfilesCard(Flex& root, float scale) {
+@@ -327,6 +560,157 @@ void PowerTab::buildProfilesCard(Flex& root, float scale) {
    root.addChild(std::move(card));
  }
  
@@ -647,7 +619,7 @@ index 56781d1..8426e36 100644
  void PowerTab::buildHealthCard(Flex& root, float scale) {
    if (m_upower == nullptr) {
      return;
-@@ -364,7 +747,7 @@ void PowerTab::buildHealthCard(Flex& root, float scale) {
+@@ -364,7 +748,7 @@ void PowerTab::buildHealthCard(Flex& root, float scale) {
        ui::progressBar({
            .out = &m_healthBar,
            .fill = colorSpecFromRole(ColorRole::Primary),
@@ -656,7 +628,7 @@ index 56781d1..8426e36 100644
            .radius = Style::sliderTrackHeight * scale * 0.5F,
            .progress = 0.0F,
            .height = Style::sliderTrackHeight * scale,
-@@ -395,6 +778,24 @@ void PowerTab::buildPeripheralsCard(Flex& root, float scale) {
+@@ -395,6 +779,24 @@ void PowerTab::buildPeripheralsCard(Flex& root, float scale) {
    root.addChild(std::move(card));
  }
  
@@ -681,7 +653,7 @@ index 56781d1..8426e36 100644
  void PowerTab::onClose() {
    m_root = nullptr;
    m_statusCard = nullptr;
-@@ -415,6 +816,14 @@ void PowerTab::onClose() {
+@@ -415,6 +817,14 @@ void PowerTab::onClose() {
    m_inhibitedRow = nullptr;
    m_inhibitedLabel = nullptr;
    m_healthCard = nullptr;
@@ -696,7 +668,7 @@ index 56781d1..8426e36 100644
    m_healthLabel = nullptr;
    m_healthBar = nullptr;
    m_peripheralsCard = nullptr;
-@@ -439,6 +848,14 @@ void PowerTab::doUpdate(Renderer& /*renderer*/) {
+@@ -439,6 +849,14 @@ void PowerTab::doUpdate(Renderer& /*renderer*/) {
    syncPowerProfiles();
    syncBatteryHealth();
    rebuildPeripherals();
@@ -712,24 +684,21 @@ index 56781d1..8426e36 100644
  
  void PowerTab::rebuildChargeLimits() {
 diff --git a/src/shell/control_center/tabs/power_tab.h b/src/shell/control_center/tabs/power_tab.h
-index 2db1e08..291a8b2 100644
+index 2db1e08..efcaf64 100644
 --- a/src/shell/control_center/tabs/power_tab.h
 +++ b/src/shell/control_center/tabs/power_tab.h
-@@ -2,10 +2,13 @@
- 
- #include "shell/control_center/tab.h"
- 
-+#include <atomic>
-+#include <chrono>
- #include <cstdint>
+@@ -6,6 +6,10 @@
  #include <string>
  #include <vector>
  
++#include <atomic>
++#include <chrono>
++
 +class Button;
  class Flex;
  class Glyph;
  class Label;
-@@ -53,9 +56,12 @@ private:
+@@ -53,9 +57,12 @@ private:
    void doUpdate(Renderer& renderer) override;
  
    void buildStatusCard(Flex& root, float scale);
@@ -742,7 +711,7 @@ index 2db1e08..291a8b2 100644
    void buildPeripheralsCard(Flex& root, float scale);
  
    void syncBatteryStatus();
-@@ -110,6 +116,20 @@ private:
+@@ -110,6 +117,20 @@ private:
    Label* m_healthLabel = nullptr;
    ProgressBar* m_healthBar = nullptr;
  

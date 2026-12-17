@@ -38,23 +38,62 @@ let
   hazy_orig = inputs.hazy;
   hazy = pkgs.runCommand "patch-hazy" { } ''
     cp -r --no-preserve=mode ${hazy_orig} $out
-    mv "$out/hazy.js" "$out/theme.js"
-    patch "$out/theme.js" < "${../../../stuff/patches/hazy.patch}"
+
+    cat > "$out/theme.js" <<'EOF'
+    (() => {
+      const defBg = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+      if (localStorage.getItem("hazy:startupBg") === null) localStorage.setItem("hazy:startupBg", defBg);
+      if (localStorage.getItem("UseCustomBackground") === null) localStorage.setItem("UseCustomBackground", "true");
+      if (localStorage.getItem("UseCustomColor") === null) localStorage.setItem("UseCustomColor", "true");
+      if (localStorage.getItem("CustomColor") === null) localStorage.setItem("CustomColor", "#2e7eff");
+      const makeTransparent = (el) => el?.style.setProperty("background-color", "transparent", "important");
+      const applyRoot = () => {
+        makeTransparent(document.documentElement);
+        makeTransparent(document.body);
+        const top = document.querySelector(".Root__top-container");
+        if (!top) return false;
+        makeTransparent(top);
+        makeTransparent(top.closest(".Root"));
+        return true;
+      };
+      if (!applyRoot()) {
+        const obs = new MutationObserver(() => {
+          if (applyRoot()) obs.disconnect();
+        });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    })();
+    EOF
+
+    sed -E \
+      -e 's~https://i\.imgur\.com/Wl2D0h0\.png~data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=~g' \
+      -e 's~#ffc0ea~#2e7eff~g' \
+      -e 's~#30bf63~#2e7eff~g' \
+      -e 's~(UseCustom(Background|Color)[[:space:]]*:[[:space:]]*)false~\1true~g' \
+      -e 's~(parseStored\("UseCustom(Background|Color)",[[:space:]]*)false~\1true~g' \
+      -e '/id:[[:space:]]*"UseCustom(Background|Color)"/,/\}/ s~(defVal:[[:space:]]*)false~\1true~' \
+      -e 's~!startImage\.startsWith\("data:image"\)~true~g' \
+      "$out/hazy.js" >> "$out/theme.js"
+    rm -f "$out/hazy.js"
+    grep -q 'const defImage = "data:image/png;base64,' "$out/theme.js"
+    grep -q '#2e7eff' "$out/theme.js"
+    ! grep -qE 'UseCustom(Background|Color).*false' "$out/theme.js"
+
     cp "$out/app.css" "$out/user.css"
     cat >> "$out/user.css" <<'EOF'
 
-html,
-body,
-.Root,
-.Root__top-container {
-  background-color: transparent !important;
-}
+    html,
+    body,
+    .Root,
+    .Root__top-container {
+      background-color: transparent !important;
+    }
 
-.encore-dark-theme,
-.encore-dark-theme .encore-base-set {
-  --background-base: transparent;
-}
-EOF
+    .encore-dark-theme,
+    .encore-dark-theme .encore-base-set {
+      --background-base: transparent;
+    }
+    EOF
   '';
   cfg = config.spicetify;
 in

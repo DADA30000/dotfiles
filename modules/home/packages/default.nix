@@ -520,7 +520,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-xdMcRoZrttEhf0wxRVL0PWBdlEGyUsnZkw1B+VhbKxs=";
+        vendorHash = "sha256-6GzAnx9Hs5JWLh3fSBq94t+chi7c8sQMirunaZqk4NI=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")

@@ -1,25 +1,17 @@
 diff --git a/src/shell/bar/widgets/sysmon_widget.cpp b/src/shell/bar/widgets/sysmon_widget.cpp
-index 290629f..8668d91 100644
+index 290629f..258a404 100644
 --- a/src/shell/bar/widgets/sysmon_widget.cpp
 +++ b/src/shell/bar/widgets/sysmon_widget.cpp
-@@ -6,6 +6,7 @@
- #include "render/scene/node.h"
- #include "shell/visuals/graph.h"
- #include "system/format_units.h"
-+#include "system/nvidia_status.h"
- #include "system/system_monitor_service.h"
- #include "ui/builders.h"
- #include "ui/controls/flex.h"
-@@ -13,6 +14,8 @@
- #include "ui/palette.h"
- #include "ui/style.h"
- #include "util/file_utils.h"
-+#include "util/string_utils.h"
-+#include "util/string_utils.h"
+@@ -22,6 +22,8 @@
+ #include <optional>
+ #include <vector>
  
- #include <algorithm>
- #include <array>
-@@ -115,11 +118,11 @@ namespace {
++#include "system/nvidia_status.h"
++
+ namespace {
+ 
+   std::string displaySysmonLabel(const std::string& raw, bool showUnits) {
+@@ -115,11 +117,11 @@ namespace {
          || stat == SysmonStat::DiskFree;
    }
  
@@ -36,7 +28,7 @@ index 290629f..8668d91 100644
    };
  
    double netRxFromStats(const SystemStats& stats, std::string_view interfaceName) {
-@@ -201,15 +204,9 @@ SysmonWidget::SysmonWidget(SystemMonitorService* monitor, ConfigService& configS
+@@ -201,15 +203,9 @@ SysmonWidget::SysmonWidget(SystemMonitorService* monitor, ConfigService& configS
      if (needsCpuTemp(m_stat)) {
        m_monitor->retainCpuTemp();
      }
@@ -55,7 +47,7 @@ index 290629f..8668d91 100644
      if (isDiskStat(m_stat) && !m_diskPath.empty()) {
        m_monitor->retainDiskPath(m_diskPath);
      }
-@@ -224,15 +221,9 @@ SysmonWidget::~SysmonWidget() {
+@@ -224,15 +220,9 @@ SysmonWidget::~SysmonWidget() {
      if (needsCpuTemp(m_stat)) {
        m_monitor->releaseCpuTemp();
      }
@@ -74,7 +66,7 @@ index 290629f..8668d91 100644
      if (isDiskStat(m_stat) && !m_diskPath.empty()) {
        m_monitor->releaseDiskPath(m_diskPath);
      }
-@@ -346,6 +337,13 @@ void SysmonWidget::create() {
+@@ -346,6 +336,13 @@ void SysmonWidget::create() {
      }
    }
  
@@ -88,7 +80,7 @@ index 290629f..8668d91 100644
    setRoot(std::move(container));
  
    syncVisualPalette();
-@@ -1168,10 +1166,8 @@ std::optional<std::string> SysmonWidget::formatValueFor(SysmonStat stat, const S
+@@ -1168,10 +1165,8 @@ std::optional<std::string> SysmonWidget::formatValueFor(SysmonStat stat, const S
  
    case SysmonStat::GpuVram:
      if (stats.gpuVramUsedBytes.has_value() && stats.gpuVramTotalBytes.has_value() && *stats.gpuVramTotalBytes > 0) {
@@ -101,7 +93,7 @@ index 290629f..8668d91 100644
      }
      return std::nullopt;
  
-@@ -1182,7 +1178,7 @@ std::optional<std::string> SysmonWidget::formatValueFor(SysmonStat stat, const S
+@@ -1182,7 +1177,7 @@ std::optional<std::string> SysmonWidget::formatValueFor(SysmonStat stat, const S
      return std::nullopt;
  
    case SysmonStat::RamUsed:
@@ -110,7 +102,7 @@ index 290629f..8668d91 100644
  
    case SysmonStat::RamPct:
      return std::format("{:.0F}%", stats.ramUsagePercent);
-@@ -1261,6 +1257,10 @@ bool SysmonWidget::statAvailableForTooltip(SysmonStat stat, const SystemStats& s
+@@ -1261,6 +1256,10 @@ bool SysmonWidget::statAvailableForTooltip(SysmonStat stat, const SystemStats& s
    return false;
  }
  
@@ -121,7 +113,7 @@ index 290629f..8668d91 100644
  std::vector<TooltipRow> SysmonWidget::buildTooltipRows(const std::string& currentValue) const {
    std::vector<TooltipRow> rows;
    rows.push_back({statDisplayName(m_stat), currentValue});
-@@ -1282,6 +1282,31 @@ std::vector<TooltipRow> SysmonWidget::buildTooltipRows(const std::string& curren
+@@ -1282,6 +1281,31 @@ std::vector<TooltipRow> SysmonWidget::buildTooltipRows(const std::string& curren
      }
    }
  
@@ -154,22 +146,19 @@ index 290629f..8668d91 100644
  }
  
 diff --git a/src/shell/control_center/tabs/system_tab.cpp b/src/shell/control_center/tabs/system_tab.cpp
-index ff003f8..6e309be 100644
+index ff003f8..c007c3f 100644
 --- a/src/shell/control_center/tabs/system_tab.cpp
 +++ b/src/shell/control_center/tabs/system_tab.cpp
-@@ -6,9 +6,12 @@
- #include "system/distro_info.h"
- #include "system/format_units.h"
- #include "system/hardware_info.h"
-+#include "system/nvidia_status.h"
- #include "system/system_monitor_service.h"
- #include "time/time_format.h"
- #include "ui/builders.h"
-+#include "ui/controls/button.h"
-+#include "util/string_utils.h"
- 
- #include <algorithm>
+@@ -14,6 +14,9 @@
  #include <format>
+ #include <vector>
+ 
++#include "system/nvidia_status.h"
++#include "ui/controls/button.h"
++
+ using namespace control_center;
+ 
+ namespace {
 @@ -23,6 +26,10 @@ namespace {
    constexpr double kNetMinScaleBps = 10000.0;
    constexpr std::size_t kMaxDiskRows = 4;
@@ -764,7 +753,7 @@ index 0000000..2fa5bc4
 +
 +} // namespace noctalia::system
 diff --git a/src/system/system_monitor_service.cpp b/src/system/system_monitor_service.cpp
-index 3f95e4b..cf0f2d4 100644
+index 847b5be..d8ef980 100644
 --- a/src/system/system_monitor_service.cpp
 +++ b/src/system/system_monitor_service.cpp
 @@ -392,12 +392,24 @@ namespace {
@@ -793,7 +782,7 @@ index 3f95e4b..cf0f2d4 100644
        );
      }
  
-@@ -1298,10 +1310,10 @@ void SystemMonitorService::samplingLoop() {
+@@ -1301,10 +1313,10 @@ void SystemMonitorService::samplingLoop() {
      }
      cpuCoresWasEnabled = cpuCoresEnabled;
  
@@ -808,7 +797,7 @@ index 3f95e4b..cf0f2d4 100644
  
      if (!gpuEnabled) {
        releaseGpuReaders();
-@@ -1342,7 +1354,7 @@ void SystemMonitorService::samplingLoop() {
+@@ -1345,7 +1357,7 @@ void SystemMonitorService::samplingLoop() {
          m_latest.loadAvg15 = (*la)[2];
        }
  
@@ -817,7 +806,7 @@ index 3f95e4b..cf0f2d4 100644
          std::optional<double> cpuTemp = readCpuTempCelsius(pollCfg);
          std::scoped_lock lock{m_statsMutex};
          if (cpuTemp.has_value()) {
-@@ -1713,6 +1725,11 @@ SystemMonitorService::IntelGpuReader& SystemMonitorService::ensureIntelGpuReader
+@@ -1716,6 +1728,11 @@ SystemMonitorService::IntelGpuReader& SystemMonitorService::ensureIntelGpuReader
  }
  
  SystemMonitorService::GpuTempData SystemMonitorService::readGpuTempData(NvidiaDisplayDeviceState nvidiaDisplayState) {
@@ -829,7 +818,7 @@ index 3f95e4b..cf0f2d4 100644
    switch (nvidiaDisplayState) {
    case NvidiaDisplayDeviceState::Active: {
      const auto nvml = ensureNvmlReader().readGpuTempSensor();
-@@ -1790,6 +1807,9 @@ SystemMonitorService::GpuTempData SystemMonitorService::readGpuTempData(NvidiaDi
+@@ -1793,6 +1810,9 @@ SystemMonitorService::GpuTempData SystemMonitorService::readGpuTempData(NvidiaDi
  }
  
  SystemMonitorService::GpuUsageData SystemMonitorService::readGpuUsageData(NvidiaDisplayDeviceState nvidiaDisplayState) {
@@ -839,7 +828,7 @@ index 3f95e4b..cf0f2d4 100644
    switch (nvidiaDisplayState) {
    case NvidiaDisplayDeviceState::Active:
      if (const auto gpuUsage = ensureNvmlReader().readGpuUsagePercent(); gpuUsage.has_value()) {
-@@ -1860,6 +1880,11 @@ std::optional<SystemMonitorService::GpuVramData> SystemMonitorService::readIntel
+@@ -1863,6 +1883,11 @@ std::optional<SystemMonitorService::GpuVramData> SystemMonitorService::readIntel
  
  std::optional<SystemMonitorService::GpuVramData>
  SystemMonitorService::readGpuVramData(NvidiaDisplayDeviceState nvidiaDisplayState) {

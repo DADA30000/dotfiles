@@ -1550,6 +1550,8 @@ let
         "/run/current-system"
         "/etc/xdg"
         "/etc/alsa"
+        "/etc/egl"
+        "/etc/nvidia"
         "/etc/fonts"
         "/etc/localtime"
         "/etc/zoneinfo"
