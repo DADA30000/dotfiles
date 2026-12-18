@@ -170,9 +170,8 @@ if [[ -d "$PREFIX_DIR" ]]; then
     echo "Please migrate or remove legacy prefix contents." >&2
     exit 1
   fi
-else
-  mkdir -p "$PREFIX_DIR/upper" "$PREFIX_DIR/.work" "$PREFIX_DIR/sandbox"
 fi
+mkdir -p "$PREFIX_DIR/upper" "$PREFIX_DIR/.work" "$PREFIX_DIR/sandbox"
 
 %{{{pkgs.libnotify}}}/bin/notify-send "Starting UMU" "Launching $prefix_name"
 
