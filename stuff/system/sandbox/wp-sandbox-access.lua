@@ -32,6 +32,8 @@ local links_om = ObjectManager { Interest { type = "link" } }
 
 local node_cache = {}
 local stream_output_owners = {}
+local jack_sink_owners = {}
+local jack_source_owners = {}
 local client_meta_cache = {}
 local client_seen = {}
 local remembered_stream_audio = {}
@@ -41,16 +43,26 @@ local prev_video_clients = {}
 local publish_idle_id = nil
 local schedule_publish
 
-local function adjust_stream_output_owner (client_id, delta)
+local function adjust_owner_count (tbl, client_id, delta)
   if not client_id then
     return
   end
-  local next_count = (stream_output_owners[client_id] or 0) + delta
+  local next_count = (tbl[client_id] or 0) + delta
   if next_count > 0 then
-    stream_output_owners[client_id] = next_count
+    tbl[client_id] = next_count
   else
-    stream_output_owners[client_id] = nil
+    tbl[client_id] = nil
   end
+end
+
+local function is_jack_sink_node (mc)
+  return mc == "Audio/Sink"
+end
+
+local function is_jack_source_node (mc, nname)
+  return mc == "Audio/Source"
+      or (mc == "Audio/Source/Virtual" and nname ~= "sandbox-null-mic")
+      or mc == "Audio/Duplex"
 end
 
 local function record_node (node)
@@ -59,22 +71,37 @@ local function record_node (node)
     return
   end
   local prev = node_cache[id]
-  if prev and prev.media_class == "Stream/Output/Audio" then
-    adjust_stream_output_owner (prev.client_id, -1)
+  if prev then
+    if prev.media_class == "Stream/Output/Audio" then
+      adjust_owner_count (stream_output_owners, prev.client_id, -1)
+    end
+    if is_jack_sink_node (prev.media_class) then
+      adjust_owner_count (jack_sink_owners, prev.client_id, -1)
+    end
+    if is_jack_source_node (prev.media_class, prev.node_name) then
+      adjust_owner_count (jack_source_owners, prev.client_id, -1)
+    end
   end
 
   local client_id = tonumber (node.properties["client.id"])
   local mc = node.properties["media.class"]
+  local nname = node.properties["node.name"]
   node_cache[id] = {
     client_id = client_id,
     media_class = mc,
-    node_name = node.properties["node.name"],
+    node_name = nname,
     node_desc = node.properties["node.description"] or node.properties["node.nick"],
     media_name = node.properties["media.name"],
     media_role = node.properties["media.role"],
   }
   if mc == "Stream/Output/Audio" then
-    adjust_stream_output_owner (client_id, 1)
+    adjust_owner_count (stream_output_owners, client_id, 1)
+  end
+  if is_jack_sink_node (mc) then
+    adjust_owner_count (jack_sink_owners, client_id, 1)
+  end
+  if is_jack_source_node (mc, nname) then
+    adjust_owner_count (jack_source_owners, client_id, 1)
   end
 end
 
@@ -87,8 +114,16 @@ local function unrecord_node (node)
   node_cache[id] = nil
   remembered_stream_audio[id] = nil
   remembered_video_cat[id] = nil
-  if prev and prev.media_class == "Stream/Output/Audio" then
-    adjust_stream_output_owner (prev.client_id, -1)
+  if prev then
+    if prev.media_class == "Stream/Output/Audio" then
+      adjust_owner_count (stream_output_owners, prev.client_id, -1)
+    end
+    if is_jack_sink_node (prev.media_class) then
+      adjust_owner_count (jack_sink_owners, prev.client_id, -1)
+    end
+    if is_jack_source_node (prev.media_class, prev.node_name) then
+      adjust_owner_count (jack_source_owners, prev.client_id, -1)
+    end
   end
   return prev
 end
@@ -202,6 +237,27 @@ local function client_has_stream_output (client_id)
   return false
 end
 
+local function client_has_jack_target (client_id, opts)
+  if opts.allow_sinks and jack_sink_owners[client_id] then
+    return true
+  end
+  if opts.allow_sources and jack_source_owners[client_id] then
+    return true
+  end
+  for node in nodes_om:iterate {
+    Constraint { "client.id", "=", tostring (client_id) },
+  } do
+    record_node (node)
+    local mc = node.properties["media.class"]
+    local nname = node.properties["node.name"]
+    if (opts.allow_sinks and is_jack_sink_node (mc))
+        or (opts.allow_sources and is_jack_source_node (mc, nname)) then
+      return true
+    end
+  end
+  return false
+end
+
 local function get_camera_permissions ()
   if not camera_permissions_loaded and pps_plugin then
     cached_camera_permissions = pps_plugin:call ("lookup", "devices", "camera")
@@ -266,6 +322,11 @@ local function add_common_own_rules (pm, opts)
           and client_allows_stream_audio (opts.stream_mode, cid)
           and not same_sandbox_ids (cid, tid)
           and client_has_stream_output (tid) then
+        return Perm.R
+      end
+      if opts.allow_link_factory
+          and not is_restricted_client_id (tid)
+          and client_has_jack_target (tid, opts) then
         return Perm.R
       end
       return Perm.NONE
@@ -514,6 +575,7 @@ local pms = {
   camera_portal = camera_portal_pm,
 }
 local stream_pms = {}
+local jack_pms = {}
 
 local function pm_key (is_jack, mic_eff, stream_mode)
   return (is_jack and "jack" or "native") .. ":" .. mic_eff .. ":" .. stream_mode
@@ -537,6 +599,9 @@ for _, is_jack in ipairs ({ false, true }) do
       if stream_mode ~= "off" then
         table.insert (stream_pms, pm)
       end
+      if is_jack then
+        table.insert (jack_pms, pm)
+      end
     end
   end
 end
@@ -549,6 +614,12 @@ end
 
 local function refresh_stream_pms ()
   for _, pm in ipairs (stream_pms) do
+    pm:update_permissions ()
+  end
+end
+
+local function refresh_jack_pms ()
+  for _, pm in ipairs (jack_pms) do
     pm:update_permissions ()
   end
 end
@@ -1126,15 +1197,24 @@ end
 
 nodes_om:connect ("object-added", function (_, node)
   record_node (node)
-  if node.properties["media.class"] == "Stream/Output/Audio" then
+  local mc = node.properties["media.class"]
+  local nname = node.properties["node.name"]
+  if mc == "Stream/Output/Audio" then
     refresh_stream_pms ()
+  elseif is_jack_sink_node (mc) or is_jack_source_node (mc, nname) then
+    refresh_jack_pms ()
   end
   schedule_publish ()
 end)
 nodes_om:connect ("object-removed", function (_, node)
   local prev = unrecord_node (node)
-  if prev and prev.media_class == "Stream/Output/Audio" then
-    refresh_stream_pms ()
+  if prev then
+    if prev.media_class == "Stream/Output/Audio" then
+      refresh_stream_pms ()
+    elseif is_jack_sink_node (prev.media_class)
+        or is_jack_source_node (prev.media_class, prev.node_name) then
+      refresh_jack_pms ()
+    end
   end
   schedule_publish ()
 end)
@@ -1157,17 +1237,8 @@ end)
 
 local function is_jack_session_alive (key)
   if key:sub (1, 7) == "cgroup:" then
-    if io and io.open then
-      local rel = key:sub (8)
-      if rel:sub (1, 1) ~= "/" then
-        rel = "/" .. rel
-      end
-      local f = io.open ("/sys/fs/cgroup" .. rel .. "/cgroup.procs", "r")
-      if f then
-        f:close ()
-        return true
-      end
-      return false
+    if mic_portal then
+      return mic_portal:call ("is-cgroup-alive", key:sub (8)) == true
     end
     for _, active_key in pairs (jack_client_keys) do
       if active_key == key then

@@ -49,6 +49,7 @@ enum
   ACTION_START_SCREENSHARE_REPICK,
   ACTION_CLEAR_SCREENSHARE_REPICK,
   ACTION_GET_REPICK_TARGET,
+  ACTION_IS_CGROUP_ALIVE,
   SIGNAL_RESPONSE,
   SIGNAL_PRIVACY_ACTION,
   SIGNAL_REFRESH_PERMISSIONS,
@@ -557,6 +558,32 @@ wp_mic_portal_plugin_get_repick_target (WpMicPortalPlugin *self,
     return 0;
   return GPOINTER_TO_UINT (
       g_hash_table_lookup (self->repick_targets, GUINT_TO_POINTER (client_id)));
+}
+
+static gboolean
+wp_mic_portal_plugin_is_cgroup_alive (WpMicPortalPlugin *self,
+    const gchar *cgroup)
+{
+  (void) self;
+  if (!cgroup || *cgroup == '\0')
+    return FALSE;
+
+  const gchar *rel = cgroup;
+  const gchar *dcolon = strstr (rel, "::");
+  if (dcolon)
+    rel = dcolon + 2;
+
+  g_autofree gchar *clean = g_strdup (rel);
+  g_strchomp (clean);
+  if (*clean != '/' || strstr (clean, "..") != NULL)
+    return FALSE;
+
+  g_autofree gchar *events_path = g_strdup_printf ("/sys/fs/cgroup%s/cgroup.events", clean);
+  g_autofree gchar *contents = NULL;
+  if (!g_file_get_contents (events_path, &contents, NULL, NULL) || !contents)
+    return FALSE;
+
+  return strstr (contents, "populated 1") != NULL;
 }
 
 typedef struct
@@ -1558,6 +1585,13 @@ wp_mic_portal_plugin_class_init (WpMicPortalPluginClass *klass)
       (GCallback) wp_mic_portal_plugin_get_repick_target,
       NULL, NULL, NULL,
       G_TYPE_UINT, 1, G_TYPE_UINT);
+
+  signals[ACTION_IS_CGROUP_ALIVE] = g_signal_new_class_handler (
+      "is-cgroup-alive", G_TYPE_FROM_CLASS (klass),
+      G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION,
+      (GCallback) wp_mic_portal_plugin_is_cgroup_alive,
+      NULL, NULL, NULL,
+      G_TYPE_BOOLEAN, 1, G_TYPE_STRING);
 
   signals[SIGNAL_RESPONSE] = g_signal_new (
       "response", G_TYPE_FROM_CLASS (klass),
