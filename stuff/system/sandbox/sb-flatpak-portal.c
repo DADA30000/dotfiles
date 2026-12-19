@@ -502,15 +502,10 @@ static gchar *
 resolve_portal_socket_path (const gchar *app_id)
 {
   const gchar *rt = g_get_user_runtime_dir ();
-  gchar *p1 = g_build_filename (rt, ".nixpak", app_id, "runtime", "flatpak-portal.sock", NULL);
-  if (g_file_test (p1, G_FILE_TEST_EXISTS))
-    return p1;
-  g_free (p1);
-
-  gchar *p2 = g_build_filename (rt, "sb-run", app_id, "flatpak-portal.sock", NULL);
-  if (g_file_test (p2, G_FILE_TEST_EXISTS))
-    return p2;
-  g_free (p2);
+  gchar *path = g_build_filename (rt, ".nixpak", app_id, "flatpak-portal.sock", NULL);
+  if (g_file_test (path, G_FILE_TEST_EXISTS))
+    return path;
+  g_free (path);
   return NULL;
 }
 

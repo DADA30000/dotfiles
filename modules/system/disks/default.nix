@@ -80,7 +80,6 @@ let
       ".local/state/wireplumber"
       ".local/share/zsh"
       ".local/share/icons"
-      ".local/share/gnupg"
       ".local/share/direnv"
       ".local/share/keyrings"
       ".local/share/containers"
@@ -101,10 +100,7 @@ let
       ".config/qBittorrent"
       ".config/nvim/undodir"
       ".config/net.imput.helium"
-      ".cache/nvidia"
-      ".cache/mesa_shader_cache"
       ".cache/flake-lock-backups"
-      ".cache/radv_builtin_shaders"
     ];
   };
 in

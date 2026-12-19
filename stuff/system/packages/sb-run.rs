@@ -2043,6 +2043,7 @@ struct DbusProxyHandle {
 #[derive(Default)]
 struct HelperProcesses {
     wayland_proxy: Option<WaylandProxyHandle>,
+    xwayland_satellite: Option<Child>,
     dbus_proxy: Option<DbusProxyHandle>,
     system_dbus_proxy: Option<DbusProxyHandle>,
     singbox_bridge: Option<Child>,
@@ -3019,7 +3020,8 @@ fn validate_subsystem_modes(cfg: &SandboxConfig) {
         &cfg.clipboard_filter.notify.settings.urgency,
         &["low", "normal", "critical"],
     );
-    if cfg.wayland_mode == "sandboxed"
+    if (cfg.wayland_mode == "sandboxed"
+        || (cfg.wayland_mode == "off" && cfg.x11_mode == "sandboxed"))
         && cfg.clipboard_filter.enable
         && cfg.clipboard_filter.self_cfg.enable
         && cfg.clipboard_filter.self_cfg.key_combo.enable
@@ -3195,7 +3197,8 @@ fn validate_required_binaries(cfg: &SandboxConfig) {
     if cfg.network == "sandboxed" {
         require_binary(&cfg.pasta_bin, "pasta");
     }
-    if cfg.wayland_mode == "sandboxed" {
+    if cfg.wayland_mode == "sandboxed" || (cfg.wayland_mode == "off" && cfg.x11_mode == "sandboxed")
+    {
         if cfg.wayland_protocols_file.as_os_str().is_empty()
             || !cfg.wayland_protocols_file.is_file()
         {
@@ -5638,6 +5641,12 @@ fn add_audio_display_binds(
         let disp = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
         cmd.arg("--setenv").arg("DISPLAY").arg(&disp);
     } else if cfg.x11_mode == "sandboxed" {
+        if cfg.wayland_mode == "off" {
+            let x11_dir = sandbox_runtime
+                .parent()
+                .map_or_else(|| sandbox_runtime.join("x11"), |p| p.join("x11"));
+            cmd.arg("--ro-bind").arg(&x11_dir).arg("/tmp/.X11-unix");
+        }
         cmd.arg("--setenv").arg("DISPLAY").arg(":0");
     } else {
         cmd.arg("--unsetenv").arg("DISPLAY");
@@ -6106,7 +6115,7 @@ fn add_bwrap_executor_args(
         }
     }
 
-    if cfg.x11_mode == "sandboxed" {
+    if cfg.x11_mode == "sandboxed" && cfg.wayland_mode != "off" {
         cmd.arg("--x11-mode")
             .arg("sandboxed")
             .arg("--xwayland-bin")
@@ -8657,7 +8666,8 @@ fn run_wayland_proxy_loop(
 }
 
 fn start_wayland_proxy(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<WaylandProxyHandle> {
-    if cfg.wayland_mode != "sandboxed" {
+    let xwl_only = cfg.wayland_mode == "off" && cfg.x11_mode == "sandboxed";
+    if cfg.wayland_mode != "sandboxed" && !xwl_only {
         return None;
     }
     let proto = WaylandProtoTable::load(&cfg.wayland_protocols_file);
@@ -8672,8 +8682,13 @@ fn start_wayland_proxy(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<Wayl
     };
 
     let close_w = register_wayland_security_context(cfg, &paths.wayland_upstream_sock);
-    let proxy_sock = paths.runtime.join("wayland-secure");
+    let proxy_sock = if xwl_only {
+        paths.xwayland_wl_sock.clone()
+    } else {
+        paths.runtime.join("wayland-secure")
+    };
     let _ = fs::remove_file(&proxy_sock);
+    let _ = fs::remove_file(proxy_sock.with_extension("lock"));
     let _ = fs::remove_file(paths.runtime.join("wayland-secure.lock"));
     let proxy_listener = UnixListener::bind(&proxy_sock).unwrap_or_else(|e| {
         fail_exit(&format!(
@@ -8950,12 +8965,58 @@ fn resolve_sandbox_home(cfg: &SandboxConfig, runtime_base: &str) -> PathBuf {
     )
 }
 
+fn start_host_xwayland_satellite(cfg: &SandboxConfig, paths: &SandboxPaths) -> Option<Child> {
+    if cfg.wayland_mode != "off" || cfg.x11_mode != "sandboxed" {
+        return None;
+    }
+    let _ = fs::remove_dir_all(&paths.xwayland_x11_dir);
+    fs::create_dir_all(&paths.xwayland_x11_dir).unwrap_or_else(|e| {
+        fail_exit(&format!(
+            "failed to create X11 socket dir '{}': {e}",
+            paths.xwayland_x11_dir.display()
+        ))
+    });
+    let _ = fs::set_permissions(&paths.xwayland_x11_dir, fs::Permissions::from_mode(0o700));
+    let x_sock_path = paths.xwayland_x11_dir.join("X0");
+    let listener = UnixListener::bind(&x_sock_path).unwrap_or_else(|e| {
+        fail_exit(&format!(
+            "failed to bind X11 socket '{}': {e}",
+            x_sock_path.display()
+        ))
+    });
+    let _ = fs::set_permissions(&x_sock_path, fs::Permissions::from_mode(0o600));
+    let listen_fd = listener.as_raw_fd();
+
+    let mut cmd = Command::new(&cfg.xwayland_satellite_bin);
+    cmd.args(["-nolisten", "local", "-listenfd", &listen_fd.to_string()])
+        .env("WAYLAND_DISPLAY", &paths.xwayland_wl_sock)
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::null())
+        .process_group(0);
+    unsafe {
+        cmd.pre_exec(move || {
+            restore_child_signals_pre_exec();
+            let _ = fcntl(listen_fd, 2, 0);
+            Ok(())
+        });
+    }
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| fail_exit(&format!("failed to spawn xwayland-satellite: {e}")));
+    drop(listener);
+    Some(child)
+}
+
 struct RuntimeCleanupSpec {
     runtime: PathBuf,
     home: PathBuf,
     ipc_sock: PathBuf,
     ready_pipe: PathBuf,
     wayland_upstream_sock: PathBuf,
+    xwayland_wl_sock: PathBuf,
+    xwayland_x11_dir: PathBuf,
+    flatpak_portal_sock: PathBuf,
     app_id: String,
     bridge_count: usize,
     is_tmpfs: bool,
@@ -8969,6 +9030,9 @@ impl RuntimeCleanupSpec {
             ipc_sock: paths.ipc_sock.clone(),
             ready_pipe: paths.ready_pipe.clone(),
             wayland_upstream_sock: paths.wayland_upstream_sock.clone(),
+            xwayland_wl_sock: paths.xwayland_wl_sock.clone(),
+            xwayland_x11_dir: paths.xwayland_x11_dir.clone(),
+            flatpak_portal_sock: paths.flatpak_portal_sock.clone(),
             app_id: cfg.app_id.clone(),
             bridge_count: cfg.bridges.len(),
             is_tmpfs: (cfg.flags & CFG_TMPFS) != 0,
@@ -8986,12 +9050,14 @@ fn cleanup_runtime_artifacts(spec: &RuntimeCleanupSpec) {
         "migrator.sock",
         "sing-box.sock",
         "seccomp.sock",
-        "flatpak-portal.sock",
     ] {
         let _ = fs::remove_file(spec.runtime.join(name));
     }
     let _ = fs::remove_dir_all(spec.runtime.join("fhs-etc"));
     let _ = fs::remove_file(&spec.wayland_upstream_sock);
+    let _ = fs::remove_file(&spec.xwayland_wl_sock);
+    let _ = fs::remove_dir_all(&spec.xwayland_x11_dir);
+    let _ = fs::remove_file(&spec.flatpak_portal_sock);
     let _ = fs::remove_file(&spec.ipc_sock);
     let _ = fs::remove_file(&spec.ready_pipe);
     cleanup_token_for_app(&spec.app_id);
@@ -9056,6 +9122,16 @@ fn cleanup_session(
     }
     if let Some(mon) = seccomp_mon {
         mon.shutdown();
+    }
+    if let Some(mut xws) = helpers.xwayland_satellite.take() {
+        if let Ok(pid_i32) = i32::try_from(xws.id()) {
+            unsafe {
+                kill(-pid_i32, 15);
+                kill(pid_i32, 15);
+            }
+        }
+        let _ = xws.kill();
+        let _ = xws.wait();
     }
     if let Some(mut wp) = helpers.wayland_proxy.take() {
         wp.shutdown();
@@ -10681,7 +10757,11 @@ fn add_portal_isolated_sandbox_binds(
                 .arg("/tmp/.X11-unix")
                 .arg("/tmp/.X11-unix");
         } else if ctx.cfg.x11_mode == "sandboxed" {
-            let x11_dir = ctx.paths.runtime.join("tmp/.X11-unix");
+            let x11_dir = if ctx.cfg.wayland_mode == "off" {
+                ctx.paths.xwayland_x11_dir.clone()
+            } else {
+                ctx.paths.runtime.join("tmp/.X11-unix")
+            };
             if x11_dir.exists() {
                 cmd.arg("--ro-bind-try").arg(&x11_dir).arg("/tmp/.X11-unix");
             }
@@ -10763,14 +10843,35 @@ fn add_portal_exposed_items(
         .map(|s| (s, true))
         .chain(req.sandbox_expose_ro.iter().map(|s| (s, false)))
     {
-        if rel.is_empty() || rel.contains('/') || rel.contains("..") {
+        if rel.is_empty() || rel == "." || rel.contains('/') || rel.contains("..") {
             return Err(format!("invalid sandbox-expose item '{rel}'"));
         }
         let host_item = base_sandbox_dir.join(rel);
-        if host_item.exists() {
-            let flag = if rw { "--bind" } else { "--ro-bind" };
-            cmd.arg(flag).arg(&host_item).arg(&host_item);
+        let Ok(c_item) = CString::new(host_item.as_os_str().as_bytes()) else {
+            return Err(format!("invalid sandbox-expose item '{rel}'"));
+        };
+        let raw = unsafe { open(c_item.as_ptr(), O_PATH | O_NOFOLLOW | O_CLOEXEC) };
+        if raw < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(2) {
+                continue;
+            }
+            return Err(format!("failed to open sandbox-expose item '{rel}'"));
         }
+        let host_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let dup = unsafe { fcntl(host_fd.as_raw_fd(), F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(format!("failed to inspect sandbox-expose item '{rel}'"));
+        }
+        let meta = unsafe { fs::File::from_raw_fd(dup) }
+            .metadata()
+            .map_err(|_| format!("failed to stat sandbox-expose item '{rel}'"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink sandbox-expose item '{rel}'"));
+        }
+        let arg = alloc_high_fd(host_fd.as_raw_fd(), high_next, remaps);
+        owned.push(host_fd);
+        let flag = if rw { "--bind-fd" } else { "--ro-bind-fd" };
+        cmd.arg(flag).arg(arg).arg(&host_item);
     }
 
     for (fd, rw) in req
@@ -11548,11 +11649,11 @@ fn start_flatpak_portal(
     if (cfg.flags & CFG_FLATPAK_PORTAL) == 0 {
         return None;
     }
-    let sock_path = paths.runtime.join("flatpak-portal.sock");
-    let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path)
+    let sock_path = &paths.flatpak_portal_sock;
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path)
         .unwrap_or_else(|e| fail_exit(&format!("failed to bind flatpak portal socket: {e}")));
-    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
 
     let efd_raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
@@ -11703,6 +11804,9 @@ struct SandboxPaths {
     ipc_sock: PathBuf,
     ready_pipe: PathBuf,
     wayland_upstream_sock: PathBuf,
+    xwayland_wl_sock: PathBuf,
+    xwayland_x11_dir: PathBuf,
+    flatpak_portal_sock: PathBuf,
 }
 
 fn prepare_sandbox_paths(cfg: &SandboxConfig) -> SandboxPaths {
@@ -11730,6 +11834,9 @@ fn prepare_sandbox_paths(cfg: &SandboxConfig) -> SandboxPaths {
         ipc_sock,
         ready_pipe,
         wayland_upstream_sock: sandbox_dir.join("wayland-upstream.sock"),
+        xwayland_wl_sock: sandbox_dir.join("wayland-xwl.sock"),
+        xwayland_x11_dir: sandbox_dir.join("x11"),
+        flatpak_portal_sock: sandbox_dir.join("flatpak-portal.sock"),
     }
 }
 
@@ -11755,6 +11862,7 @@ fn spawn_initial_helpers(cfg: &SandboxConfig, paths: &SandboxPaths) -> HelperPro
         );
     }
     helpers.wayland_proxy = start_wayland_proxy(cfg, paths);
+    helpers.xwayland_satellite = start_host_xwayland_satellite(cfg, paths);
 
     if cfg.network == "singbox" {
         let sb_bridge_sock = sandbox_runtime.join("sing-box.sock");

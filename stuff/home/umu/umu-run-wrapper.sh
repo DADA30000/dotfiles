@@ -111,16 +111,49 @@ RUNTIME_ROOT="${XDG_RUNTIME_DIR:-/run/user/$ORIG_UID}"
 MERGED_PFX="$RUNTIME_ROOT/umu-pfx/$prefix_name"
 app_id="umu-$prefix_name"
 
-# Ensure we are running inside a systemd scope matching this prefix
+# Ensure we check for an already-running prefix BEFORE spawning a new scope
+ORIG_GID=$(id -g)
+escaped_pfx="$(%{{{systemdEscapeBin}}} "Aumu-$prefix_name" 2>/dev/null || printf 'Aumu\\x2d%s' "$prefix_name")"
+escaped_pfx="${escaped_pfx#A}"
+ATTACH_EXISTING=0
+
 MY_CGROUP="/sys/fs/cgroup$(cat /proc/self/cgroup 2>/dev/null | cut -d: -f3)"
 MY_SCOPE="$(basename "$MY_CGROUP" 2>/dev/null)"
+in_prefix_scope=0
 case "$MY_SCOPE" in
-  *"$prefix_name"*)
-    ;;
-  *)
-    exec app2unit -a "$app_id" -d "UMU - $prefix_name" -- "$0" "$@"
+  "app-${escaped_pfx}-"*.scope)
+    in_prefix_scope=1
     ;;
 esac
+
+if [[ $in_prefix_scope -eq 0 ]]; then
+  if command -v manage-running-prefix >/dev/null 2>&1; then
+    mrp_rc=0
+    manage-running-prefix "$prefix_name" || mrp_rc=$?
+    case "$mrp_rc" in
+      0)
+        ;;
+      1)
+        echo "Launch canceled by user."
+        exit 0
+        ;;
+      2)
+        ATTACH_EXISTING=1
+        ATTACH_SANDBOXED=1
+        ;;
+      3)
+        ATTACH_EXISTING=1
+        ATTACH_SANDBOXED=0
+        ;;
+      *)
+        exit "$mrp_rc"
+        ;;
+    esac
+  fi
+  if [[ $ATTACH_EXISTING -eq 0 ]]; then
+    exec app2unit -a "$app_id" -d "UMU - $prefix_name" -- "$0" "$@"
+  fi
+fi
 
 cleanup_all() {
   local exit_code=$?
@@ -149,29 +182,24 @@ cleanup_all() {
     %{{{pkgs.libnotify}}}/bin/notify-send -u critical "Closed (Error $exit_code)" "UMU exited with error ($prefix_name)"
   fi
 }
-trap cleanup_all EXIT INT TERM
 
-# 2. Check if Prefix is already running (GUI Dialog via rust-helpers)
-if command -v manage-running-prefix >/dev/null 2>&1; then
-  if ! manage-running-prefix "$prefix_name"; then
-    echo "Launch canceled by user."
-    exit 0
-  fi
-fi
+if [[ $ATTACH_EXISTING -eq 0 ]]; then
+  trap cleanup_all EXIT INT TERM
 
-# 3. Guard against legacy / polluted prefix folders (only upper, .work, sandbox and logs allowed)
-if [[ -d "$PREFIX_DIR" ]]; then
-  unexpected_items=$(find "$PREFIX_DIR" -mindepth 1 -maxdepth 1 ! -name "upper" ! -name ".work" ! -name "sandbox" ! -name "logs" ! -name ".*" 2>/dev/null)
-  if [[ -n "$unexpected_items" ]]; then
-    %{{{pkgs.libnotify}}}/bin/notify-send -u critical "UMU Prefix Error" "Directory '$PREFIX_DIR' contains non-overlay files! Overlay prefix must only contain 'upper', '.work', 'sandbox' and 'logs'."
-    echo "ERROR: Prefix '$PREFIX_DIR' is not a valid overlay prefix directory!" >&2
-    echo "Found non-overlay files:" >&2
-    echo "$unexpected_items" >&2
-    echo "Please migrate or remove legacy prefix contents." >&2
-    exit 1
+  # 3. Guard against legacy / polluted prefix folders (only upper, .work, sandbox and logs allowed)
+  if [[ -d "$PREFIX_DIR" ]]; then
+    unexpected_items=$(find "$PREFIX_DIR" -mindepth 1 -maxdepth 1 ! -name "upper" ! -name ".work" ! -name "sandbox" ! -name "logs" ! -name ".*" 2>/dev/null)
+    if [[ -n "$unexpected_items" ]]; then
+      %{{{pkgs.libnotify}}}/bin/notify-send -u critical "UMU Prefix Error" "Directory '$PREFIX_DIR' contains non-overlay files! Overlay prefix must only contain 'upper', '.work', 'sandbox' and 'logs'."
+      echo "ERROR: Prefix '$PREFIX_DIR' is not a valid overlay prefix directory!" >&2
+      echo "Found non-overlay files:" >&2
+      echo "$unexpected_items" >&2
+      echo "Please migrate or remove legacy prefix contents." >&2
+      exit 1
+    fi
   fi
+  mkdir -p "$PREFIX_DIR/upper" "$PREFIX_DIR/.work" "$PREFIX_DIR/sandbox"
 fi
-mkdir -p "$PREFIX_DIR/upper" "$PREFIX_DIR/.work" "$PREFIX_DIR/sandbox"
 
 %{{{pkgs.libnotify}}}/bin/notify-send "Starting UMU" "Launching $prefix_name"
 
@@ -189,66 +217,67 @@ if [[ -z "$(printenv PROTONPATH)" ]]; then
   esac
 fi
 
-# 5. Ensure runtime EROFS is freshly mounted via hardened systemd service
-if ! systemctl restart "umu-mount@$ORIG_UID.service" || ! mountpoint -q "$SECURE_MOUNT"; then
-  %{{{pkgs.libnotify}}}/bin/notify-send "Closed" "UMU runtime mount failed."
-  exit 1
+if [[ $ATTACH_EXISTING -eq 0 ]]; then
+  # 5. Ensure runtime EROFS is freshly mounted via hardened systemd service
+  if ! systemctl restart "umu-mount@$ORIG_UID.service" || ! mountpoint -q "$SECURE_MOUNT"; then
+    %{{{pkgs.libnotify}}}/bin/notify-send "Closed" "UMU runtime mount failed."
+    exit 1
+  fi
+
+  # Ensure mount target directory exists on host as a regular directory (NOT a symlink)
+  if [[ -L "$MOUNT_DIR" ]]; then
+    rm -f "$MOUNT_DIR"
+  fi
+  mkdir -p "$MOUNT_DIR"
+
+  # 6. Resolve Base Prefix (lowerdir from umu-runtime)
+  PROTON_NAME=$(basename "$PROTONPATH")
+  BASE_PFX="$SECURE_MOUNT/base_prefixes/$PROTON_NAME"
+  if [[ ! -d "$BASE_PFX" ]]; then
+    BASE_PFX="$SECURE_MOUNT/proton/$PROTON_NAME/files/share/default_pfx"
+    [[ -d "$BASE_PFX" ]] || BASE_PFX="$SECURE_MOUNT/proton/$PROTON_NAME/dist/share/default_pfx"
+  fi
+
+  # 7. Migrate/Rebase Upper Layer if Proton Version Changed
+  CURRENT_PROTON_VER=$(cat "$BASE_PFX/version" 2>/dev/null || cat "$SECURE_MOUNT/proton/$PROTON_NAME/version" 2>/dev/null || echo "unknown")
+  LAST_PROTON_VER=$(cat "$PREFIX_DIR/upper/.last_proton" 2>/dev/null || echo "")
+  LAST_PROTON_PATH=$(cat "$PREFIX_DIR/upper/.last_proton_path" 2>/dev/null || echo "")
+
+  if [[ -n "$LAST_PROTON_VER" && "$LAST_PROTON_VER" != "$CURRENT_PROTON_VER" ]]; then
+    echo "Proton version change detected ($LAST_PROTON_VER -> $CURRENT_PROTON_VER). Running delta rebase..."
+    OLD_PROTON_NAME=$(basename "$LAST_PROTON_PATH")
+    OLD_BASE="$SECURE_MOUNT/base_prefixes/$OLD_PROTON_NAME"
+    [[ -d "$OLD_BASE" ]] || OLD_BASE="$SECURE_MOUNT/proton/$OLD_PROTON_NAME/files/share/default_pfx"
+    [[ -d "$OLD_BASE" ]] || OLD_BASE="$SECURE_MOUNT/proton/$OLD_PROTON_NAME/dist/share/default_pfx"
+
+    umu-rebase-pfx \
+      --old-base "$OLD_BASE" \
+      --new-base "$BASE_PFX" \
+      --upper "$PREFIX_DIR/upper" \
+      --home "$HOME"
+  elif [[ ! -f "$PREFIX_DIR/upper/config_info" || ! -f "$PREFIX_DIR/upper/.update-timestamp" ]]; then
+    umu-rebase-pfx \
+      --new-base "$BASE_PFX" \
+      --upper "$PREFIX_DIR/upper" \
+      --home "$HOME"
+  fi
+
+  # Ensure config_info matches runtime PROTONPATH so Proton never detects false version changes
+  if [[ -f "$PREFIX_DIR/upper/config_info" ]]; then
+    sed -i "s|$HOME/.local/share/umu/proton|$SECURE_MOUNT/proton|g" "$PREFIX_DIR/upper/config_info"
+    sed -i "s|@UMU_USER_HOME@/.local/share/umu/proton|$SECURE_MOUNT/proton|g" "$PREFIX_DIR/upper/config_info"
+  fi
+
+  echo "$CURRENT_PROTON_VER" > "$PREFIX_DIR/upper/.last_proton"
+  echo "$PROTONPATH" > "$PREFIX_DIR/upper/.last_proton_path"
+
+  # 8. Clean and recreate empty .work directory
+  unshare -r rm -rf "$PREFIX_DIR/.work" 2>/dev/null || rm -rf "$PREFIX_DIR/.work" 2>/dev/null || true
+  mkdir -p "$PREFIX_DIR/.work"
+
+  # 9. Setup runtime merged mountpoint in RAM
+  mkdir -p "$MERGED_PFX"
 fi
-
-# Ensure mount target directory exists on host as a regular directory (NOT a symlink)
-if [[ -L "$MOUNT_DIR" ]]; then
-  rm -f "$MOUNT_DIR"
-fi
-mkdir -p "$MOUNT_DIR"
-
-# 6. Resolve Base Prefix (lowerdir from umu-runtime)
-PROTON_NAME=$(basename "$PROTONPATH")
-BASE_PFX="$SECURE_MOUNT/base_prefixes/$PROTON_NAME"
-if [[ ! -d "$BASE_PFX" ]]; then
-  BASE_PFX="$SECURE_MOUNT/proton/$PROTON_NAME/files/share/default_pfx"
-  [[ -d "$BASE_PFX" ]] || BASE_PFX="$SECURE_MOUNT/proton/$PROTON_NAME/dist/share/default_pfx"
-fi
-
-# 7. Migrate/Rebase Upper Layer if Proton Version Changed
-CURRENT_PROTON_VER=$(cat "$BASE_PFX/version" 2>/dev/null || cat "$SECURE_MOUNT/proton/$PROTON_NAME/version" 2>/dev/null || echo "unknown")
-LAST_PROTON_VER=$(cat "$PREFIX_DIR/upper/.last_proton" 2>/dev/null || echo "")
-LAST_PROTON_PATH=$(cat "$PREFIX_DIR/upper/.last_proton_path" 2>/dev/null || echo "")
-
-if [[ -n "$LAST_PROTON_VER" && "$LAST_PROTON_VER" != "$CURRENT_PROTON_VER" ]]; then
-  echo "Proton version change detected ($LAST_PROTON_VER -> $CURRENT_PROTON_VER). Running delta rebase..."
-  OLD_PROTON_NAME=$(basename "$LAST_PROTON_PATH")
-  OLD_BASE="$SECURE_MOUNT/base_prefixes/$OLD_PROTON_NAME"
-  [[ -d "$OLD_BASE" ]] || OLD_BASE="$SECURE_MOUNT/proton/$OLD_PROTON_NAME/files/share/default_pfx"
-  [[ -d "$OLD_BASE" ]] || OLD_BASE="$SECURE_MOUNT/proton/$OLD_PROTON_NAME/dist/share/default_pfx"
-
-  umu-rebase-pfx \
-    --old-base "$OLD_BASE" \
-    --new-base "$BASE_PFX" \
-    --upper "$PREFIX_DIR/upper" \
-    --home "$HOME"
-elif [[ ! -f "$PREFIX_DIR/upper/config_info" || ! -f "$PREFIX_DIR/upper/.update-timestamp" ]]; then
-  umu-rebase-pfx \
-    --new-base "$BASE_PFX" \
-    --upper "$PREFIX_DIR/upper" \
-    --home "$HOME"
-fi
-
-# Ensure config_info matches runtime PROTONPATH so Proton never detects false version changes
-if [[ -f "$PREFIX_DIR/upper/config_info" ]]; then
-  sed -i "s|$HOME/.local/share/umu/proton|$SECURE_MOUNT/proton|g" "$PREFIX_DIR/upper/config_info"
-  sed -i "s|@UMU_USER_HOME@/.local/share/umu/proton|$SECURE_MOUNT/proton|g" "$PREFIX_DIR/upper/config_info"
-fi
-
-echo "$CURRENT_PROTON_VER" > "$PREFIX_DIR/upper/.last_proton"
-echo "$PROTONPATH" > "$PREFIX_DIR/upper/.last_proton_path"
-
-# 8. Clean and recreate empty .work directory
-unshare -r rm -rf "$PREFIX_DIR/.work" 2>/dev/null || rm -rf "$PREFIX_DIR/.work" 2>/dev/null || true
-mkdir -p "$PREFIX_DIR/.work"
-
-# 9. Setup runtime merged mountpoint in RAM
-ORIG_GID=$(id -g)
-mkdir -p "$MERGED_PFX"
 
 # 10. Hardware and GPU settings
 if [[ "$USE_STEAM_INTEGRATION" == "1" ]]; then
@@ -259,7 +288,7 @@ fi
 
 unset ALSOFT_DRIVERS
 export PROTON_DISCORD_BRIDGE=1
-export WINEDLLOVERRIDES="voices38,dxgi,winhttp,winmm,version=n,b;$WINEDLLOVERRIDES"
+export WINEDLLOVERRIDES="msvcp140_2,dwmapi,voices38,dxgi,winhttp,winmm,version=n,b;$WINEDLLOVERRIDES"
 export UMU_RUNTIME_UPDATE=0
 export PROTON_ENABLE_WAYLAND=${PROTON_ENABLE_WAYLAND:-1}
 export USE_STEAM_SANDBOXED=${USE_STEAM_SANDBOXED:-1}
@@ -523,10 +552,11 @@ if [[ "${UMU_LANDLOCK:-0}" == "1" ]]; then
 else
   EXTRA_SB_ARGS+=(--no-landlock)
 fi
+SECCOMP_SB_ARGS=()
 if [[ "${UMU_SECCOMP:-1}" == "0" ]]; then
-  EXTRA_SB_ARGS+=(--no-seccomp)
+  SECCOMP_SB_ARGS+=(--no-seccomp)
 else
-  EXTRA_SB_ARGS+=(--seccomp)
+  SECCOMP_SB_ARGS+=(--seccomp)
   for arch_pair in "x86_64:X86_64" "x86:X86"; do
     arch="${arch_pair%%:*}"
     ARCH_UP="${arch_pair##*:}"
@@ -538,26 +568,27 @@ else
     ev_blk="UMU_SECCOMP_${ARCH_UP}_BLOCK"
     ev_dny="UMU_SECCOMP_${ARCH_UP}_DENY"
 
-    EXTRA_SB_ARGS+=(--seccomp-arch "$arch")
+    SECCOMP_SB_ARGS+=(--seccomp-arch "$arch")
     if [[ "${!ev_en:-1}" == "0" ]]; then
-      EXTRA_SB_ARGS+=(--no-seccomp)
+      SECCOMP_SB_ARGS+=(--no-seccomp)
     else
-      EXTRA_SB_ARGS+=(--seccomp)
+      SECCOMP_SB_ARGS+=(--seccomp)
     fi
-    [[ -n "${!ev_act:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-action "${!ev_act}")
-    [[ -n "${!ev_not:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-notify "${!ev_not}")
-    [[ "${!ev_clr:-0}" == "1" ]] && EXTRA_SB_ARGS+=(--seccomp-clear)
-    [[ -n "${!ev_alw:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-allow "${!ev_alw}")
-    [[ -n "${!ev_blk:-}" ]] && EXTRA_SB_ARGS+=(--seccomp-block "${!ev_blk}")
+    [[ -n "${!ev_act:-}" ]] && SECCOMP_SB_ARGS+=(--seccomp-action "${!ev_act}")
+    [[ -n "${!ev_not:-}" ]] && SECCOMP_SB_ARGS+=(--seccomp-notify "${!ev_not}")
+    [[ "${!ev_clr:-0}" == "1" ]] && SECCOMP_SB_ARGS+=(--seccomp-clear)
+    [[ -n "${!ev_alw:-}" ]] && SECCOMP_SB_ARGS+=(--seccomp-allow "${!ev_alw}")
+    [[ -n "${!ev_blk:-}" ]] && SECCOMP_SB_ARGS+=(--seccomp-block "${!ev_blk}")
     if [[ -n "${!ev_dny:-}" ]]; then
       IFS=';' read -ra DENY_ENTRIES <<< "${!ev_dny}"
       for entry in "${DENY_ENTRIES[@]}"; do
-        [[ -n "$entry" ]] && EXTRA_SB_ARGS+=(--seccomp-deny "$entry")
+        [[ -n "$entry" ]] && SECCOMP_SB_ARGS+=(--seccomp-deny "$entry")
       done
     fi
   done
-  EXTRA_SB_ARGS+=(--seccomp-arch all)
+  SECCOMP_SB_ARGS+=(--seccomp-arch all)
 fi
+EXTRA_SB_ARGS+=("${SECCOMP_SB_ARGS[@]}")
 [[ "${UMU_SHARE_PID:-0}" == "1" ]] && EXTRA_SB_ARGS+=(--share-pid)
 [[ "${UMU_PORTALS:-1}" == "0" ]] && EXTRA_SB_ARGS+=(--no-portals)
 if [[ "${UMU_FLATPAK_PORTAL:-1}" == "0" ]]; then
@@ -589,6 +620,58 @@ if [[ -n "${UMU_SB_ENV:-}" ]]; then
 fi
 
 # 12. Execution configuration
+if [[ $ATTACH_EXISTING -eq 1 ]]; then
+  if [[ "${ATTACH_SANDBOXED:-0}" -eq 1 ]]; then
+    ATTACH_ENV_ARGS=()
+    if [[ -n "${UMU_SB_ENV:-}" ]]; then
+      for ev in $UMU_SB_ENV; do
+        ATTACH_ENV_ARGS+=(--env "$ev")
+      done
+    fi
+    exec sb-run --id "umu-$prefix_name" --gui "${SECCOMP_SB_ARGS[@]}" "${ATTACH_ENV_ARGS[@]}" -- env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}"
+  fi
+
+  NS_PID=""
+  NS_NEED_UNSHARE=0
+  while read -r unit _; do
+    case "$unit" in
+      "app-${escaped_pfx}-"*.scope)
+        cg="$(systemctl --user show -p ControlGroup --value "$unit" 2>/dev/null || true)"
+        [[ -n "$cg" && -r "/sys/fs/cgroup$cg/cgroup.procs" ]] || continue
+        for pid in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do
+          if grep -qF " $MERGED_PFX " "/proc/$pid/mountinfo" 2>/dev/null; then
+            ns_uid="$(awk 'NR==1{print $1}' "/proc/$pid/uid_map" 2>/dev/null || echo "")"
+            if [[ "$ns_uid" == "$ORIG_UID" ]]; then
+              NS_PID="$pid"
+              NS_NEED_UNSHARE=0
+              break 2
+            elif [[ -z "$NS_PID" ]]; then
+              NS_PID="$pid"
+              NS_NEED_UNSHARE=1
+            fi
+          fi
+        done
+        ;;
+    esac
+  done < <(systemctl --user list-units --type=scope --state=active,activating --plain --no-legend 2>/dev/null)
+
+  if [[ -z "$NS_PID" ]]; then
+    %{{{pkgs.libnotify}}}/bin/notify-send -u critical "UMU Attach Failed" "Could not find active overlay mount for prefix '$prefix_name'."
+    echo "ERROR: Could not find active overlay mount for prefix '$prefix_name'." >&2
+    exit 1
+  fi
+
+  if [[ $NS_NEED_UNSHARE -eq 1 ]]; then
+    %{{{setsidBin}}} -f %{{{nsenterBin}}} -t "$NS_PID" -U -m --preserve-credentials -- \
+      unshare --user --map-user="$ORIG_UID" --map-group="$ORIG_GID" -- \
+      env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}" </dev/null >/dev/null 2>&1
+  else
+    %{{{setsidBin}}} -f %{{{nsenterBin}}} -t "$NS_PID" -U -m --preserve-credentials -- \
+      env WINEPREFIX="$MERGED_PFX" "${STEAM_OVERLAY_ENV[@]}" "${CMD[@]}" </dev/null >/dev/null 2>&1
+  fi
+  exit 0
+fi
+
 if [[ "${USE_SANDBOX:-0}" != "0" ]]; then
   mkdir -p "$PREFIX_DIR/sandbox"
   OVERLAY_EXEC_CMD=(

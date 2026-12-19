@@ -120,8 +120,6 @@ let
     builtins.attrNames protons
   )) (builtins.attrNames protons);
 
-  defaultProton = protons.${defaultProtonCode};
-
   protonCaseBranches = lib.concatStringsSep "\n" (
     lib.mapAttrsToList (codeName: p: ''
       "${p.displayName}" | "${codeName}")
@@ -449,6 +447,9 @@ let
         umuFhsSpec
         ;
       bwrapBin = staticBwrapBin;
+      nsenterBin = "${pkgs.util-linux}/bin/nsenter";
+      setsidBin = "${pkgs.util-linux}/bin/setsid";
+      systemdEscapeBin = "${pkgs.systemd}/bin/systemd-escape";
     };
   });
 

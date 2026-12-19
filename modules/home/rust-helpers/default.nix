@@ -191,8 +191,8 @@ let
           options = {
             prefix_scope_template = lib.mkOption {
               type = lib.types.str;
-              default = "umu-pfx-{prefix}.scope";
-              description = "Systemd user unit template for active UMU prefix scopes.";
+              default = "app-umu\\x2d{prefix}-*.scope";
+              description = "Systemd user unit glob template for active UMU prefix scopes.";
             };
             prefix_mount_rel = lib.mkOption {
               type = lib.types.str;
