@@ -206,24 +206,24 @@ let
       let
         discordWithVencord = pkgs.discord.override {
           withVencord = true;
-          vencord = pkgs.vencord.overrideAttrs (
-            finalAttrs: prevAttrs: {
-              version = (builtins.fromJSON (builtins.readFile "${inputs.vencord}/package.json")).version;
-              src = inputs.vencord // {
-                owner = "Vendicated";
-                repo = "Vencord";
-                tag = finalAttrs.version;
-              };
+          #vencord = pkgs.vencord.overrideAttrs (
+          #  finalAttrs: prevAttrs: {
+          #    version = (builtins.fromJSON (builtins.readFile "${inputs.vencord}/package.json")).version;
+          #    src = inputs.vencord // {
+          #      owner = "Vendicated";
+          #      repo = "Vencord";
+          #      tag = finalAttrs.version;
+          #    };
 
-              pnpmDeps = prevAttrs.pnpmDeps.overrideAttrs {
-                inherit (finalAttrs) src;
-                outputHash = "sha256-/cnY+wj2/oHohUwf7zUHsE4aWI8YdhBNO8jSVuvQH+M=";
-                name = "${prevAttrs.pname}-pnpm-deps-${
-                  builtins.substring 0 12 (builtins.hashFile "sha256" "${inputs.vencord}/pnpm-lock.yaml")
-                }";
-              };
-            }
-          );
+          #    pnpmDeps = prevAttrs.pnpmDeps.overrideAttrs {
+          #      inherit (finalAttrs) src;
+          #      outputHash = "sha256-/cnY+wj2/oHohUwf7zUHsE4aWI8YdhBNO8jSVuvQH+M=";
+          #      name = "${prevAttrs.pname}-pnpm-deps-${
+          #        builtins.substring 0 12 (builtins.hashFile "sha256" "${inputs.vencord}/pnpm-lock.yaml")
+          #      }";
+          #    };
+          #  }
+          #);
         };
       in
       discordWithVencord.override {
@@ -520,7 +520,7 @@ let
         pname = "aistudio2api";
         inherit version src;
 
-        vendorHash = "sha256-6GzAnx9Hs5JWLh3fSBq94t+chi7c8sQMirunaZqk4NI=";
+        vendorHash = "sha256-VIJsNUtCHscUgkzRQXpe9AnFzbJFigickMui/jVw7JY=";
         overrideModAttrs = _: {
           name = "aistudio2api-go-modules-${
             builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -653,7 +653,7 @@ let
           src = "${src}/web";
           pnpm = pkgs.pnpm_11;
           fetcherVersion = 5;
-          hash = "sha256-i9iwwTjzTouBRTHU08Kx+eMDjJ5j96PqDQPP4xSJ+UM=";
+          hash = "sha256-iDK6wXOokvvnfeNsC7tbmcQP+AWKisWIbjq+aROtiC4=";
         };
 
         buildPhase = ''
@@ -684,7 +684,7 @@ let
 
             patches = [ ../../../stuff/patches/gemini-web2api-chunk-long-prompt.patch ];
 
-            vendorHash = "sha256-Momz8ZnfRb7JRl3INEZW1dnk9VuGi2OpUZ40da0Wjmc=";
+            vendorHash = "sha256-5RK6JdGe13RcCflRy0no3m2oBAVVMDgYZ9mR9/hpP6M=";
             overrideModAttrs = _: {
               name = "gemini-web2api-go-modules-${
                 builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -1354,7 +1354,6 @@ let
     pkgs.ripgrep
     pkgs.ruff
     pkgs.basedpyright
-    pkgs.cmake-lint
     pkgs.clang-tools
     pkgs.cmake-language-server
     pkgs.duperemove

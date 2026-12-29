@@ -137,17 +137,13 @@ fn apply_seccomp_allow_block(
     let mut allowed: Vec<String> = if sec_clear {
         Vec::new()
     } else {
-        decl.seccomp
-            .arch
-            .get(arch)
-            .map(|a| {
-                a.allow
-                    .iter()
-                    .filter(|s| !block_set.contains(s.as_str()))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        decl.seccomp.arch.get(arch).map_or_default(|a| {
+            a.allow
+                .iter()
+                .filter(|s| !block_set.contains(s.as_str()))
+                .cloned()
+                .collect()
+        })
     };
     for item in sec_allow
         .split(',')

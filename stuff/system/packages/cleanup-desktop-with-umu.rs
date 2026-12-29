@@ -160,10 +160,7 @@ fn main() {
             let path = entry.path();
             if path.is_file() {
                 let path_str = path.to_string_lossy();
-                let file_name = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_default();
+                let file_name = path.file_name().map_or_default(|s| s.to_string_lossy());
 
                 let is_active = active_icons.contains(path_str.as_ref())
                     || active_icons.contains(file_name.as_ref());

@@ -513,8 +513,7 @@ fn diff_seccomp_arch(cur: &SbSeccompArchConfig, def: &SbSeccompArchConfig) -> Se
         let def_rules: HashSet<&str> = def
             .deny
             .get(bucket)
-            .map(|v| v.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|v| v.iter().map(String::as_str).collect());
         let added: Vec<String> = rules
             .iter()
             .filter(|r| !def_rules.contains(r.as_str()))
@@ -928,8 +927,7 @@ fn build_syscall_list_rows(
     let items = arch_map
         .borrow()
         .get(arch)
-        .map(|a| a.allow.clone())
-        .unwrap_or_default();
+        .map_or_default(|a| a.allow.clone());
     for name in items {
         if !q.is_empty() && !name.to_lowercase().contains(&q) {
             continue;
@@ -981,16 +979,13 @@ fn build_deny_list_rows(
     let q = query.trim().to_lowercase();
     update_seccomp_summary_label(btn_label, arch_map);
 
-    let entries: Vec<((String, String), String)> = arch_map
-        .borrow()
-        .get(arch)
-        .map(|ac| {
+    let entries: Vec<((String, String), String)> =
+        arch_map.borrow().get(arch).map_or_default(|ac| {
             ac.deny
                 .iter()
                 .flat_map(|(k, rules)| rules.iter().map(move |r| (k.clone(), r.clone())))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     for ((notify, action), rule) in entries {
         let display = format!("[{notify}:{action}] {rule}");
@@ -1644,8 +1639,7 @@ fn launch_allow_neovide_editor(
     let current = arch_map
         .borrow()
         .get(arch)
-        .map(|ac| ac.allow.clone())
-        .unwrap_or_default();
+        .map_or_default(|ac| ac.allow.clone());
     let Ok(pretty) = serde_json::to_string_pretty(&current) else {
         return;
     };

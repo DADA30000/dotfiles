@@ -19,14 +19,14 @@ let
     fi
     if [ -n "$raw" ] && printf '%s' "$raw" | ${pkgs.gnugrep}/bin/grep -qE '^[A-Za-z0-9._/-]+$' && ! printf '%s' "$raw" | ${pkgs.gnugrep}/bin/grep -q '\.\.'; then
       cat > "$out_file.tmp" <<EOF
-location = /$raw {
-  alias ${config.sing-box.subscription.outputPath};
-  default_type application/json;
-  add_header Cache-Control "no-store" always;
-  add_header Profile-Title "sing-box" always;
-  add_header Profile-Update-Interval "24" always;
-}
-EOF
+    location = /$raw {
+      alias ${config.sing-box.subscription.outputPath};
+      default_type application/json;
+      add_header Cache-Control "no-store" always;
+      add_header Profile-Title "sing-box" always;
+      add_header Profile-Update-Interval "24" always;
+    }
+    EOF
     else
       printf '# /etc/credstore/private_url.part missing or invalid; subscription route disabled\n' > "$out_file.tmp"
     fi
@@ -40,6 +40,7 @@ EOF
     add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS' always;
     add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range' always;
     add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range' always;
+    add_header 'Access-Control-Max-Age' $cors_max_age always;
   '';
 
   shared-config = {
@@ -51,9 +52,6 @@ EOF
         extraConfig = ''
           ${corsHeaders}
           if ($request_method = 'OPTIONS') {
-            add_header 'Access-Control-Max-Age' 1728000;
-            add_header 'Content-Type' 'text/plain; charset=utf-8';
-            add_header 'Content-Length' 0;
             return 204;
           }
         '';
@@ -99,19 +97,28 @@ in
     systemd.tmpfiles.rules = [
       "d /website/stream/hls 0750 nginx nginx -"
       "d /website/stream/dash 0750 nginx nginx -"
-    ] ++ lib.optional cfg.nginx.sub.enable "d /run/sing-box-sub 0750 root nginx -";
+    ]
+    ++ lib.optional cfg.nginx.sub.enable "d /run/sing-box-sub 0750 root nginx -";
 
     services.nginx = {
       enable = true;
-      package = pkgs.nginx.override {
-        modules = [ pkgs.nginxModules.rtmp ];
-      };
 
       recommendedProxySettings = true;
       recommendedTlsSettings = true;
       recommendedOptimisation = true;
       recommendedGzipSettings = true;
       recommendedBrotliSettings = true;
+
+      package = pkgs.nginx.override {
+        modules = [ pkgs.nginxModules.rtmp ];
+      };
+
+      appendHttpConfig = lib.mkIf cfg.nginx.website.enable ''
+        map $request_method $cors_max_age {
+          OPTIONS 1728000;
+          default "";
+        }
+      '';
 
       virtualHosts = lib.mkMerge [
         (lib.mkIf cfg.nginx.website.enable {

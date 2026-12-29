@@ -55,7 +55,7 @@ let
       pname = "sing-box-extended";
       inherit version src;
       patches = [ ../../../stuff/patches/sing-box.patch ];
-      vendorHash = "sha256-Un1/UDplYkJRKXAW6NgsivOUe3AhuUAx3/uhXpJ2qbQ=";
+      vendorHash = "sha256-PptONnmjIPClux5XEuvmB+xzJPTJwZhGJEByZfzTeWM=";
       overrideModAttrs = _: {
         name = "sing-box-extended-go-modules-${
           builtins.substring 0 12 (builtins.hashFile "sha256" "${src}/go.mod")
@@ -414,33 +414,36 @@ let
           mode = "or";
           rules = [
             {
+              ip_version = 6;
               outbound_selected.proxy = ".*block-v6.*";
               rule_set = "proxy-rules";
             }
             {
+              ip_version = 6;
               outbound_selected.zen-toggle = ".*block-v6.*";
               rule_set = "zen-rules";
             }
           ];
-          ip_version = 6;
           action = "reject";
         }
         {
           type = "logical";
           mode = "or";
+          action = "reject";
           rules = [
             {
+              port = 443;
+              network = "udp";
               outbound_selected.proxy = ".*block-quic.*";
               rule_set = "proxy-rules";
             }
             {
+              port = 443;
+              network = "udp";
               outbound_selected.zen-toggle = ".*block-quic.*";
               rule_set = "zen-rules";
             }
           ];
-          port = 443;
-          network = "udp";
-          action = "reject";
         }
         {
           rule_set = "proxy-rules";
@@ -460,22 +463,24 @@ let
         {
           type = "logical";
           mode = "or";
+          action = "reject";
           rules = [
             {
+              query_type = [ "AAAA" ];
               outbound_selected.proxy = ".*block-v6.*";
               rule_set = "proxy-rules";
             }
             {
+              query_type = [ "AAAA" ];
               outbound_selected.zen-toggle = ".*block-v6.*";
               rule_set = "zen-rules";
             }
             {
+              query_type = [ "AAAA" ];
               outbound_selected.proxy = ".*block-v6.*";
               inbound = [ "direct-in" ];
             }
           ];
-          query_type = [ "AAAA" ];
-          action = "reject";
         }
       ]
       ++ sing-box-shared-config.dns.rules;
@@ -965,7 +970,6 @@ in
     };
 
     services = {
-      resolved.enable = false;
       stubby = {
         enable = true;
         settings = {
@@ -973,7 +977,7 @@ in
           dns_transport_list = [ "GETDNS_TRANSPORT_TLS" ];
           tls_authentication = "GETDNS_AUTHENTICATION_REQUIRED";
           tls_query_padding_blocksize = 128;
-          idle_timeout = 10000;
+          idle_timeout = 30000;
           listen_addresses = [ "127.0.0.1@8053" ];
           upstream_recursive_servers = [
             {

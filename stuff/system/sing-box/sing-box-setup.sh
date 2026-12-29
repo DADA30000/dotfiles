@@ -12,15 +12,15 @@ ip link add veth_host mtu %{{{toString MTU}}} type veth peer name veth_peer mtu 
 ip link set veth_peer netns vpn_wrapper
 
 ip addr add 10.200.0.1/24 dev veth_host
-ip addr add fd00:200::1/126 dev veth_host
+ip addr add fd00:200::1/126 dev veth_host 2>/dev/null || true
 ip link set veth_host up
 
 ip netns exec vpn_wrapper ip addr add 10.200.0.2/24 dev veth_peer
-ip netns exec vpn_wrapper ip -6 addr add fd00:200::2/126 dev veth_peer
+ip netns exec vpn_wrapper ip -6 addr add fd00:200::2/126 dev veth_peer 2>/dev/null || true
 ip netns exec vpn_wrapper ip link set veth_peer up
 ip netns exec vpn_wrapper ip link set lo up
 ip netns exec vpn_wrapper ip route add default via 10.200.0.1
-ip netns exec vpn_wrapper ip -6 route add default via fd00:200::1
+ip netns exec vpn_wrapper ip -6 route add default via fd00:200::1 2>/dev/null || true
 
 ip rule add to 10.200.0.0/24 lookup main priority 2
 ip -6 rule add to fd00:200::/126 lookup main priority 2 2>/dev/null || true

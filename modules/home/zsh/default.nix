@@ -757,40 +757,20 @@ in
                     fuzzy_matches=( ''${fuzzy_matches:|prefix_matches} )
                     fuzzy_matches=( ''${(o)fuzzy_matches} )
 
-                    # Calculate the common prefix across all regular matches
-                    local common_pfx=""
-                    if (( ''${#prefix_matches[@]} > 0 )); then
-                      common_pfx="''${prefix_matches[1]}"
-                      local item
-                      for item in "''${prefix_matches[@]:1}"; do
-                        while [[ -n "$common_pfx" && "$item" != "$common_pfx"* ]]; do
-                          common_pfx="''${common_pfx%?}"
-                        done
-                        [[ -z "$common_pfx" ]] && break
-                      done
+                    if (( ''${#exact_matches[@]} > 0 )); then
+                      compadd -M 'm:{[:lower:]}={[:upper:]} r:|[-_./]=*' \
+                              -J exact -X '%F{green}-- exact matches --%f' -a exact_matches
                     fi
-
-                    # If exact matches exist OR if typing "vento" expands unambiguously to "ventoy",
-                    # only provide regular matches so Zsh instantly completes it without fuzzy matches interfering.
-                    if (( ''${#exact_matches[@]} > 0 || ''${#common_pfx} > ''${#curr_word} )); then
-                      if (( ''${#exact_matches[@]} > 0 )); then
-                        compadd -M 'm:{[:lower:]}={[:upper:]} r:|[-_./]=*' \
-                                -J exact -X '%F{green}-- exact matches --%f' -a exact_matches
-                      fi
-                      if (( ''${#prefix_matches[@]} > 0 )); then
-                        compadd -M 'm:{[:lower:]}={[:upper:]} r:|[-_./]=*' \
-                                -J regular -X '%F{blue}-- regular matches --%f' -a prefix_matches
-                      fi
-                    else
-                      # Otherwise (e.g. "vent"), show BOTH regular matches (blue) and fuzzy matches (yellow)
-                      if (( ''${#prefix_matches[@]} > 0 )); then
-                        compadd -M 'm:{[:lower:]}={[:upper:]} r:|[-_./]=*' \
-                                -J regular -X '%F{blue}-- regular matches --%f' -a prefix_matches
-                      fi
-                      if (( ''${#fuzzy_matches[@]} > 0 )); then
-                        compadd -M 'm:{[:lower:]}={[:upper:]} l:|=*' \
-                                -J fuzzy -X '%F{yellow}-- fuzzy matches --%f' -a fuzzy_matches
-                      fi
+                    if (( ''${#prefix_matches[@]} > 0 )); then
+                      compadd -M 'm:{[:lower:]}={[:upper:]} r:|[-_./]=*' \
+                              -J regular -X '%F{blue}-- regular matches --%f' -a prefix_matches
+                    fi
+                    if (( ''${#fuzzy_matches[@]} > 0 )); then
+                      compadd -M 'm:{[:lower:]}={[:upper:]} l:|=*' \
+                              -J fuzzy -X '%F{yellow}-- fuzzy matches --%f' -a fuzzy_matches
+                    fi
+                    if (( ''${#exact_matches[@]} + ''${#prefix_matches[@]} + ''${#fuzzy_matches[@]} > 1 )); then
+                      compstate[list]=list
                     fi
                   fi
                 else

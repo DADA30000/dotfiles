@@ -1,7 +1,7 @@
 local API_BASE = "http://127.0.0.1:9090"
 local MAX_CONCURRENT_PINGS = 4
 
-local IPV6_SYSCTL_PATH = "/proc/sys/net/ipv6/conf/tun0/disable_ipv6"
+local IPV6_MARKER_PATH = "/run/ipv6-disabled"
 
 local activeProxy = ""
 local finalMode = "direct"
@@ -164,18 +164,14 @@ local function render()
           color = "on_surface",
         }),
         ui.label({
-          text = ipv6Pending and "Выполнение..."
-            or (
-              ipv6Enabled == true and "tun0: включен"
-              or (ipv6Enabled == false and "tun0: выключен" or "tun0: недоступен")
-            ),
+          text = ipv6Pending and "Выполнение..." or (ipv6Enabled and "Включен" or "Выключен"),
           fontSize = 13,
           color = "on_surface_variant",
         }),
       }),
       ui.toggle({
         key = "ipv6:" .. tostring(ipv6Rev),
-        checked = (ipv6Enabled == true),
+        checked = ipv6Enabled,
         enabled = not ipv6Pending,
         onChange = function(_val)
           toggleIpv6()
@@ -276,22 +272,8 @@ local function setSelector(tag, target, onUpdated)
   end)
 end
 
-local function parseTun0DisableIpv6(raw)
-  if type(raw) ~= "string" then
-    return nil
-  end
-  local val = raw:match("^%s*(%d+)%s*$")
-  if val == "0" then
-    return true
-  elseif val == "1" then
-    return false
-  end
-  return nil
-end
-
 local function fetchIpv6State()
-  local data = noctalia.readFile(IPV6_SYSCTL_PATH)
-  ipv6Enabled = parseTun0DisableIpv6(data)
+  ipv6Enabled = (noctalia.readFile(IPV6_MARKER_PATH) == nil)
   ipv6Rev = ipv6Rev + 1
   render()
 end

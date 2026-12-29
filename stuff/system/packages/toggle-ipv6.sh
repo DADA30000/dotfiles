@@ -1,49 +1,34 @@
 set -euo pipefail
 
-HOST_IFACES=("tun0" "all" "default" "lo")
-NS_IFACES=("sb-net" "all" "default" "lo")
+TARGET_UID=${SUDO_UID:-${PKEXEC_UID:-$(id -u)}}
+[[ $EUID -ne 0 ]] && exec run0 --setenv="TARGET_UID=$TARGET_UID" -- "$0" "$@"
 
-if [[ $EUID -ne 0 ]]; then
-  exec run0 -- "$0" "$@"
-fi
+RULE='table inet ipv6_toggle {
+  chain output {
+    type filter hook output priority -300; policy accept;
+    oifname "lo" accept
+    ip6 daddr { ::1/128, fd00:200::/126, fd00:201::/112 } accept
+    meta nfproto ipv6 reject with icmpv6 type no-route
+  }
+}'
 
-PRIMARY_PATH="/proc/sys/net/ipv6/conf/${HOST_IFACES[0]}/disable_ipv6"
-
-if [[ ! -f "$PRIMARY_PATH" ]]; then
-  echo "Error: $PRIMARY_PATH not found (is ${HOST_IFACES[0]} up?)" >&2
-  exit 1
-fi
-
-current=$(<"$PRIMARY_PATH")
-if [[ "$current" == "0" ]]; then
-  target=1
-  action="Disabling"
-else
-  target=0
-  action="Enabling"
-fi
-
-echo "$action IPv6 (setting disable_ipv6=$target)..."
-
-for iface in "${HOST_IFACES[@]}"; do
-  f="/proc/sys/net/ipv6/conf/${iface}/disable_ipv6"
-  if [[ -f "$f" ]]; then
-    echo "$target" >"$f"
-    echo "Host: ${iface} -> $target"
+# Collect host netns + target user's netns that contain sb-net
+NETNS_LIST=("/proc/1/ns/net")
+while IFS= read -r ns; do
+  [[ -z "$ns" || "$ns" == "/proc/1/ns/net" ]] && continue
+  if nsenter --net="$ns" test -e /sys/class/net/sb-net 2>/dev/null; then
+    NETNS_LIST+=("$ns")
   fi
-done
+done < <(lsns -t net -n -o PATH,UID | awk -v uid="$TARGET_UID" '$2 == uid {print $1}' | sort -u)
 
-for ns in $(lsns -t net -n -o PATH | sort -u); do
-  nsenter --net="$ns" sh -c '
-    target=$1
-    ns=$2
-    shift 2
-    for iface in "$@"; do
-      f="/proc/sys/net/ipv6/conf/$iface/disable_ipv6"
-      if [ -f "$f" ]; then
-        echo "$target" > "$f"
-        echo "NS ($ns): $iface -> $target"
-      fi
-    done
-  ' _ "$target" "$ns" "${NS_IFACES[@]}"
-done
+if nft list table inet ipv6_toggle >/dev/null 2>&1; then
+  for ns in "${NETNS_LIST[@]}"; do
+    nsenter --net="$ns" nft delete table inet ipv6_toggle 2>/dev/null || true
+  done
+  rm -f /run/ipv6-disabled
+else
+  for ns in "${NETNS_LIST[@]}"; do
+    nsenter --net="$ns" nft -f - <<<"$RULE" 2>/dev/null || true
+  done
+  touch /run/ipv6-disabled
+fi
