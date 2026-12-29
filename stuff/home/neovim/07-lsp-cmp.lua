@@ -52,11 +52,9 @@ cmp.setup({
 })
 
 -- Ensure system Rust toolchain bin directory is prioritized in Neovim's PATH
-if _G.NIX and _G.NIX.rust_toolchain then
-	vim.env.PATH = _G.NIX.rust_toolchain .. "/bin:" .. (vim.env.PATH or "")
-	if _G.NIX.rust_lib_src and not vim.env.RUST_SRC_PATH then
-		vim.env.RUST_SRC_PATH = _G.NIX.rust_lib_src
-	end
+vim.env.PATH = _G.NIX.rust_toolchain .. "/bin:" .. (vim.env.PATH or "")
+if not vim.env.RUST_SRC_PATH then
+	vim.env.RUST_SRC_PATH = _G.NIX.rust_lib_src
 end
 
 -- === CONFORM FORMATTING SETUP ===
@@ -71,13 +69,10 @@ conform.setup({
 	},
 	formatters = {
 		rustfmt = {
-			command = (
-				_G.NIX
-				and _G.NIX.rust_toolchain
-				and vim.fn.executable(_G.NIX.rust_toolchain .. "/bin/rustfmt") == 1
-			)
-					and (_G.NIX.rust_toolchain .. "/bin/rustfmt")
-				or "rustfmt",
+			command = _G.NIX.rust_toolchain .. "/bin/rustfmt",
+			options = {
+				default_edition = "2024",
+			},
 		},
 	},
 	default_format_opts = {
@@ -152,8 +147,7 @@ local function close_all_floating_previews()
 	for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 		if vim.api.nvim_win_is_valid(win) then
 			local ok_lsp, _ = pcall(vim.api.nvim_win_get_var, win, "lsp_floating_bufnr")
-			local cfg = vim.api.nvim_win_get_config(win)
-			if ok_lsp or (cfg and cfg.relative and cfg.relative ~= "" and not cfg.focusable) then
+			if ok_lsp then
 				pcall(vim.api.nvim_win_close, win, true)
 			end
 		end
@@ -161,28 +155,10 @@ local function close_all_floating_previews()
 end
 _G.CloseAllFloatingPreviews = close_all_floating_previews
 
-local orig_hover = vim.lsp.handlers["textDocument/hover"] or vim.lsp.handlers.hover
-vim.lsp.handlers["textDocument/hover"] = function(err, result, ctx, config)
-	config = vim.tbl_extend("force", {
-		border = "rounded",
-		close_events = {
-			"CursorMoved",
-			"CursorMovedI",
-			"BufLeave",
-			"BufHidden",
-			"WinLeave",
-			"CmdlineEnter",
-			"InsertEnter",
-		},
-	}, config or {})
-	return orig_hover(err, result, ctx, config)
-end
-
-vim.api.nvim_create_autocmd({ "CursorHold", "CursorHoldI" }, {
+vim.api.nvim_create_autocmd("CursorHold", {
 	group = vim.api.nvim_create_augroup("DiagnosticFloatHover", { clear = true }),
 	callback = function()
-		local mode = vim.api.nvim_get_mode().mode
-		if mode:match("^[ic]") or vim.bo.buftype ~= "" then
+		if vim.api.nvim_get_mode().mode:match("^[ic]") or vim.bo.buftype ~= "" then
 			close_diag_float()
 			return
 		end
@@ -220,26 +196,41 @@ vim.api.nvim_create_autocmd(
 	}
 )
 
--- Modern 0.11/0.12 vim.diagnostic.jump() replacing deprecated goto_prev/goto_next
+local function jump_diagnostic(count)
+	vim.diagnostic.jump({
+		count = count,
+		on_jump = function(_, bufnr)
+			close_diag_float()
+			local _, winid = vim.diagnostic.open_float({
+				bufnr = bufnr,
+				scope = "cursor",
+				focus = false,
+			})
+			diag_float_win = winid
+		end,
+	})
+end
 vim.keymap.set("n", "[g", function()
-	vim.diagnostic.jump({ count = -1, float = true })
+	jump_diagnostic(-1)
 end, { desc = "Previous Diagnostic" })
 vim.keymap.set("n", "]g", function()
-	vim.diagnostic.jump({ count = 1, float = true })
+	jump_diagnostic(1)
 end, { desc = "Next Diagnostic" })
 vim.keymap.set("n", "<space>a", vim.diagnostic.setqflist, { desc = "Workspace Diagnostics" })
 
 vim.api.nvim_create_autocmd("LspAttach", {
 	group = vim.api.nvim_create_augroup("UserLspConfig", {}),
 	callback = function(ev)
-		local opts_lsp = { buffer = ev.buf, silent = true }
+		local opts_lsp = { buf = ev.buf, silent = true }
 		local bind = vim.keymap.set
 
 		bind("n", "gd", vim.lsp.buf.definition, opts_lsp)
 		bind("n", "gy", vim.lsp.buf.type_definition, opts_lsp)
 		bind("n", "gi", vim.lsp.buf.implementation, opts_lsp)
 		bind("n", "gr", vim.lsp.buf.references, opts_lsp)
-		bind("n", "K", vim.lsp.buf.hover, opts_lsp)
+		bind("n", "K", function()
+			vim.lsp.buf.hover({ border = "rounded" })
+		end, opts_lsp)
 		bind("n", "<leader>rn", vim.lsp.buf.rename, opts_lsp)
 		bind({ "n", "x" }, "<leader>f", function()
 			conform.format({ async = false, lsp_format = "fallback" })
@@ -250,12 +241,9 @@ vim.api.nvim_create_autocmd("LspAttach", {
 	end,
 })
 
--- Modern 0.10+ inlay hint toggle signature
 vim.keymap.set("n", "<C-h>", function()
-	if vim.lsp.inlay_hint then
-		local enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = 0 })
-		vim.lsp.inlay_hint.enable(not enabled, { bufnr = 0 })
-	end
+	local enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = 0 })
+	vim.lsp.inlay_hint.enable(not enabled, { bufnr = 0 })
 end, { desc = "Toggle Inlay Hints", silent = true })
 
 local capabilities = require("cmp_nvim_lsp").default_capabilities()
@@ -267,6 +255,7 @@ vim.lsp.config("rust_analyzer", {
 	cmd_env = {
 		PATH = _G.NIX.rust_toolchain .. "/bin:" .. (os.getenv("PATH") or ""),
 		RUST_SRC_PATH = _G.NIX.rust_lib_src,
+		CARGO_TARGET_DIR = "/tmp/ra_cargo_target_" .. vim.uv.getuid(),
 	},
 	root_dir = function(bufnr_or_fname, cb)
 		local fname = type(bufnr_or_fname) == "number" and vim.api.nvim_buf_get_name(bufnr_or_fname) or bufnr_or_fname

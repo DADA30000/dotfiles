@@ -308,33 +308,33 @@ vim.api.nvim_create_autocmd("TermOpen", {
 				return "<ScrollWheelUp>"
 			end
 			return vim.api.nvim_replace_termcodes("<C-\\><C-n>" .. _G.OPTS.scroll.step .. "<C-y>", true, false, true)
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("t", "<ScrollWheelDown>", function()
 			if vim.b[bufnr].terminal_altscreen then
 				return "<ScrollWheelDown>"
 			end
 			return ""
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("n", "<ScrollWheelDown>", function()
 			return term_scroll_down(bufnr)
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("n", "<ScrollWheelUp>", function()
 			if vim.b[bufnr].terminal_altscreen then
 				return "<ScrollWheelUp>"
 			end
 			return _G.OPTS.scroll.step .. "\x19"
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("x", "<ScrollWheelDown>", function()
 			return term_visual_scroll_down(bufnr)
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("x", "<ScrollWheelUp>", function()
 			return _G.OPTS.scroll.step .. "\x19"
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		-- Fast Ctrl-Scroll handlers
 		vim.keymap.set("t", "<C-ScrollWheelUp>", function()
@@ -343,41 +343,42 @@ vim.api.nvim_create_autocmd("TermOpen", {
 			end
 			local fast_step = get_fast_scroll_step()
 			return vim.api.nvim_replace_termcodes("<C-\\><C-n>" .. fast_step .. "<C-y>", true, false, true)
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("t", "<C-ScrollWheelDown>", function()
 			if vim.b[bufnr].terminal_altscreen then
 				return "<C-ScrollWheelDown>"
 			end
 			return ""
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("n", "<C-ScrollWheelDown>", function()
 			return term_scroll_down(bufnr, get_fast_scroll_step())
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("n", "<C-ScrollWheelUp>", function()
 			if vim.b[bufnr].terminal_altscreen then
 				return "<C-ScrollWheelUp>"
 			end
 			return term_scroll_up(bufnr, get_fast_scroll_step())
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("x", "<C-ScrollWheelDown>", function()
 			return term_visual_scroll_down(bufnr, get_fast_scroll_step())
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
 		vim.keymap.set("x", "<C-ScrollWheelUp>", function()
 			return term_scroll_up(bufnr, get_fast_scroll_step())
-		end, { buffer = bufnr, expr = true, silent = true })
+		end, { buf = bufnr, expr = true, silent = true })
 
-		vim.keymap.set("x", "y", '"+y', { buffer = bufnr, silent = true, desc = "Copy selection to clipboard" })
-		vim.keymap.set("x", "Y", '"+y', { buffer = bufnr, silent = true, desc = "Copy selection to clipboard" })
-		vim.keymap.set("x", "<C-S-c>", '"+y', { buffer = bufnr, silent = true, desc = "Copy selection to clipboard" })
-		vim.keymap.set("x", "<Esc>", "<Esc>", { buffer = bufnr, silent = true, desc = "Cancel selection" })
+		vim.keymap.set("x", "y", '"+y', { buf = bufnr, silent = true, desc = "Copy selection to clipboard" })
+		vim.keymap.set("x", "Y", '"+y', { buf = bufnr, silent = true, desc = "Copy selection to clipboard" })
+		vim.keymap.set("x", "<C-S-c>", '"+y', { buf = bufnr, silent = true, desc = "Copy selection to clipboard" })
+		vim.keymap.set("x", "<Esc>", "<Esc>", { buf = bufnr, silent = true, desc = "Cancel selection" })
 
 		local function term_paste()
-			if vim.b[bufnr].is_pager or not vim.b[bufnr].terminal_job_id then
+			local chan = vim.bo[bufnr].channel
+			if vim.b[bufnr].is_pager or not chan or chan <= 0 then
 				return
 			end
 			local text = vim.fn.getreg("+")
@@ -395,8 +396,8 @@ vim.api.nvim_create_autocmd("TermOpen", {
 			end
 		end
 
-		vim.keymap.set({ "t", "n", "v" }, "<C-S-v>", term_paste, { buffer = bufnr, silent = true })
-		vim.keymap.set({ "t", "n", "v" }, "<S-Insert>", term_paste, { buffer = bufnr, silent = true })
+		vim.keymap.set({ "t", "n", "v" }, "<C-S-v>", term_paste, { buf = bufnr, silent = true })
+		vim.keymap.set({ "t", "n", "v" }, "<S-Insert>", term_paste, { buf = bufnr, silent = true })
 
 		local mouse_events = {
 			"<C-LeftMouse>",
@@ -415,14 +416,14 @@ vim.api.nvim_create_autocmd("TermOpen", {
 			"<LeftRelease>",
 		}
 		for i, event in ipairs(mouse_events) do
-			vim.keymap.set({ "n", "v", "t" }, event, standard_events[i], { buffer = bufnr, silent = true })
+			vim.keymap.set({ "n", "v", "t" }, event, standard_events[i], { buf = bufnr, silent = true })
 		end
 
 		vim.keymap.set(
 			"n",
 			"!nos",
 			":Hh<CR>",
-			{ buffer = bufnr, desc = "Open nos terminal", noremap = true, silent = true }
+			{ buf = bufnr, desc = "Open nos terminal", noremap = true, silent = true }
 		)
 	end,
 })
@@ -430,7 +431,6 @@ vim.api.nvim_create_autocmd("TermOpen", {
 -- === OPEN NOS TERMINAL COMMAND ===
 local function open_nos_terminal()
 	vim.cmd("tab term tmux new-session -s my-tui 'tmux set-option status off; nos; tmux kill-session -t my-tui'")
-	vim.b.auto_terminal_mode = true
 	vim.cmd("startinsert")
 end
 

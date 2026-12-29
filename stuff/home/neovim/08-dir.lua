@@ -585,7 +585,7 @@ local function toggle_quick_help()
 	})
 
 	for _, key in ipairs({ "q", "<Esc>", "?" }) do
-		vim.keymap.set("n", key, close_help_win, { buffer = hbuf, silent = true, nowait = true })
+		vim.keymap.set("n", key, close_help_win, { buf = hbuf, silent = true, nowait = true })
 	end
 end
 
@@ -1030,7 +1030,7 @@ api.nvim_create_autocmd("FileType", {
 		local buf = ev.buf
 		local function map(mode, lhs, rhs, desc, extra)
 			local opts = vim.tbl_extend("force", {
-				buffer = buf,
+				buf = buf,
 				silent = true,
 				nowait = true,
 				desc = desc,

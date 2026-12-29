@@ -66,7 +66,7 @@ for _, lhs in ipairs({ "d", "x" }) do
 			if vim.api.nvim_get_mode().mode:match("[vV\22]") then
 				vim.cmd("normal! \27")
 			end
-			local chan = vim.b.terminal_job_id or vim.bo.channel
+			local chan = vim.bo.channel
 			if chan and chan > 0 then
 				vim.api.nvim_chan_send(chan, lhs)
 			end
@@ -79,7 +79,7 @@ end
 
 vim.keymap.set("n", "dd", function()
 	if vim.bo.buftype == "terminal" then
-		local chan = vim.b.terminal_job_id or vim.bo.channel
+		local chan = vim.bo.channel
 		if chan and chan > 0 then
 			vim.api.nvim_chan_send(chan, "dd")
 		end

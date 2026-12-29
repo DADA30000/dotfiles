@@ -76,73 +76,73 @@ setup_pager_scroll = function(buf, win)
 	vim.keymap.set({ "n", "t" }, "<ScrollWheelDown>", function()
 		ensure_normal_mode()
 		scroll_down(_G.OPTS.scroll.step)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<ScrollWheelUp>", function()
 		ensure_normal_mode()
 		scroll_up(_G.OPTS.scroll.step)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 
 	-- Bind Page Keys & Ctrl-F / Ctrl-B / Ctrl-D / Ctrl-U
 	vim.keymap.set({ "n", "t" }, "<PageDown>", function()
 		ensure_normal_mode()
 		scroll_down(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<PageUp>", function()
 		ensure_normal_mode()
 		scroll_up(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<C-f>", function()
 		ensure_normal_mode()
 		scroll_down(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<C-b>", function()
 		ensure_normal_mode()
 		scroll_up(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<C-d>", function()
 		ensure_normal_mode()
 		scroll_down(math.floor(vim.api.nvim_win_get_height(win) / 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<C-u>", function()
 		ensure_normal_mode()
 		scroll_up(math.floor(vim.api.nvim_win_get_height(win) / 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 
 	-- Bind j / k / Down / Up
 	vim.keymap.set({ "n", "t" }, "j", function()
 		ensure_normal_mode()
 		scroll_down(1)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<Down>", function()
 		ensure_normal_mode()
 		scroll_down(1)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "k", function()
 		ensure_normal_mode()
 		scroll_up(1)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<Up>", function()
 		ensure_normal_mode()
 		scroll_up(1)
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 
 	-- Bind Search Keys
-	vim.keymap.set("n", "/", "/", { buffer = buf, silent = false })
-	vim.keymap.set("n", "?", "?", { buffer = buf, silent = false })
-	vim.keymap.set("n", "n", "n", { buffer = buf, silent = false })
-	vim.keymap.set("n", "N", "N", { buffer = buf, silent = false })
+	vim.keymap.set("n", "/", "/", { buf = buf, silent = false })
+	vim.keymap.set("n", "?", "?", { buf = buf, silent = false })
+	vim.keymap.set("n", "n", "n", { buf = buf, silent = false })
+	vim.keymap.set("n", "N", "N", { buf = buf, silent = false })
 
 	-- Bind Ctrl-Arrows
 	vim.keymap.set({ "n", "t" }, "<C-Up>", function()
 		ensure_normal_mode()
 		scroll_up(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
 	vim.keymap.set({ "n", "t" }, "<C-Down>", function()
 		ensure_normal_mode()
 		scroll_down(math.max(1, vim.api.nvim_win_get_height(win) - 2))
-	end, { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "<C-Left>", "b", { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "<C-Right>", "w", { buffer = buf, silent = true, nowait = true })
+	end, { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<C-Left>", "b", { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<C-Right>", "w", { buf = buf, silent = true, nowait = true })
 end
 _G.setup_pager_scroll = setup_pager_scroll
 
@@ -155,9 +155,9 @@ _G.OpenManPath = function(path_or_arg)
 		vim.bo[buf].bufhidden = "wipe"
 		vim.b[buf].is_pager = true
 		vim.wo[win].wrap = true
-		vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-		vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-		vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
 		vim.cmd("silent! Man!")
 		setup_pager_scroll(buf, win)
 	else
@@ -167,9 +167,9 @@ _G.OpenManPath = function(path_or_arg)
 		vim.bo[buf].bufhidden = "wipe"
 		vim.b[buf].is_pager = true
 		vim.wo[win].wrap = true
-		vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-		vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-		vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+		vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
 		if path_or_arg and path_or_arg ~= "" then
 			vim.cmd("silent! Man " .. vim.fn.fnameescape(path_or_arg))
 		else
@@ -239,7 +239,7 @@ _G.OvertakeTerminal = function(term_buf, action_json, fifo_path)
 
 	local function signal_fifo()
 		if fifo_path and fifo_path ~= "" then
-			local uv = vim.uv or vim.loop
+			local uv = vim.uv
 			local flags = uv.constants.O_WRONLY
 			if uv.constants.O_NONBLOCK then
 				flags = bit.bor(flags, uv.constants.O_NONBLOCK)
@@ -295,13 +295,13 @@ _G.OvertakeTerminal = function(term_buf, action_json, fifo_path)
 		end
 
 		if is_pager_view then
-			vim.keymap.set("n", "q", restore_terminal, { buffer = target_buf, silent = true, nowait = true })
-			vim.keymap.set("n", "Q", restore_terminal, { buffer = target_buf, silent = true, nowait = true })
-			vim.keymap.set("n", "<Esc>", restore_terminal, { buffer = target_buf, silent = true, nowait = true })
+			vim.keymap.set("n", "q", restore_terminal, { buf = target_buf, silent = true, nowait = true })
+			vim.keymap.set("n", "Q", restore_terminal, { buf = target_buf, silent = true, nowait = true })
+			vim.keymap.set("n", "<Esc>", restore_terminal, { buf = target_buf, silent = true, nowait = true })
 		end
 
 		vim.api.nvim_create_autocmd("QuitPre", {
-			buffer = target_buf,
+			buf = target_buf,
 			nested = true,
 			once = true,
 			callback = function()
@@ -329,7 +329,7 @@ _G.OvertakeTerminal = function(term_buf, action_json, fifo_path)
 							vim.api.nvim_win_set_buf(guard_win, target_buf)
 							vim.api.nvim_set_current_win(guard_win)
 							pcall(vim.cmd, "only")
-							vim.api.nvim_err_writeln("E37: No write since last change (add ! to override)")
+							vim.api.nvim_echo({ { "E37: No write since last change (add ! to override)", "ErrorMsg" } }, true, { err = true })
 						end
 					end)
 					return
@@ -374,7 +374,7 @@ _G.OvertakeTerminal = function(term_buf, action_json, fifo_path)
 		})
 
 		vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
-			buffer = target_buf,
+			buf = target_buf,
 			once = true,
 			callback = function()
 				if action.type == "files" and file_idx < #file_list and not restored then
@@ -494,7 +494,7 @@ _G.OvertakeTerminal = function(term_buf, action_json, fifo_path)
 		end, 30)
 	else -- "files"
 		if #file_list > 0 then
-			pcall(vim.cmd, "arglocal " .. table.concat(vim.tbl_map(vim.fn.fnameescape, file_list), " "))
+			pcall(vim.cmd, "arglocal " .. table.concat(vim.iter(file_list):map(vim.fn.fnameescape):totable(), " "))
 			vim.cmd("edit " .. vim.fn.fnameescape(file_list[1]))
 			setup_file_target(vim.api.nvim_get_current_buf())
 		else
@@ -526,9 +526,9 @@ _G.OpenAnsiPagerFile = function(filepath, jump_bottom)
 	vim.b[buf].is_pager = true
 	vim.wo[win].wrap = true
 
-	vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buffer = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buf = buf, silent = true, nowait = true })
 
 	setup_pager_scroll(buf, win)
 
@@ -576,9 +576,9 @@ _G.OpenManPageFile = function(filepath, jump_bottom)
 	vim.b[cur_buf].is_pager = true
 	vim.wo[win].wrap = true
 
-	vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = cur_buf, silent = true, nowait = true })
-	vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buffer = cur_buf, silent = true, nowait = true })
-	vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buffer = cur_buf, silent = true, nowait = true })
+	vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buf = cur_buf, silent = true, nowait = true })
+	vim.keymap.set("n", "Q", "<Cmd>tabclose<CR>", { buf = cur_buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<Esc>", "<Cmd>tabclose<CR>", { buf = cur_buf, silent = true, nowait = true })
 
 	setup_pager_scroll(cur_buf, win)
 	vim.cmd("stopinsert")
@@ -603,9 +603,9 @@ _G.OpenStandalonePager = function()
 	vim.b[buf].is_pager = true
 	vim.wo[win].wrap = true
 
-	vim.keymap.set("n", "q", "<Cmd>qa!<CR>", { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "Q", "<Cmd>qa!<CR>", { buffer = buf, silent = true, nowait = true })
-	vim.keymap.set("n", "<Esc>", "<Cmd>qa!<CR>", { buffer = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "q", "<Cmd>qa!<CR>", { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "Q", "<Cmd>qa!<CR>", { buf = buf, silent = true, nowait = true })
+	vim.keymap.set("n", "<Esc>", "<Cmd>qa!<CR>", { buf = buf, silent = true, nowait = true })
 
 	setup_pager_scroll(buf, win)
 

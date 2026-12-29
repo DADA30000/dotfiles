@@ -352,10 +352,6 @@ vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "TermOpen" }, {
 
 -- === NEOVIDE SETTINGS & INSTANT TAB SWITCH ===
 if vim.g.neovide then
-	vim.keymap.set({ "n", "x" }, "<C-S-c>", '"+y', { desc = "Copy system clipboard" })
-	vim.keymap.set({ "n", "x" }, "<C-S-v>", '"+p', { desc = "Paste system clipboard" })
-	vim.keymap.set({ "i", "c" }, "<C-S-v>", "<C-r><C-o>+", { desc = "Paste system clipboard" })
-	vim.keymap.set("c", "<C-v>", "<C-r><C-o>+", { desc = "Paste system clipboard" })
 	vim.g.neovide_no_vsync = _G.OPTS.neovide.no_vsync
 	vim.g.neovide_scroll_animation_length = _G.OPTS.neovide.scroll_animation_length
 	vim.g.neovide_cursor_animation_length = _G.OPTS.neovide.cursor_animation_length
@@ -432,8 +428,8 @@ _G.InstantTabSwitch = function(cmd)
 
 		for _, buf in ipairs(bufs_to_kill) do
 			if vim.api.nvim_buf_is_valid(buf) then
-				local job_id = vim.b[buf].terminal_job_id
-				if job_id then
+				local job_id = vim.bo[buf].channel
+				if job_id and job_id > 0 then
 					pcall(vim.fn.jobstop, job_id)
 				end
 				pcall(vim.api.nvim_buf_delete, buf, { force = true })
